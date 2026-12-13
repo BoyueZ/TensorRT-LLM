@@ -656,7 +656,7 @@ def mxfp8_sm90_mm(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Ten
         _USE_SM90_CUTE_GEMV
         and 1 <= M <= 3
         and K >= 1024
-        and K % 512 == 0
+        and K % 128 == 0
         and x.dtype == torch.bfloat16
     ):
         from .mxfp8_cute_sm90 import mxfp8_cute_dense_gemv_sm90

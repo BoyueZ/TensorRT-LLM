@@ -194,23 +194,37 @@ def _masked_unpermute_sum_kernel(
 
 
 def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs):
-    key = (dev, E_loc, max_m, latent, inter, n_pairs)
+    """Single grow-only shared scratch per (dev, E_loc, latent, inter) — avoids pinning ~1 GiB across graph sizes."""
+    key = (dev, E_loc, latent, inter)
     b = _DG_MASKED_SCRATCH.get(key)
-    if b is None:
-        # max_m is a multiple of 4 (actually >= 64, multiple of 16) -> sa is 16B TMA aligned!
+    if b is None or b["cap_m"] < max_m or b["cap_p"] < n_pairs:
+        cap_m = max(max_m, b["cap_m"] if b is not None else 0)
+        cap_p = max(n_pairs, b["cap_p"] if b is not None else 0)
         b = dict(
+            cap_m=cap_m,
+            cap_p=cap_p,
             masked_m=torch.empty((E_loc,), dtype=torch.int32, device=dev),
-            pair_e=torch.empty((n_pairs,), dtype=torch.int32, device=dev),
-            pair_slot=torch.empty((n_pairs,), dtype=torch.int32, device=dev),
-            a1=torch.empty((E_loc, max_m, latent), dtype=torch.float8_e4m3fn, device=dev),
-            sa1_cm=torch.empty((E_loc, latent // 128, max_m), dtype=torch.float32, device=dev),
-            h1=torch.empty((E_loc, max_m, inter), dtype=torch.bfloat16, device=dev),
-            a2=torch.empty((E_loc, max_m, inter), dtype=torch.float8_e4m3fn, device=dev),
-            sa2_cm=torch.empty((E_loc, inter // 128, max_m), dtype=torch.float32, device=dev),
-            y2=torch.empty((E_loc, max_m, latent), dtype=torch.bfloat16, device=dev),
+            pair_e=torch.empty((cap_p,), dtype=torch.int32, device=dev),
+            pair_slot=torch.empty((cap_p,), dtype=torch.int32, device=dev),
+            a1=torch.empty((E_loc, cap_m, latent), dtype=torch.float8_e4m3fn, device=dev),
+            sa1_cm=torch.empty((E_loc, latent // 128, cap_m), dtype=torch.float32, device=dev),
+            h1=torch.empty((E_loc, cap_m, inter), dtype=torch.bfloat16, device=dev),
+            a2=torch.empty((E_loc, cap_m, inter), dtype=torch.float8_e4m3fn, device=dev),
+            sa2_cm=torch.empty((E_loc, inter // 128, cap_m), dtype=torch.float32, device=dev),
+            y2=torch.empty((E_loc, cap_m, latent), dtype=torch.bfloat16, device=dev),
         )
         _DG_MASKED_SCRATCH[key] = b
-    return b
+    return dict(
+        masked_m=b["masked_m"],
+        pair_e=b["pair_e"][:n_pairs],
+        pair_slot=b["pair_slot"][:n_pairs],
+        a1=b["a1"][:, :max_m, :],
+        sa1_cm=b["sa1_cm"][:, :, :max_m],
+        h1=b["h1"][:, :max_m, :],
+        a2=b["a2"][:, :max_m, :],
+        sa2_cm=b["sa2_cm"][:, :, :max_m],
+        y2=b["y2"][:, :max_m, :],
+    )
 
 
 def deepgemm_moe_masked_sm90(
@@ -397,7 +411,7 @@ def _contig_unpermute_sum_kernel(
                 tl.atomic_add(out_ptr + tok * out_stride_t + n_offs, val, mask=mask)
 
 
-def deepgemm_moe_contiguous_sm90(
+def _deepgemm_moe_contiguous_chunk(
     x: torch.Tensor,
     expert_ids: torch.Tensor,
     scores: torch.Tensor,
@@ -408,7 +422,6 @@ def deepgemm_moe_contiguous_sm90(
     ep_rank: int,
     clamp: float,
 ) -> torch.Tensor:
-    """Zero-argsort contiguous DeepGEMM MoE for prefill (T >= 1024, ~1.6ms @ T=8192 = 2.6x vs W6!)."""
     from tensorrt_llm import deep_gemm
 
     T, latent = x.shape
@@ -451,6 +464,7 @@ def deepgemm_moe_contiguous_sm90(
     deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
         (a1, sa1_cm.t()), (up_w_128, up_s_128), h1, m_ind, disable_ue8m0_cast=True
     )
+    del a1, sa1_cm
 
     a2 = torch.empty((M_pad, inter), dtype=torch.float8_e4m3fn, device=dev)
     sa2_cm = torch.empty((inter // 128, M_pad), dtype=torch.float32, device=dev)
@@ -459,14 +473,43 @@ def deepgemm_moe_contiguous_sm90(
         h1.stride(0), a2.stride(0), sa2_cm.stride(0),
         CLAMP=float(clamp), INV_CLAMP=float(1.0 / clamp), BLOCK_P=bp, num_warps=4,
     )
+    del h1
     y2 = torch.empty((M_pad, latent), dtype=torch.bfloat16, device=dev)
     deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
         (a2, sa2_cm.t()), (dn_w_128, dn_s_128), y2, m_ind, disable_ue8m0_cast=True
     )
+    del a2, sa2_cm
 
     out = torch.zeros((T, latent), dtype=torch.float32, device=dev)
     _contig_unpermute_sum_kernel[(triton.cdiv(n_pairs, bp), triton.cdiv(latent, 256))](
         y2, pair_dst, out, n_pairs, latent, y2.stride(0), out.stride(0),
         TOPK=topk, BLOCK_N=256, BLOCK_P=bp, num_warps=4,
     )
+    return out
+
+
+def deepgemm_moe_contiguous_sm90(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    up_w_128: torch.Tensor,
+    up_s_128: torch.Tensor,
+    dn_w_128: torch.Tensor,
+    dn_s_128: torch.Tensor,
+    ep_rank: int,
+    clamp: float,
+) -> torch.Tensor:
+    """Zero-argsort contiguous DeepGEMM MoE for prefill; sub-chunks huge T > 4096 to bound peak HBM."""
+    T = x.shape[0]
+    if T <= 4096:
+        return _deepgemm_moe_contiguous_chunk(
+            x, expert_ids, scores, up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp
+        )
+    out = torch.empty((T, x.shape[1]), dtype=torch.float32, device=x.device)
+    for t0 in range(0, T, 4096):
+        t1 = min(t0 + 4096, T)
+        out[t0:t1] = _deepgemm_moe_contiguous_chunk(
+            x[t0:t1], expert_ids[t0:t1], scores[t0:t1],
+            up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp,
+        )
     return out

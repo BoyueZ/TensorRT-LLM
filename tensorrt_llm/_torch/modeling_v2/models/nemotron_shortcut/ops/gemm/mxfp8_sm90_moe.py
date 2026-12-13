@@ -949,10 +949,23 @@ def mxfp8_sm90_fused_experts(
 
     # Pair-grid zero-binning GEMV fast path for ultra-low-M decode (T <= 6, n_pairs <= 64)
     if force_mode is None and T <= 6 and n_pairs <= 64:
-        bn1, bn2 = 16, 16
-        bk = 512 if (T <= 1 and latent >= 512 and inter_dim >= 512) else (256 if (latent >= 256 and inter_dim >= 256) else 128)
         bufs = _get_moe_scratch(dev, n_pairs, num_local, 1, inter_dim, x.dtype, scores.dtype, use_w8a8=False)
         inter = bufs["inter"]
+        if (
+            use_128
+            and use_atomic
+            and latent % 512 == 0
+            and inter_dim % 512 == 0
+            and x.dtype == torch.bfloat16
+            and os.environ.get("TLLM_SHORTCUT_SM90_CUTE_MOE", "1") != "0"
+        ):
+            from .mxfp8_cute_sm90 import mxfp8_cute_moe_pair128_sm90
+
+            return mxfp8_cute_moe_pair128_sm90(
+                x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp, inter
+            )
+        bn1, bn2 = 16, 16
+        bk = 512 if (T <= 1 and latent >= 512 and inter_dim >= 512) else (256 if (latent >= 256 and inter_dim >= 256) else 128)
         _mxfp8_moe_fc1_pair_gemv_kernel[(n_pairs, triton.cdiv(inter_dim, bn1))](
             x,
             expert_ids,

@@ -523,8 +523,13 @@ class ShortcutDecoder(DecoderModel):
                 try:
                     from .ops.gemm.mxfp8_cute_sm90 import warmup_cute_dense_gemv_sm90
 
-                    k_set = tuple(sorted({self.hidden, self.latent, self.hidden * 2} & {1024, 2560, 4096, 5632, 7168}) or (self.hidden,))
-                    warmup_cute_dense_gemv_sm90(tuple(sorted({1024, 2560, 4096, 5632, 7168} | set(k_set))))
+                    warmup_cute_dense_gemv_sm90(
+                        (1024, 1792, 2560, 3584, 4096, 5632, 7168),
+                        moe_latent=self.latent,
+                        moe_inter=self.expert_inter,
+                        moe_topk=self.topk,
+                        moe_clamp=self.clamp,
+                    )
                 except Exception:
                     pass
 
