@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Hopper (SM90) single-node NVLink P2P one-shot Lamport collectives (4-rank and 8-rank).
 
-Clean SM90-native implementation (zero SM100-only PTX) covering:
+Clean SM90-native implementation (zero SM100-only PTX) with exact per-slot word-count tracking
+(safe for arbitrary variable-size interleaved calls such as hidden=5632 + latent=1024):
   1. DEP4 / DEP8 MoE packed AllGather: (latent BF16, ids int32, weights FP32) in 1 launch.
   2. DEP4 / DEP8 MoE fused FP32 ReduceScatter + fc2_norm RMSNorm in 1 launch.
   3. DEP4 / DEP8 BF16 Vocab-Sharded LMHead: Lamport BF16 AllGather, direct-transpose AllToAll,
      and split-V zero-A2A local-shard greedy argmax (DepDraftHead).
-  4. TP4 / TP8 low-M one-shot Lamport BF16/FP32 AllReduce (replaces NCCL on decode <= 128 rows).
+  4. TP4 / TP8 low-M one-shot Lamport BF16/FP32 AllReduce (replaces NCCL on decode <= 64 rows).
 """
 
 from __future__ import annotations
@@ -19,8 +20,6 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -41,7 +40,7 @@ class _Ring:
     world: int
     max_words: int
     buffers: "IpcMemory"
-    state: torch.Tensor
+    state: torch.Tensor  # [0]=slot, [1]=unused, [2]=ticket, [3..5]=words_written_per_slot
     args: torch.Tensor
 
 
@@ -133,7 +132,7 @@ def build_dep_lmhead_lamport_sm90(
     vocab_shard: int,
     *,
     max_rows: int = 256,
-    elem_bytes: int = 2,
+    elem_bytes: int = 4,
     device: torch.device,
 ) -> DepLmHeadLamportSm90 | None:
     world = mapping.tp_size
@@ -141,7 +140,7 @@ def build_dep_lmhead_lamport_sm90(
         return None
     ag_words = world * max_rows * (hidden // 2)
     a2a_words = world * max_rows * ((vocab_shard * elem_bytes) // 4)
-    arg_words = world * max_rows * 2  # (val_f32_bits, global_idx_i32) per row
+    arg_words = world * max_rows * 2
     ag = _build_ring(mapping, ag_words, device)
     a2a = _build_ring(mapping, a2a_words, device) if ag is not None else None
     arg = _build_ring(mapping, arg_words, device) if a2a is not None else None
@@ -202,16 +201,12 @@ def _dep_lamport_ag_kernel(
     slot_words,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
-    USE_PDL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
-    if USE_PDL:
-        gdc_wait_with_memory_clobber()
     slot = tl.load(state)
-    prev_share = tl.load(state + 1)
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
+    prev_slot = (slot + 2) % 3
+    prev_share = tl.load(state + 3 + prev_slot)
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
@@ -241,8 +236,8 @@ def _dep_lamport_ag_kernel(
                 peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
                 tl.store(peer + slot_off + own0 + w, vp, mask=mw)
 
-    # 2. Clear previous slot's peer shares
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    # 2. Clear exact prev_slot words written two calls ago
+    prev_off = prev_slot.to(tl.int64) * slot_words
     for q in tl.static_range(WORLD):
         if q != rank:
             q0 = q * prev_share.to(tl.int64)
@@ -275,8 +270,9 @@ def _dep_lamport_ag_kernel(
 
     ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
+        tl.store(state + 3 + slot, share)
+        tl.store(state + 3 + prev_slot, 0)
         tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, share)
         tl.store(state + 2, 0)
 
 
@@ -292,7 +288,6 @@ def dep_lamport_allgather_sm90(
     n_lat = m * (lam.latent // 2)
     n_kw = m * lam.topk
     share = n_lat + 2 * n_kw
-    pdl = get_env_enable_pdl()
     _dep_lamport_ag_kernel[(_PROGRAMS,)](
         latent.contiguous().view(torch.int32).reshape(-1),
         ids.contiguous().view(torch.int32).reshape(-1),
@@ -309,9 +304,7 @@ def dep_lamport_allgather_sm90(
         lam.ag.max_words,
         WORLD=w,
         BLOCK=_BLOCK,
-        USE_PDL=pdl,
         num_warps=4,
-        launch_pdl=pdl,
     )
     return dst_lat, dst_ids, dst_w
 
@@ -334,17 +327,13 @@ def _dep_lamport_rs_rmsnorm_kernel(
     L: tl.constexpr,
     L_PAD: tl.constexpr,
     WORLD: tl.constexpr,
-    USE_PDL: tl.constexpr,
 ):
     """Row-strided FP32 ReduceScatter fused with fc2_norm RMSNorm -> BF16."""
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
-    if USE_PDL:
-        gdc_wait_with_memory_clobber()
     slot = tl.load(state)
-    prev_share = tl.load(state + 1)
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
+    prev_slot = (slot + 2) % 3
+    prev_share = tl.load(state + 3 + prev_slot)
 
     cols = tl.arange(0, L_PAD)
     col_ok = cols < L
@@ -353,7 +342,7 @@ def _dep_lamport_rs_rmsnorm_kernel(
     share64 = share.to(tl.int64)
     own_off = rank.to(tl.int64) * share64
 
-    # 1. Push each peer's rows in row-strided order matching poll order!
+    # 1. Push each peer's rows in row-strided order
     for r in range(pid, rows, nprog):
         row_off = r.to(tl.int64) * L + cols
         for q in tl.static_range(WORLD):
@@ -363,8 +352,8 @@ def _dep_lamport_rs_rmsnorm_kernel(
                 vp = tl.where(v == _SENTINEL_C, _FALLBACK_C, v)
                 tl.store(peer + slot_off + own_off + row_off, vp, mask=col_ok)
 
-    # 2. Clear previous slot's peer shares
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    # 2. Clear exact prev_slot words written two calls ago
+    prev_off = prev_slot.to(tl.int64) * slot_words
     prev_rows = prev_share // L
     for r in range(pid, prev_rows, nprog):
         row_off = r.to(tl.int64) * L + cols
@@ -392,7 +381,6 @@ def _dep_lamport_rs_rmsnorm_kernel(
                     vq = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
                     pending = tl.sum(((vq == _SENTINEL_C) & col_ok).to(tl.int32), axis=0)
             acc += vq.to(tl.float32, bitcast=True)
-        # Round sum to BF16 before RMSNorm (exact match to mixed.to(latent.dtype) + rms_norm)
         x_f = tl.where(col_ok, acc.to(tl.bfloat16).to(tl.float32), 0.0)
         inv = tl.math.rsqrt(tl.sum(x_f * x_f, axis=0) * (1.0 / L) + eps)
         out_bf = ((x_f * inv) * nw).to(tl.bfloat16)
@@ -400,8 +388,9 @@ def _dep_lamport_rs_rmsnorm_kernel(
 
     ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
+        tl.store(state + 3 + slot, share)
+        tl.store(state + 3 + prev_slot, 0)
         tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, share)
         tl.store(state + 2, 0)
 
 
@@ -412,7 +401,6 @@ def dep_lamport_reducescatter_rmsnorm_sm90(
     L = lam.latent
     dst = torch.empty((rows, L), dtype=norm_weight.dtype, device=mixed.device)
     share = rows * L
-    pdl = get_env_enable_pdl()
     _dep_lamport_rs_rmsnorm_kernel[(_PROGRAMS,)](
         mixed.contiguous().view(torch.int32).reshape(-1),
         norm_weight,
@@ -427,9 +415,7 @@ def dep_lamport_reducescatter_rmsnorm_sm90(
         L=L,
         L_PAD=triton.next_power_of_2(L),
         WORLD=lam.world,
-        USE_PDL=pdl,
         num_warps=8,
-        launch_pdl=pdl,
     )
     return dst
 
@@ -448,16 +434,12 @@ def _dep_lmhead_ag_bf16_kernel(
     slot_words,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
-    USE_PDL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
-    if USE_PDL:
-        gdc_wait_with_memory_clobber()
     slot = tl.load(state)
-    prev_share = tl.load(state + 1)
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
+    prev_slot = (slot + 2) % 3
+    prev_share = tl.load(state + 3 + prev_slot)
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
@@ -475,7 +457,7 @@ def _dep_lmhead_ag_bf16_kernel(
                 peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
                 tl.store(peer + slot_off + own0 + w, vp, mask=mw)
 
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    prev_off = prev_slot.to(tl.int64) * slot_words
     for q in tl.static_range(WORLD):
         if q != rank:
             q0 = q * prev_share.to(tl.int64)
@@ -499,8 +481,9 @@ def _dep_lmhead_ag_bf16_kernel(
 
     ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
+        tl.store(state + 3 + slot, share)
+        tl.store(state + 3 + prev_slot, 0)
         tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, share)
         tl.store(state + 2, 0)
 
 
@@ -517,16 +500,12 @@ def _dep_lmhead_a2a_transpose_kernel(
     slot_words,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
-    USE_PDL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
-    if USE_PDL:
-        gdc_wait_with_memory_clobber()
     slot = tl.load(state)
-    prev_share = tl.load(state + 1)
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
+    prev_slot = (slot + 2) % 3
+    prev_share = tl.load(state + 3 + prev_slot)
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
@@ -556,7 +535,7 @@ def _dep_lmhead_a2a_transpose_kernel(
         v = tl.load(src_own + w, mask=mw, other=0)
         tl.store(dst_i32 + row.to(tl.int64) * full_vw64 + own_col0 + col.to(tl.int64), v, mask=mw)
 
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    prev_off = prev_slot.to(tl.int64) * slot_words
     for q in tl.static_range(WORLD):
         if q != rank:
             q0 = q * prev_share.to(tl.int64)
@@ -582,8 +561,9 @@ def _dep_lmhead_a2a_transpose_kernel(
 
     ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
+        tl.store(state + 3 + slot, share)
+        tl.store(state + 3 + prev_slot, 0)
         tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, share)
         tl.store(state + 2, 0)
 
 
@@ -597,7 +577,6 @@ def _local_argmax_shard_kernel(
     v_offset,
     BLOCK: tl.constexpr,
 ):
-    """Per-row local argmax over [WORLD * m, v_shard] (plain FP32 max, exact smallest-index tie-break)."""
     row = tl.program_id(0).to(tl.int64)
     if row >= total_rows:
         return
@@ -629,12 +608,12 @@ def _dep_argmax_exchange_kernel(
     slot_words,
     WORLD: tl.constexpr,
 ):
-    """1-CTA NVLink P2P exchange of (val, idx) across WORLD ranks -> exact global argmax per row."""
     slot = tl.load(state)
-    prev_m = tl.load(state + 1)
+    prev_slot = (slot + 2) % 3
+    prev_m = tl.load(state + 3 + prev_slot)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
-    # Push each peer q's m pairs (2 words/row)
+
     for r in range(0, m):
         for q in tl.static_range(WORLD):
             if q != rank:
@@ -647,8 +626,7 @@ def _dep_argmax_exchange_kernel(
                 tl.store(base_p, vb)
                 tl.store(base_p + 1, ib)
 
-    # Clear previous slot
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    prev_off = prev_slot.to(tl.int64) * slot_words
     for r in range(0, prev_m):
         for q in tl.static_range(WORLD):
             if q != rank:
@@ -656,7 +634,6 @@ def _dep_argmax_exchange_kernel(
                 tl.store(base_c, _SENTINEL_C)
                 tl.store(base_c + 1, _SENTINEL_C)
 
-    # Poll peers and reduce global argmax for own m rows
     for r in range(0, m):
         best_v = tl.load(val_f32 + rank * m + r)
         best_i = tl.load(idx_i32 + rank * m + r)
@@ -675,15 +652,15 @@ def _dep_argmax_exchange_kernel(
                 best_i = tl.where(better, ib, best_i)
         tl.store(out_tok_i32 + r, best_i)
 
+    tl.store(state + 3 + slot, m)
+    tl.store(state + 3 + prev_slot, 0)
     tl.store(state, (slot + 1) % 3)
-    tl.store(state + 1, m)
 
 
 def dep_lmhead_allgather_bf16_sm90(x: torch.Tensor, lam: DepLmHeadLamportSm90) -> torch.Tensor:
     m, h = x.shape
     dst = torch.empty((lam.world * m, h), dtype=x.dtype, device=x.device)
     share = m * (h // 2)
-    pdl = get_env_enable_pdl()
     _dep_lmhead_ag_bf16_kernel[(_PROGRAMS,)](
         x.contiguous().view(torch.int32).reshape(-1),
         dst.view(torch.int32).reshape(-1),
@@ -694,9 +671,7 @@ def dep_lmhead_allgather_bf16_sm90(x: torch.Tensor, lam: DepLmHeadLamportSm90) -
         lam.ag.max_words,
         WORLD=lam.world,
         BLOCK=_BLOCK,
-        USE_PDL=pdl,
         num_warps=4,
-        launch_pdl=pdl,
     )
     return dst
 
@@ -710,7 +685,6 @@ def dep_lmhead_alltoall_transpose_sm90(
     vw = (v_shard * elem_b) // 4
     share = m * vw
     dst = torch.empty((m, lam.world * v_shard), dtype=shard_out.dtype, device=shard_out.device)
-    pdl = get_env_enable_pdl()
     _dep_lmhead_a2a_transpose_kernel[(_PROGRAMS,)](
         shard_out.contiguous().view(torch.int32).reshape(-1),
         dst.view(torch.int32).reshape(-1),
@@ -723,9 +697,7 @@ def dep_lmhead_alltoall_transpose_sm90(
         lam.a2a.max_words,
         WORLD=lam.world,
         BLOCK=_BLOCK,
-        USE_PDL=pdl,
         num_warps=4,
-        launch_pdl=pdl,
     )
     return dst
 
@@ -750,7 +722,16 @@ def dep_lmhead_argmax_exchange_sm90(
     )
     out = torch.empty((m,), dtype=torch.int32, device=dev)
     _dep_argmax_exchange_kernel[(1,)](
-        vals, idxs, out, lam.arg.args, lam.arg.state, m, lam.rank, lam.arg.max_words, WORLD=lam.world, num_warps=1
+        vals,
+        idxs,
+        out,
+        lam.arg.args,
+        lam.arg.state,
+        m,
+        lam.rank,
+        lam.arg.max_words,
+        WORLD=lam.world,
+        num_warps=1,
     )
     return out
 
@@ -770,16 +751,12 @@ def _tp_lamport_ar_kernel(
     IS_BF16: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
-    USE_PDL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
-    if USE_PDL:
-        gdc_wait_with_memory_clobber()
     slot = tl.load(state)
-    prev_words = tl.load(state + 1)
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
+    prev_slot = (slot + 2) % 3
+    prev_words = tl.load(state + 3 + prev_slot)
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
@@ -797,13 +774,18 @@ def _tp_lamport_ar_kernel(
                 peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
                 tl.store(peer + slot_off + own_off + w, vp, mask=mw)
 
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    # Clear exact prev_slot words written two calls ago (safe for mixed hidden/latent sizes!)
+    prev_off = prev_slot.to(tl.int64) * slot_words
     for q in tl.static_range(WORLD):
         if q != rank:
             q0 = q * prev_words.to(tl.int64)
             for start in range(pid * BLOCK, prev_words, nprog * BLOCK):
                 w = start + offs
-                tl.store(local + prev_off + q0 + w, tl.full([BLOCK], _SENTINEL_C, tl.int32), mask=w < prev_words)
+                tl.store(
+                    local + prev_off + q0 + w,
+                    tl.full([BLOCK], _SENTINEL_C, tl.int32),
+                    mask=w < prev_words,
+                )
 
     for start in range(pid * BLOCK, n_words, nprog * BLOCK):
         w = start + offs
@@ -845,8 +827,9 @@ def _tp_lamport_ar_kernel(
 
     ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
+        tl.store(state + 3 + slot, n_words)
+        tl.store(state + 3 + prev_slot, 0)
         tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, n_words)
         tl.store(state + 2, 0)
 
 
@@ -855,7 +838,6 @@ def tp_lamport_allreduce_sm90(x: torch.Tensor, ar: TpLamportArSm90) -> torch.Ten
     xc = x.contiguous()
     n_words = xc.numel() // 2 if is_bf16 else xc.numel()
     dst = torch.empty_like(xc)
-    pdl = get_env_enable_pdl()
     _tp_lamport_ar_kernel[(_PROGRAMS,)](
         xc.view(torch.int32).reshape(-1),
         dst.view(torch.int32).reshape(-1),
@@ -867,8 +849,6 @@ def tp_lamport_allreduce_sm90(x: torch.Tensor, ar: TpLamportArSm90) -> torch.Ten
         IS_BF16=is_bf16,
         WORLD=ar.world,
         BLOCK=_BLOCK,
-        USE_PDL=pdl,
         num_warps=4,
-        launch_pdl=pdl,
     )
     return dst
