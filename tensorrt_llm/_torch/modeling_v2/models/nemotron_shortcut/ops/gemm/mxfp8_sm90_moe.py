@@ -80,8 +80,118 @@ def _get_moe_scratch(
 
 
 # ---------------------------------------------------------------------------
-# 0. Zero-binning direct register-mask GEMV MoE for ultra-low-M decode (n_pairs <= 128)
+# 0. Pair-grid zero-binning GEMV MoE for ultra-low-M decode (T <= 6)
+#    Launches grid=(n_pairs, cdiv(N, BLOCK_N)) -> 85x fewer CTAs than num_local!
 # ---------------------------------------------------------------------------
+@triton.jit
+def _mxfp8_moe_fc1_pair_gemv_kernel(
+    x_ptr,
+    expert_ids_ptr,
+    scores_ptr,
+    w_ptr,
+    s_ptr,
+    inter_ptr,
+    ep_start,
+    num_local,
+    N,
+    K,
+    x_stride_t,
+    w_stride_e,
+    w_stride_n,
+    s_stride_e,
+    s_stride_n,
+    inter_stride_p,
+    TOPK: tl.constexpr,
+    CLAMP: tl.constexpr,
+    INV_CLAMP: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    p = tl.program_id(0)
+    e = tl.load(expert_ids_ptr + p) - ep_start
+    if (e < 0) | (e >= num_local):
+        return
+    pid_n = tl.program_id(1)
+    tok = (p // TOPK).to(tl.int64)
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n_offs < N
+    k_rel = tl.arange(0, BLOCK_K)
+    w_e_ptr = w_ptr + e.to(tl.int64) * w_stride_e
+    s_e_ptr = s_ptr + e.to(tl.int64) * s_stride_e
+
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k_offs = k0 + k_rel
+        k_mask = k_offs < K
+        x_vec = tl.load(x_ptr + tok * x_stride_t + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        w_f32 = _load_dequant_mxfp8_f32(
+            w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+        )
+        acc += tl.sum(w_f32 * x_vec[None, :], axis=1)
+
+    sc = tl.load(scores_ptr + p).to(tl.float32)
+    h_bf = acc.to(tl.bfloat16).to(tl.float32)
+    lim = (CLAMP * libdevice.tanh(h_bf * INV_CLAMP)).to(tl.bfloat16)
+    pos = tl.maximum(lim.to(tl.float32), 0.0)
+    sq = (pos * pos).to(tl.bfloat16).to(tl.float32)
+    tl.store(
+        inter_ptr + p.to(tl.int64) * inter_stride_p + n_offs,
+        (sq * sc).to(tl.bfloat16),
+        mask=n_mask,
+    )
+
+
+@triton.jit
+def _mxfp8_moe_fc2_pair_gemv_kernel(
+    inter_ptr,
+    expert_ids_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    ep_start,
+    num_local,
+    N,
+    K,
+    inter_stride_p,
+    w_stride_e,
+    w_stride_n,
+    s_stride_e,
+    s_stride_n,
+    out_stride_t,
+    TOPK: tl.constexpr,
+    ATOMIC_FINALIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    p = tl.program_id(0)
+    e = tl.load(expert_ids_ptr + p) - ep_start
+    if (e < 0) | (e >= num_local):
+        return
+    pid_n = tl.program_id(1)
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n_offs < N
+    k_rel = tl.arange(0, BLOCK_K)
+    w_e_ptr = w_ptr + e.to(tl.int64) * w_stride_e
+    s_e_ptr = s_ptr + e.to(tl.int64) * s_stride_e
+
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k_offs = k0 + k_rel
+        k_mask = k_offs < K
+        a_vec = tl.load(inter_ptr + p.to(tl.int64) * inter_stride_p + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        w_f32 = _load_dequant_mxfp8_f32(
+            w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+        )
+        acc += tl.sum(w_f32 * a_vec[None, :], axis=1)
+
+    res_f32 = acc.to(tl.bfloat16).to(tl.float32)
+    if ATOMIC_FINALIZE:
+        tl.atomic_add(out_ptr + (p // TOPK).to(tl.int64) * out_stride_t + n_offs, res_f32, mask=n_mask)
+    else:
+        tl.store(out_ptr + p.to(tl.int64) * out_stride_t + n_offs, res_f32, mask=n_mask)
+
+
+# Legacy expert-grid direct GEMV kept for reference
 @triton.jit
 def _mxfp8_moe_fc1_direct_gemv_kernel(
     x_ptr,
@@ -765,21 +875,21 @@ def mxfp8_sm90_fused_experts(
     dev = x.device
     use_atomic = not deterministic and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
 
-    # Zero-binning direct register-mask GEMV fast path for ultra-low-M decode (T <= 4, n_pairs <= 128)
-    if force_mode is None and n_pairs <= 128 and T <= 4:
-        p_pad = max(16, triton.next_power_of_2(n_pairs))
-        bn1, bn2, bk = 16, 16, 256 if (latent >= 256 and inter_dim >= 256) else 128
-        bufs = _get_moe_scratch(dev, n_pairs, num_local, 1, inter_dim, x.dtype, scores.dtype)
+    # Pair-grid zero-binning GEMV fast path for ultra-low-M decode (T <= 6, n_pairs <= 64)
+    if force_mode is None and T <= 6 and n_pairs <= 64:
+        bn1, bn2 = 16, 16
+        bk = 512 if (T <= 1 and latent >= 512 and inter_dim >= 512) else (256 if (latent >= 256 and inter_dim >= 256) else 128)
+        bufs = _get_moe_scratch(dev, n_pairs, num_local, 1, inter_dim, x.dtype, scores.dtype, use_w8a8=False)
         inter = bufs["inter"]
-        _mxfp8_moe_fc1_direct_gemv_kernel[(num_local, triton.cdiv(inter_dim, bn1))](
+        _mxfp8_moe_fc1_pair_gemv_kernel[(n_pairs, triton.cdiv(inter_dim, bn1))](
             x,
             expert_ids,
             scores,
             up_weight,
             up_scale,
             inter,
-            n_pairs,
             ep_start,
+            num_local,
             inter_dim,
             latent,
             x.stride(0),
@@ -789,7 +899,6 @@ def mxfp8_sm90_fused_experts(
             up_scale.stride(1),
             inter.stride(0),
             TOPK=topk,
-            P_PAD=p_pad,
             CLAMP=float(clamp),
             INV_CLAMP=float(1.0 / clamp),
             BLOCK_N=bn1,
@@ -798,14 +907,14 @@ def mxfp8_sm90_fused_experts(
             num_stages=2,
         )
         out_buf = torch.zeros((T if use_atomic else n_pairs, latent), dtype=torch.float32, device=dev)
-        _mxfp8_moe_fc2_direct_gemv_kernel[(num_local, triton.cdiv(latent, bn2))](
+        _mxfp8_moe_fc2_pair_gemv_kernel[(n_pairs, triton.cdiv(latent, bn2))](
             inter,
             expert_ids,
             down_weight,
             down_scale,
             out_buf,
-            n_pairs,
             ep_start,
+            num_local,
             latent,
             inter_dim,
             inter.stride(0),
@@ -815,7 +924,6 @@ def mxfp8_sm90_fused_experts(
             down_scale.stride(1),
             out_buf.stride(0),
             TOPK=topk,
-            P_PAD=p_pad,
             ATOMIC_FINALIZE=use_atomic,
             BLOCK_N=bn2,
             BLOCK_K=bk,

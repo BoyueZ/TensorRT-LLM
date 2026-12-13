@@ -48,7 +48,7 @@ from .ops.moe.dep_lamport_sm90 import (
     tp_lamport_allreduce_sm90,
 )
 from .ops.router import fused_router
-from .ops.wide_residual_sm90 import wide_residual_norm_reads_sm90
+from .ops.wide_residual_sm90 import fused_rmsnorm_sm90, wide_residual_norm_reads_sm90
 
 _USE_SM90_LAMPORT = os.environ.get("TLLM_SHORTCUT_SM90_LAMPORT", "1") != "0"
 _USE_SM90_MOE_OVERLAP = os.environ.get("TLLM_SHORTCUT_SM90_MOE_OVERLAP", "1") != "0"
@@ -616,7 +616,11 @@ class ShortcutDecoder(DecoderModel):
         return self._apply_rows(weight, x, out_dtype=out_dtype)
 
     def _norm(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        return self._apply_rows(rms_norm, x, weight, self.eps)
+        if not self.batch_invariant:
+            res = fused_rmsnorm_sm90(x, weight, self.eps, round_input_bf16=(x.dtype == torch.float32))
+            if res is not None:
+                return res
+        return self._apply_rows(rms_norm, x.to(weight.dtype) if x.dtype != weight.dtype else x, weight, self.eps)
 
     _grouped_experts = staticmethod(grouped_experts)
 
@@ -866,7 +870,7 @@ class ShortcutDecoder(DecoderModel):
             if self.attn_dp
             else tp_reduce(mixed)
         )
-        routed = self.mm(self._norm(mixed.to(latent.dtype), p["fc2_norm"]), p["fc2_latent"])
+        routed = self.mm(self._norm(mixed, p["fc2_norm"]), p["fc2_latent"])
         return routed + self._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
 
     def _read_streams(
@@ -1108,9 +1112,7 @@ class _DecoderTarget:
                     main_stream.wait_event(join_evs[li])
                     mixed_local.record_stream(main_stream)
                     mixed = tp_reduce(mixed_local)
-                    routed = core.mm(
-                        core._norm(mixed.to(routed_in.dtype), p["fc2_norm"]), p["fc2_latent"]
-                    )
+                    routed = core.mm(core._norm(mixed, p["fc2_norm"]), p["fc2_latent"])
                     u = routed + core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
                 else:
                     if kind == _ATTN_MOE:

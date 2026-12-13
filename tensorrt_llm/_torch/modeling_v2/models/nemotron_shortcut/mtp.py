@@ -88,7 +88,7 @@ class DraftLayer:
         x = x + core.attention(
             local_layer,
             weights,
-            rms_norm(x, weights["norm_in"], core.eps),
+            core._norm(x, weights["norm_in"]),
             step,
             md,
             core.tp_reduce,
@@ -96,9 +96,9 @@ class DraftLayer:
             layer,
         )
         # Both expert paths consume the post-attention state of this ordinary residual block.
-        moe_input = rms_norm(x, weights["pre_moe_norm"], core.eps)
+        moe_input = core._norm(x, weights["pre_moe_norm"])
         x = x + core.moe(weights, moe_input, moe_input, sizes, core.tp_reduce)
-        return rms_norm(x, weights["final_norm"], core.eps)
+        return core._norm(x, weights["final_norm"])
 
 
 class DraftModel:

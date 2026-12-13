@@ -426,6 +426,17 @@ def mxfp8_sm90_gemv(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.T
     out = torch.empty((M, N), dtype=x.dtype, device=x.device)
     if M == 0:
         return out
+    if M == 1 and N >= 2048 and K >= 1024:
+        # Single-launch no-splitK M=1 GEMV (BLOCK_N=8, BLOCK_K=512 -> 512+ CTAs, zero reduce launch)
+        block_n = 8
+        block_k = 512 if K % 512 == 0 else 256
+        _mxfp8_sm90_gemv_vec_kernel[(triton.cdiv(N, block_n), 1)](
+            x, weight, weight_scale, out, M, N, K,
+            x.stride(0), weight.stride(0), weight_scale.stride(0), 0, out.stride(0),
+            M_STATIC=1, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=1,
+            num_warps=4, num_stages=2,
+        )
+        return out
     m_static = 1 if M == 1 else 16
     block_n = 16 if M == 1 else 32
     block_k = 256 if K >= 1024 else 128

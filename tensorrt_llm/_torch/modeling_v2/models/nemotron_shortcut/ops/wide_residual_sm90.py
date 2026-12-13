@@ -172,3 +172,65 @@ def wide_residual_norm_reads_sm90(
     )
     outs = [out0, out1] if len(reads) == 2 else [out0]
     return out_streams, outs
+
+
+@triton.jit
+def _fused_rmsnorm_sm90_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    x_stride,
+    eps,
+    H: tl.constexpr,
+    H_PAD: tl.constexpr,
+    ROUND_INPUT_BF16: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """Single-launch RMSNorm (optionally rounding FP32 input to BF16 first for exact fc2_norm)."""
+    row = tl.program_id(0).to(tl.int64)
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
+    cols = tl.arange(0, H_PAD)
+    mask = cols < H
+    xv = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=0.0)
+    if ROUND_INPUT_BF16:
+        xf = xv.to(tl.bfloat16).to(tl.float32)
+    else:
+        xf = xv.to(tl.float32)
+    xf = tl.where(mask, xf, 0.0)
+    inv = tl.math.rsqrt(tl.sum(xf * xf, axis=0) * (1.0 / H) + eps)
+    wf = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + row * H + cols, ((xf * inv) * wf).to(tl.bfloat16), mask=mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def fused_rmsnorm_sm90(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, *, round_input_bf16: bool = False
+) -> torch.Tensor | None:
+    if (
+        not x.is_cuda
+        or x.ndim != 2
+        or x.stride(1) != 1
+        or weight.dtype != torch.bfloat16
+        or x.shape[0] == 0
+        or x.shape[1] > 8192
+    ):
+        return None
+    rows, H = x.shape
+    out = torch.empty((rows, H), dtype=torch.bfloat16, device=x.device)
+    pdl = get_env_enable_pdl()
+    _fused_rmsnorm_sm90_kernel[(rows,)](
+        x,
+        weight,
+        out,
+        x.stride(0),
+        float(eps),
+        H=H,
+        H_PAD=triton.next_power_of_2(H),
+        ROUND_INPUT_BF16=round_input_bf16,
+        USE_PDL=pdl,
+        num_warps=4 if H <= 1024 else 8,
+        launch_pdl=pdl,
+    )
+    return out
