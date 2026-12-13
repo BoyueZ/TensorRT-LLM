@@ -12,8 +12,16 @@ import torch
 from torch.nn import functional as F
 
 from .attention_metadata import generation_width
+from .ops.gdp_norm import gated_rmsnorm, supports_gated_rmsnorm
+from .ops.gdp_recurrent import ordered_prefill, supports_ordered_prefill
 from .ops.ssm.causal_conv import causal_conv_prefill, causal_conv_update
 from .ops.ssm.gdp import gdp_decode, gdp_recurrent
+from .ops.ssm.gdp_sm90 import (
+    chunked_gdp_prefill_sm90,
+    fused_decay_beta,
+    fused_verify_conv_sm90,
+    gdp_decode_strided,
+)
 
 
 def _verify_conv(
@@ -91,6 +99,7 @@ class GdpStep:
     bounds: torch.Tensor | None
     long_bounds: torch.Tensor | None
     intermediate_rows: torch.Tensor | None
+    longest_context: int = 0
 
 
 def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
@@ -101,6 +110,7 @@ def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
     slots = meta.state_indices[: md.seq_lens.shape[0]]
     decodes = slots.shape[0] - contexts
     width = generation_width(n_rows - ctx_tokens, decodes)
+    longest = int(md.seq_lens[:contexts].max()) if contexts else 0
     return GdpStep(
         contexts,
         ctx_tokens,
@@ -111,6 +121,7 @@ def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
         meta.query_start_loc[: contexts + 1] if contexts else None,
         meta.query_start_loc_long[: contexts + 1] if contexts else None,
         md.kv_cache_manager.intermediate_state_indices[:decodes] if decodes and width > 1 else None,
+        longest,
     )
 
 
@@ -133,7 +144,8 @@ def gdp_mixer(
     contexts, ctx_tokens, decodes = step.contexts, step.ctx_tokens, step.decodes
     tokens_per_decode, slots = step.width, step.slots
     cache = md.kv_cache_manager.mamba_layer_cache(layer_idx)
-    rows = raw
+    convolved = None
+    tail = None
     if contexts:
         offsets = step.bounds
         resumed = step.resumed
@@ -147,60 +159,126 @@ def gdp_mixer(
             resumed,
             convolved.T,
         )
-        rows = convolved
     if decodes:
         tail = raw[ctx_tokens:]
         if tokens_per_decode > 1:
             intermediate_rows = step.intermediate_rows
-            tail = _verify_conv(
-                tail,
-                layer["gdp_conv"],
-                cache,
-                slots[contexts:],
-                intermediate_rows,
-                tokens_per_decode,
+            fused = (
+                None
+                if core.batch_invariant
+                else fused_verify_conv_sm90(
+                    tail,
+                    layer["gdp_conv"],
+                    cache.conv,
+                    cache.intermediate_conv_window,
+                    slots[contexts:],
+                    intermediate_rows,
+                    tokens_per_decode,
+                )
+            )
+            tail = (
+                fused
+                if fused is not None
+                else _verify_conv(
+                    tail,
+                    layer["gdp_conv"],
+                    cache,
+                    slots[contexts:],
+                    intermediate_rows,
+                    tokens_per_decode,
+                )
             )
         else:
             causal_conv_update(tail.unsqueeze(-1), layer["gdp_conv"], cache.conv, slots[contexts:])
-        rows = torch.cat((convolved, tail)) if contexts else tail
+
     h, m, dv, dk = core.gdp_heads, core.m, core.gdp_dv, core.gdp_dk
-    # The family runs one key group per value head.
-    v, k, q = rows.split((m * h * dv, m * h * dk, h * dk), dim=-1)
-    v = v.reshape(-1, m, h, dv)
-    k = k.reshape(-1, m, h, dk)
-    q = q.reshape(-1, h, dk)
-    log_decay = -layer["gdp_a_log"].float().exp() * F.softplus(time.float() + layer["gdp_dt_bias"])
-    log_decay = log_decay.clamp_min(-core.gdp_g_clamp_value)
-    beta = beta.sigmoid().view(-1, m, h)
-    out = x.new_empty((x.shape[0], h, dv))
-    if contexts:
-        out[:ctx_tokens] = _prefill(
-            q[:ctx_tokens],
-            k[:ctx_tokens],
-            v[:ctx_tokens],
-            log_decay[:ctx_tokens],
-            beta[:ctx_tokens],
-            cache.temporal,
-            slots[:contexts].long(),
-            resumed,
-            step.long_bounds,
+    if (
+        not core.batch_invariant
+        and time.is_cuda
+        and time.stride(-1) == 1
+        and beta.stride(-1) == 1
+    ):
+        log_decay, g_lin, beta = fused_decay_beta(
+            time, beta, layer["gdp_a_log"], layer["gdp_dt_bias"], core.gdp_g_clamp_value, m, h
         )
+    else:
+        log_decay = -layer["gdp_a_log"].float().exp() * F.softplus(time.float() + layer["gdp_dt_bias"])
+        log_decay = log_decay.clamp_min(-core.gdp_g_clamp_value)
+        g_lin = None
+        beta = beta.sigmoid().view(-1, m, h)
+
+    out = None if (contexts and not decodes) else x.new_empty((x.shape[0], h, dv))
+    if contexts:
+        assert convolved is not None
+        vc, kc, qc = convolved.split((m * h * dv, m * h * dk, h * dk), dim=-1)
+        vc, kc, qc = vc.reshape(-1, m, h, dv), kc.reshape(-1, m, h, dk), qc.reshape(-1, h, dk)
+        prefilled = None
+        if not core.batch_invariant:
+            prefilled = chunked_gdp_prefill_sm90(
+                qc,
+                kc,
+                vc,
+                log_decay[:ctx_tokens],
+                beta[:ctx_tokens],
+                cache.temporal,
+                slots[:contexts],
+                resumed,
+                step.long_bounds,
+                step.longest_context,
+            )
+        if prefilled is None:
+            ctx_args = (qc, kc, vc, log_decay[:ctx_tokens], beta[:ctx_tokens], cache.temporal)
+            if not core.batch_invariant and supports_ordered_prefill(*ctx_args):
+                prefilled = ordered_prefill(
+                    *ctx_args, slots[:contexts].long(), resumed, step.long_bounds
+                )
+            else:
+                prefilled = _prefill(
+                    *ctx_args, slots[:contexts].long(), resumed, step.long_bounds
+                )
+        if out is None:
+            out = prefilled
+        else:
+            out[:ctx_tokens] = prefilled
+
     if decodes:
+        assert tail is not None
+        vd, kd, qd = tail.split((m * h * dv, m * h * dk, h * dk), dim=-1)
+        vd, kd, qd = vd.reshape(-1, m, h, dv), kd.reshape(-1, m, h, dk), qd.reshape(-1, h, dk)
         state = cache.temporal
         intermediate = cache.intermediate_ssm if tokens_per_decode > 1 else None
-        gdp_decode(
-            q[ctx_tokens:].contiguous(),
-            k[ctx_tokens:].contiguous(),
-            v[ctx_tokens:].contiguous(),
-            log_decay[ctx_tokens:].exp().contiguous(),
-            beta[ctx_tokens:].contiguous(),
-            state,
-            slots[contexts:],
-            out[ctx_tokens:],
-            intermediate,
-            intermediate_rows if tokens_per_decode > 1 else None,
-            tokens_per_decode,
-        )
+        g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp().contiguous()
+        if not core.batch_invariant and qd.is_cuda:
+            gdp_decode_strided(
+                qd,
+                kd,
+                vd,
+                g_dec,
+                beta[ctx_tokens:],
+                state,
+                slots[contexts:],
+                out[ctx_tokens:],
+                intermediate,
+                step.intermediate_rows if tokens_per_decode > 1 else None,
+                tokens_per_decode,
+            )
+        else:
+            gdp_decode(
+                qd.contiguous(),
+                kd.contiguous(),
+                vd.contiguous(),
+                g_dec.contiguous(),
+                beta[ctx_tokens:].contiguous(),
+                state,
+                slots[contexts:],
+                out[ctx_tokens:],
+                intermediate,
+                step.intermediate_rows if tokens_per_decode > 1 else None,
+                tokens_per_decode,
+            )
+
+    if not core.batch_invariant and supports_gated_rmsnorm(out, gate, layer["gdp_norm"]):
+        return gated_rmsnorm(out, gate, layer["gdp_norm"], core.gdp_eps)
     gated = out.float() * F.silu(gate.float().reshape_as(out))
     normalized = gated * torch.rsqrt(gated.square().mean(-1, keepdim=True) + core.gdp_eps)
     return (normalized.flatten(1) * layer["gdp_norm"].float()).to(x.dtype)
