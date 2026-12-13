@@ -53,6 +53,7 @@ from .ops.wide_residual_sm90 import fused_rmsnorm_sm90, wide_residual_norm_reads
 _USE_SM90_LAMPORT = os.environ.get("TLLM_SHORTCUT_SM90_LAMPORT", "1") != "0"
 _USE_SM90_MOE_OVERLAP = os.environ.get("TLLM_SHORTCUT_SM90_MOE_OVERLAP", "1") != "0"
 _USE_SM90_DEP_SHARDED_HEAD = os.environ.get("TLLM_SHORTCUT_SM90_DEP_SHARDED_HEAD", "1") != "0"
+_USE_SM90_CUTE_BF16_GEMV = os.environ.get("TLLM_SHORTCUT_SM90_CUTE_BF16_GEMV", "1") != "0"
 from .ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
     qsa_paged_kv_store_nvfp4_sm90,
@@ -525,18 +526,24 @@ class ShortcutDecoder(DecoderModel):
 
                     # Pre-warm only the exact dense K-dims present in this layout (cuts startup by ~3 min).
                     k_dims = {self.hidden}
+                    bf16_k_dims = {self.hidden, self.latent}
                     for p in self._layers:
                         for kname in ("shared_up", "shared_down", "gdp_in", "gdp_out", "mlp_up", "mlp_down"):
                             v = p.get(kname)
                             wt = getattr(getattr(v, "__self__", None), "weight", None)
                             if wt is not None and wt.ndim == 2 and wt.shape[1] >= 1024 and wt.shape[1] % 128 == 0:
                                 k_dims.add(int(wt.shape[1]))
+                        for kname in ("qkv", "o", "fc1_latent", "fc2_latent"):
+                            v = p.get(kname)
+                            if isinstance(v, torch.Tensor) and v.ndim == 2 and v.shape[0] >= 512 and v.shape[0] % 128 == 0:
+                                bf16_k_dims.add(int(v.shape[0]))
                     warmup_cute_dense_gemv_sm90(
                         tuple(sorted(k_dims)),
                         moe_latent=self.latent,
                         moe_inter=self.expert_inter,
                         moe_topk=self.topk,
                         moe_clamp=self.clamp,
+                        bf16_k_dims=tuple(sorted(bf16_k_dims)) if _USE_SM90_CUTE_BF16_GEMV else (),
                     )
                 except Exception:
                     pass
@@ -633,6 +640,24 @@ class ShortcutDecoder(DecoderModel):
     def mm(
         self, x: torch.Tensor, weight: Any, *, out_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
+        if (
+            _USE_SM90_CUTE_BF16_GEMV
+            and out_dtype is None
+            and not self.batch_invariant
+            and isinstance(weight, torch.Tensor)
+            and x.ndim == 2
+            and x.shape[0] == 1
+            and x.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and weight.shape[0] >= 512
+            and weight.shape[0] % 128 == 0
+            and weight.stride(0) == 1
+            and x.is_cuda
+        ):
+            from .ops.gemm.mxfp8_cute_sm90 import bf16_cute_dense_gemv_sm90
+
+            return bf16_cute_dense_gemv_sm90(x.contiguous(), weight.t(), warps_per_cta=1)
         return self._apply_rows(weight, x, out_dtype=out_dtype)
 
     def _norm(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
