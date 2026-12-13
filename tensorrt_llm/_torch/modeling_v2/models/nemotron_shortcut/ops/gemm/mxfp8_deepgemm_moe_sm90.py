@@ -499,15 +499,15 @@ def deepgemm_moe_contiguous_sm90(
     ep_rank: int,
     clamp: float,
 ) -> torch.Tensor:
-    """Zero-argsort contiguous DeepGEMM MoE for prefill; sub-chunks huge T > 4096 to bound peak HBM."""
+    """Zero-argsort contiguous DeepGEMM MoE for prefill; sub-chunks huge T > 8192 (DEP allgather) to bound peak HBM."""
     T = x.shape[0]
-    if T <= 4096:
+    if T <= 8192:
         return _deepgemm_moe_contiguous_chunk(
             x, expert_ids, scores, up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp
         )
     out = torch.empty((T, x.shape[1]), dtype=torch.float32, device=x.device)
-    for t0 in range(0, T, 4096):
-        t1 = min(t0 + 4096, T)
+    for t0 in range(0, T, 8192):
+        t1 = min(t0 + 8192, T)
         out[t0:t1] = _deepgemm_moe_contiguous_chunk(
             x[t0:t1], expert_ids[t0:t1], scores[t0:t1],
             up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp,

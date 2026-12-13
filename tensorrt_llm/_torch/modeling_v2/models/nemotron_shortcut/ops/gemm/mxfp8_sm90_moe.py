@@ -934,7 +934,7 @@ def mxfp8_sm90_fused_experts(
 
     # Wave 7 DeepGEMM SM90 grouped FP8 MoE fast path when weights are 128x128 aligned
     if use_128 and use_atomic and force_mode is None and inter_dim % 128 == 0 and latent % 128 == 0:
-        if 32 <= T <= 512:
+        if 64 <= T <= 512:
             from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_masked_sm90
 
             return deepgemm_moe_masked_sm90(
