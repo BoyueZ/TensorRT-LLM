@@ -624,6 +624,13 @@ def _compile_moe_fc2(k_dim: int, topk: int, warps_per_cta: int = 4):
     )
 
 
+def warmup_cute_dense_gemv_sm90(k_dims: tuple[int, ...] = (1024, 2560, 4096, 5632, 7168)) -> None:
+    """Pre-compile CuTe DSL LDG.E.128 GEMV kernels during startup to avoid first-step JIT spikes."""
+    for k in k_dims:
+        for m in (1, 2, 3):
+            _compile_dense(m, k, 8)
+
+
 def mxfp8_cute_dense_gemv_sm90(
     x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor, warps_per_cta: int = 8
 ) -> torch.Tensor:

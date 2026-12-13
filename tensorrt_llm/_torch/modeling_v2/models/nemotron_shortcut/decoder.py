@@ -520,6 +520,13 @@ class ShortcutDecoder(DecoderModel):
                         f"Nemotron Shortcut SM90 dual-stream MoE/mixer overlap active "
                         f"(layers={len(self._layers)}, attn_dp={self.attn_dp})"
                     )
+                try:
+                    from .ops.gemm.mxfp8_cute_sm90 import warmup_cute_dense_gemv_sm90
+
+                    k_set = tuple(sorted({self.hidden, self.latent, self.hidden * 2} & {1024, 2560, 4096, 5632, 7168}) or (self.hidden,))
+                    warmup_cute_dense_gemv_sm90(tuple(sorted({1024, 2560, 4096, 5632, 7168} | set(k_set))))
+                except Exception:
+                    pass
 
     def _attention_views(self, prefix: str) -> dict:
         views = {"qkv": self._matrix_view(f"{prefix}qkv"), "o": self._matrix_view(f"{prefix}o")}
