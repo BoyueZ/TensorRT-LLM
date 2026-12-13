@@ -523,8 +523,16 @@ class ShortcutDecoder(DecoderModel):
                 try:
                     from .ops.gemm.mxfp8_cute_sm90 import warmup_cute_dense_gemv_sm90
 
+                    # Pre-warm only the exact dense K-dims present in this layout (cuts startup by ~3 min).
+                    k_dims = {self.hidden}
+                    for p in self._layers:
+                        for kname in ("shared_up", "shared_down", "gdp_in", "gdp_out", "mlp_up", "mlp_down"):
+                            v = p.get(kname)
+                            wt = getattr(getattr(v, "__self__", None), "weight", None)
+                            if wt is not None and wt.ndim == 2 and wt.shape[1] >= 1024 and wt.shape[1] % 128 == 0:
+                                k_dims.add(int(wt.shape[1]))
                     warmup_cute_dense_gemv_sm90(
-                        (1024, 1792, 2560, 3584, 4096, 5632, 7168),
+                        tuple(sorted(k_dims)),
                         moe_latent=self.latent,
                         moe_inter=self.expert_inter,
                         moe_topk=self.topk,

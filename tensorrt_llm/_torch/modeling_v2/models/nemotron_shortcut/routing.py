@@ -152,11 +152,12 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             "kv_cache_config.enable_kv_pool_rebalance=False."
         )
     if (
-        effective_mamba_ssm_cache_dtype(model_config, cache.mamba_ssm_cache_dtype) != torch.float32
+        effective_mamba_ssm_cache_dtype(model_config, cache.mamba_ssm_cache_dtype)
+        not in (torch.float32, torch.float16)
         or cache.mamba_ssm_stochastic_rounding
     ):
         raise NoTarget(
-            "The text decoder requires FP32 recurrent state without stochastic rounding."
+            "The text decoder requires FP32 or FP16 recurrent state without stochastic rounding."
         )
     sm90_bf16_pp2 = (
         compute_capability == (9, 0)

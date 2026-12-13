@@ -69,7 +69,7 @@ def _prefill(
     # epsilon offset when converting very small linear gates back to logs.
     gates = log_decay.new_zeros(tokens, steps, heads)
     gates[:, 0] = log_decay
-    initial = torch.where(resumed[:, None, None, None].bool(), pool[slots], 0.0)
+    initial = torch.where(resumed[:, None, None, None].bool(), pool[slots].float(), 0.0)
     # The recurrent op reads and writes a contiguous [request, head, V, K] pool.
     # The cache manager may expose a strided plane, so scatter the final states back.
     local_slots = torch.arange(slots.numel(), device=slots.device, dtype=torch.int64)
@@ -84,7 +84,7 @@ def _prefill(
         slots=local_slots,
         cu_seqlens=bounds * steps,
     )
-    pool[slots] = initial
+    pool[slots] = initial.to(pool.dtype)
     return output.squeeze(0).unflatten(0, (tokens, steps))[:, -1]
 
 

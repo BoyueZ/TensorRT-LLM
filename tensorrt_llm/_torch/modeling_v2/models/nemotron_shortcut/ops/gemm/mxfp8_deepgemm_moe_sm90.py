@@ -194,7 +194,7 @@ def _masked_unpermute_sum_kernel(
 
 
 def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs):
-    """Single grow-only shared scratch per (dev, E_loc, latent, inter) — avoids pinning ~1 GiB across graph sizes."""
+    """Single grow-only contiguous scratch per (dev, E_loc, latent, inter) — satisfies DeepGEMM stride(0)==M*K."""
     key = (dev, E_loc, latent, inter)
     b = _DG_MASKED_SCRATCH.get(key)
     if b is None or b["cap_m"] < max_m or b["cap_p"] < n_pairs:
@@ -206,24 +206,24 @@ def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs):
             masked_m=torch.empty((E_loc,), dtype=torch.int32, device=dev),
             pair_e=torch.empty((cap_p,), dtype=torch.int32, device=dev),
             pair_slot=torch.empty((cap_p,), dtype=torch.int32, device=dev),
-            a1=torch.empty((E_loc, cap_m, latent), dtype=torch.float8_e4m3fn, device=dev),
-            sa1_cm=torch.empty((E_loc, latent // 128, cap_m), dtype=torch.float32, device=dev),
-            h1=torch.empty((E_loc, cap_m, inter), dtype=torch.bfloat16, device=dev),
-            a2=torch.empty((E_loc, cap_m, inter), dtype=torch.float8_e4m3fn, device=dev),
-            sa2_cm=torch.empty((E_loc, inter // 128, cap_m), dtype=torch.float32, device=dev),
-            y2=torch.empty((E_loc, cap_m, latent), dtype=torch.bfloat16, device=dev),
+            a1_flat=torch.empty((E_loc * cap_m * latent,), dtype=torch.float8_e4m3fn, device=dev),
+            sa1_flat=torch.empty((E_loc * (latent // 128) * cap_m,), dtype=torch.float32, device=dev),
+            h1_flat=torch.empty((E_loc * cap_m * inter,), dtype=torch.bfloat16, device=dev),
+            a2_flat=torch.empty((E_loc * cap_m * inter,), dtype=torch.float8_e4m3fn, device=dev),
+            sa2_flat=torch.empty((E_loc * (inter // 128) * cap_m,), dtype=torch.float32, device=dev),
+            y2_flat=torch.empty((E_loc * cap_m * latent,), dtype=torch.bfloat16, device=dev),
         )
         _DG_MASKED_SCRATCH[key] = b
     return dict(
         masked_m=b["masked_m"],
         pair_e=b["pair_e"][:n_pairs],
         pair_slot=b["pair_slot"][:n_pairs],
-        a1=b["a1"][:, :max_m, :],
-        sa1_cm=b["sa1_cm"][:, :, :max_m],
-        h1=b["h1"][:, :max_m, :],
-        a2=b["a2"][:, :max_m, :],
-        sa2_cm=b["sa2_cm"][:, :, :max_m],
-        y2=b["y2"][:, :max_m, :],
+        a1=b["a1_flat"][: E_loc * max_m * latent].view(E_loc, max_m, latent),
+        sa1_cm=b["sa1_flat"][: E_loc * (latent // 128) * max_m].view(E_loc, latent // 128, max_m),
+        h1=b["h1_flat"][: E_loc * max_m * inter].view(E_loc, max_m, inter),
+        a2=b["a2_flat"][: E_loc * max_m * inter].view(E_loc, max_m, inter),
+        sa2_cm=b["sa2_flat"][: E_loc * (inter // 128) * max_m].view(E_loc, inter // 128, max_m),
+        y2=b["y2_flat"][: E_loc * max_m * latent].view(E_loc, max_m, latent),
     )
 
 
