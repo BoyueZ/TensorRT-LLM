@@ -932,9 +932,10 @@ def mxfp8_sm90_fused_experts(
     use_atomic = not deterministic and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
     use_128 = up_scale.dtype == torch.float32
 
-    # Wave 7 DeepGEMM SM90 grouped FP8 MoE fast path when weights are 128x128 aligned
+    # Wave 7/8d DeepGEMM SM90 grouped FP8 MoE fast path when weights are 128x128 aligned.
+    # Always route to sync-free masked DeepGEMM while CUDA-graph capturing (e.g. DEP8 MBS=64 -> T=1536).
     if use_128 and use_atomic and force_mode is None and inter_dim % 128 == 0 and latent % 128 == 0:
-        if 64 <= T <= 512:
+        if 64 <= T <= 512 or (T > 512 and torch.cuda.is_current_stream_capturing()):
             from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_masked_sm90
 
             return deepgemm_moe_masked_sm90(
