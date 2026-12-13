@@ -1208,6 +1208,24 @@ class DepShardedLmHeadSm90(nn.Module):
     def mapping(self) -> Any:
         return self._head.mapping
 
+    @property
+    def num_embeddings(self) -> int:
+        return self._vocab
+
+    @property
+    def embedding_dim(self) -> int:
+        return self._hidden
+
+    @property
+    def output_dtype(self) -> Any:
+        return getattr(self._head, "output_dtype", None)
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self._head, name)
+
     def ensure_lamport(self, device: torch.device) -> None:
         if self._lam_init:
             return
