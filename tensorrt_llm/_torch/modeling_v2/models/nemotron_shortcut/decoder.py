@@ -1282,20 +1282,24 @@ class DepShardedLmHeadSm90(nn.Module):
                 self._mapping,
                 self._hidden,
                 self._shard,
-                max_rows=64,
+                max_rows=256 if self._dp >= 8 else 64,
                 elem_bytes=4,
                 device=device,
             )
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         m = x.shape[0]
-        if self._lam is not None and torch.cuda.is_current_stream_capturing() and self._lam.fits_rows(m, 4):
+        capturing = torch.cuda.is_current_stream_capturing()
+        if self._lam is not None and capturing and self._lam.fits_rows(m, 4):
             x_all = dep_lmhead_allgather_bf16_sm90(x, self._lam)
             shard_out = self._head(x_all)
             return dep_lmhead_alltoall_transpose_sm90(shard_out, self._lam)
-        m_t = torch.tensor([m], dtype=torch.int64, device=x.device)
-        m_all = allgather(m_t, None, self._tp_group, self._pg)
-        max_m = int(m_all.max().item())
+        if capturing:
+            max_m = m
+        else:
+            m_t = torch.tensor([m], dtype=torch.int64, device=x.device)
+            m_all = allgather(m_t, None, self._tp_group, self._pg)
+            max_m = int(m_all.max().item())
         if max_m == 0:
             return x.new_empty((0, self._vocab))
         if m < max_m:
