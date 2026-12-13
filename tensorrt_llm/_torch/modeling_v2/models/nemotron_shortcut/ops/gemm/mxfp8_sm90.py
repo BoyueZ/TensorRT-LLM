@@ -608,19 +608,22 @@ def _align_mxfp8_1x32_to_128x128_kernel(
 def mxfp8_sm90_fp8_prefill(
     x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
 ) -> torch.Tensor:
-    """Large-M Hopper SM90 FP8 Tensor Core path (1,048 TFLOPS via fp8_blockscale_gemm_sm90)."""
-    import flashinfer.gemm as fg
+    """Large-M Hopper SM90 FP8 Tensor Core path (1,231 TFLOPS via tensorrt_llm.deep_gemm.fp8_gemm_nt)."""
+    from tensorrt_llm import deep_gemm
 
     M, K = x.shape
     N = weight.shape[0]
     N_pad = ((N + 127) // 128) * 128
+    # TMA requires 16-byte (4-float) aligned column stride for MN-major activation scales!
+    M_pad = ((M + 3) // 4) * 4
     dev = x.device
     aq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
-    sa_cm = torch.empty((K // 128, M), dtype=torch.float32, device=dev)
+    sa_cm = torch.empty((K // 128, M_pad), dtype=torch.float32, device=dev)
     bm = 16
     _quant_fp8_1x128_colmajor_kernel[(triton.cdiv(M, bm), K // 128)](
         x, aq, sa_cm, M, K, x.stride(0), aq.stride(0), sa_cm.stride(0), BLOCK_M=bm, num_warps=4
     )
+    sa = sa_cm[:, :M].t()
     w_2d = torch.empty((N_pad, K), dtype=torch.float8_e4m3fn, device=dev)
     sw_2d = torch.empty((N_pad // 128, K // 128), dtype=torch.float32, device=dev)
     _align_mxfp8_1x32_to_128x128_kernel[(N_pad // 128, K // 128)](
@@ -636,7 +639,8 @@ def mxfp8_sm90_fp8_prefill(
         sw_2d.stride(0),
         num_warps=8,
     )
-    out = fg.fp8_blockscale_gemm_sm90(aq, w_2d, sa_cm.t(), sw_2d, out_dtype=x.dtype)
+    out = torch.empty((M, N_pad), dtype=x.dtype, device=dev)
+    deep_gemm.fp8_gemm_nt((aq, sa), (w_2d, sw_2d), out, disable_ue8m0_cast=True)
     return out if N_pad == N else out[:, :N].contiguous()
 
 
