@@ -32,6 +32,9 @@ from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
 from .indexer import IndexPlan, IndexState
 from .lora import ShortcutLoraOwner
 from .moe import clamped_relu2, grouped_experts, routing_weights
+from .ops.clamped_relu2_triton import fused_clamped_relu2
+from .ops.router import fused_router
+from .ops.wide_residual_sm90 import wide_residual_norm_reads_sm90
 from .ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
     qsa_paged_kv_store_nvfp4_sm90,
@@ -489,6 +492,7 @@ class ShortcutDecoder(DecoderModel):
             views[name] = self._matrix_view(f"{prefix}{name}")
         for name in ("router_bias", "fc2_norm"):
             views[name] = w[f"{prefix}{name}"]
+        views["router_t"] = w[f"{prefix}router"].t()
         # Some checkpoints keep the repeated prediction layer's experts in BF16.
         views["expert_op"] = (
             grouped_experts
@@ -701,7 +705,8 @@ class ShortcutDecoder(DecoderModel):
         layer: int | None = None,
         lora_params: Any = None,
     ) -> torch.Tensor:
-        h = clamped_relu2(self._adapted_mm(x, up, "up", layer, lora_params), self.clamp)
+        up_out = self._adapted_mm(x, up, "up", layer, lora_params)
+        h = clamped_relu2(up_out, self.clamp) if self.batch_invariant else fused_clamped_relu2(up_out, self.clamp)
         return tp_reduce(self._adapted_mm(h, down, "down", layer, lora_params))
 
     def _dp_sizes(self, all_rank_num_tokens: Sequence[int], rows: int) -> list[int] | None:
@@ -723,8 +728,16 @@ class ShortcutDecoder(DecoderModel):
         sizes: list[int] | None,
         tp_reduce: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
-        logits = self.mm(routed_in, p["router"], out_dtype=torch.float32)
-        weights, ids = routing_weights(logits, p["router_bias"], self.topk, self.routed_scale)
+        routed_sel = (
+            None
+            if self.batch_invariant
+            else fused_router(routed_in, p["router_t"], p["router_bias"], self.topk, self.routed_scale)
+        )
+        if routed_sel is not None:
+            weights, ids = routed_sel
+        else:
+            logits = self.mm(routed_in, p["router"], out_dtype=torch.float32)
+            weights, ids = routing_weights(logits, p["router_bias"], self.topk, self.routed_scale)
         latent = self.mm(routed_in, p["fc1_latent"])
         if self.attn_dp:
             latent, ids, weights = [
@@ -760,7 +773,15 @@ class ShortcutDecoder(DecoderModel):
         pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
         reads: Sequence[tuple[torch.Tensor, torch.Tensor]],
         read_streams: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+        *,
+        store_streams: bool = True,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        if not self.batch_invariant:
+            res = wide_residual_norm_reads_sm90(
+                streams, pending, tuple(reads), self.eps, store_streams=store_streams
+            )
+            if res is not None:
+                return res
         if pending is not None:
             update, write, retain = pending
             streams = torch.addcmul(
@@ -947,7 +968,7 @@ class _DecoderTarget:
             return streams[:, 0].to(core.dtype)
 
         _, (out,) = core._norm_reads(
-            streams, pending, ((core._readout, core.w["final_norm"]),), read_streams
+            streams, pending, ((core._readout, core.w["final_norm"]),), read_streams, store_streams=False
         )
         return out
 
@@ -1011,6 +1032,119 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 model_config.mapping,
                 use_separate_draft_kv_cache=should_use_separate_draft_kv_cache(spec),
             )
+            # Overlap Mamba/GDP state promotion on a side stream beside MTP draft passes.
+            if (
+                getattr(self.spec_worker, "is_mtp_eagle", False)
+                and not getattr(self.spec_worker, "_uses_external_shared_target_kv", True)
+                and getattr(self.spec_worker, "_promotion_stream", None) is None
+                and not self.model.batch_invariant
+            ):
+                self.spec_worker._promotion_stream = torch.cuda.Stream()
+                self.spec_worker._promotion_done = torch.cuda.Event()
+            if (
+                not self.model.batch_invariant
+                and getattr(self.spec_worker, "is_mtp_eagle", False)
+            ):
+                from tensorrt_llm._torch.speculative import interface as _spec_iface
+
+                from .ops.draft_loop import MAX_BATCH as _FA_MAX_B
+                from .ops.draft_loop import MAX_DRAFT_LEN as _FA_MAX_K
+                from .ops.draft_loop import fused_accept as _fused_accept
+
+                worker = self.spec_worker
+                orig_accept = worker.sample_and_accept_draft_tokens
+                orig_prep1 = worker.prepare_1st_drafter_inputs
+                worker._fused_draft0_ids = None
+
+                def _shortcut_sample_and_accept(input_ids, logits, attn_metadata, spec_metadata):
+                    worker._fused_draft0_ids = None
+                    bs = attn_metadata.num_seqs
+                    dl = spec_metadata.runtime_draft_len
+                    if (
+                        attn_metadata.num_contexts == 0
+                        and 1 <= bs <= _FA_MAX_B
+                        and 1 <= dl <= _FA_MAX_K
+                        and worker.guided_decoder is None
+                        and worker.sa_enhancer is None
+                        and not getattr(worker, "_auxiliary_state_handlers", None)
+                        and worker._verifies_target_by_argmax()
+                        and getattr(spec_metadata, "is_all_greedy_sample", False)
+                        and not getattr(spec_metadata, "is_ragged_verify", False)
+                        and spec_metadata.draft_tokens is not None
+                        and spec_metadata.draft_tokens.is_contiguous()
+                    ):
+                        if logits.dim() == 1:
+                            logits = logits.unsqueeze(0)
+                        target_tokens = worker._sample_tokens_for_batch(
+                            logits, spec_metadata, 0, bs
+                        )
+                        force = worker.force_num_accepted_tokens
+                        is_warmup = (
+                            spec_metadata.is_cuda_graph
+                            and not torch.cuda.is_current_stream_capturing()
+                        )
+                        force_mode, base_total, frac = 0, 0, 0.0
+                        counter = pool = spec_metadata.batch_indices_cuda
+                        if force != 0.0 and not is_warmup:
+                            int_part = int(force)
+                            frac = force - int_part
+                            base_total = min(int_part + 1, dl + 1)
+                            if frac > 0.0 and base_total < dl + 1:
+                                worker._ensure_force_accept_rng_state(target_tokens.device)
+                                force_mode = 2
+                                counter = worker._force_accept_rng_counter
+                                pool = worker._force_accept_rng_pool
+                            else:
+                                force_mode = 1
+                        accepted, num_accepted, draft0_ids = _fused_accept(
+                            target_tokens,
+                            spec_metadata.draft_tokens,
+                            counter,
+                            pool,
+                            batch_size=bs,
+                            draft_len=dl,
+                            force_mode=force_mode,
+                            base_total=base_total,
+                            frac=frac,
+                            counter_stride=_spec_iface._FORCE_ACCEPT_RNG_COUNTER_STRIDE,
+                            slot_stride=_spec_iface._FORCE_ACCEPT_RNG_SLOT_STRIDE,
+                            pool_size=_spec_iface._FORCE_ACCEPT_RNG_POOL_SIZE,
+                        )
+                        worker._fused_draft0_ids = draft0_ids
+                        return accepted, num_accepted
+                    return orig_accept(input_ids, logits, attn_metadata, spec_metadata)
+
+                def _shortcut_prepare_1st(
+                    input_ids,
+                    position_ids,
+                    hidden_states,
+                    accepted_tokens,
+                    attn_metadata,
+                    spec_metadata,
+                    draft_model,
+                ):
+                    ids0 = worker._fused_draft0_ids
+                    if ids0 is not None:
+                        worker._fused_draft0_ids = None
+                        return {
+                            "input_ids": ids0,
+                            "position_ids": position_ids,
+                            "hidden_states": hidden_states,
+                            "attn_metadata": attn_metadata,
+                            "spec_metadata": spec_metadata,
+                        }
+                    return orig_prep1(
+                        input_ids,
+                        position_ids,
+                        hidden_states,
+                        accepted_tokens,
+                        attn_metadata,
+                        spec_metadata,
+                        draft_model,
+                    )
+
+                worker.sample_and_accept_draft_tokens = _shortcut_sample_and_accept
+                worker.prepare_1st_drafter_inputs = _shortcut_prepare_1st
 
     def set_guided_decoder(self, guided_decoder: Any) -> bool:
         return self.spec_worker is not None and self.spec_worker.set_guided_decoder(guided_decoder)

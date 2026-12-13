@@ -12,6 +12,7 @@ from torch.nn import functional as F
 
 from .attention_metadata import attention_step_args
 from .decoder import rms_norm
+from .ops.clamped_relu2_triton import mtp_embed_eh_norm_sm90
 
 
 class DraftLayer:
@@ -61,17 +62,27 @@ class DraftLayer:
             if peer_active:
                 core.moe(weights, hidden_states, hidden_states, sizes, core.tp_reduce)
             return hidden_states
-        embedding = F.embedding(input_ids.long(), embed_tokens)
-        x = core.mm(
-            torch.cat(
-                (
-                    rms_norm(embedding, weights["enorm"], core.eps),
-                    rms_norm(hidden_states, weights["hnorm"], core.eps),
-                ),
-                dim=-1,
-            ),
-            weights["eh"],
+        fused_eh = (
+            None
+            if core.batch_invariant
+            else mtp_embed_eh_norm_sm90(
+                input_ids, embed_tokens, hidden_states, weights["enorm"], weights["hnorm"], core.eps
+            )
         )
+        if fused_eh is not None:
+            x = core.mm(fused_eh, weights["eh"])
+        else:
+            embedding = F.embedding(input_ids.long(), embed_tokens)
+            x = core.mm(
+                torch.cat(
+                    (
+                        rms_norm(embedding, weights["enorm"], core.eps),
+                        rms_norm(hidden_states, weights["hnorm"], core.eps),
+                    ),
+                    dim=-1,
+                ),
+                weights["eh"],
+            )
 
         layer = core.num_layers
         x = x + core.attention(
