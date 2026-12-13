@@ -54,5 +54,5 @@ class ShortcutMxfp8Sm90ForCausalLM(ShortcutForCausalLM):
 
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:
-        # Leave extra HBM headroom beyond MXFP8 weights for W8A16 dequantization scratch buffers.
-        return {"kv_cache_config": {"free_gpu_memory_fraction": 0.6}}
+        # Fused in-register SM90 MXFP8 MoE eliminates chunked BF16 dequantization scratch.
+        return {"kv_cache_config": {"free_gpu_memory_fraction": 0.78}}

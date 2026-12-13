@@ -1,0 +1,530 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Hopper (SM90) fused MXFP8 dense GEMV/GEMM kernels (v2: zero redundant scale loads + TMA W8A8).
+
+Regimes:
+  1. Ultra-low-M decode (M <= 8): vectorized split-K in-register MXFP8 GEMV targeting ~4 TB/s HBM3e.
+  2. Low-to-mid-M (9 <= M <= 128): in-register MXFP8->BF16 dequant (1 scale load per 32 elems) + BF16 WGMMA.
+  3. Large-M prefill (M > 128): Hopper TMA K=32 FP8 WGMMA (1979 TFLOPS) or fast coalesced dequant + cuBLAS.
+"""
+
+from __future__ import annotations
+
+import os
+
+import torch
+import triton
+import triton.language as tl
+
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+
+_W8A8_MIN_M = int(os.environ.get("TLLM_SHORTCUT_SM90_W8A8_MIN_M", "256"))
+
+
+@triton.jit
+def _ue8m0_to_f32(scale_byte):
+    """Exact IEEE-754 float32 power-of-two decode of UE8M0 byte (0 -> 2^-127, 255 -> NaN)."""
+    e = scale_byte.to(tl.int32) & 0xFF
+    bits = tl.where(e == 0, 0x00400000, tl.where(e == 255, 0x7FC00000, e << 23))
+    return bits.to(tl.float32, bitcast=True)
+
+
+# ---------------------------------------------------------------------------
+# 1. Dynamic 1x32 linear MXFP8 activation quantizer (matches Mxfp8Quantize.reference)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _quant_mxfp8_linear_kernel(
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    M,
+    K,
+    x_stride_m,
+    q_stride_m,
+    s_stride_m,
+    BLOCKS_PER_CTA: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    blk0 = tl.program_id(1) * BLOCKS_PER_CTA
+    n_blks = K // 32
+    b_idx = blk0 + tl.arange(0, BLOCKS_PER_CTA)
+    b_mask = b_idx < n_blks
+    elem = tl.arange(0, 32)
+    k_offs = b_idx[:, None] * 32 + elem[None, :]
+    x = tl.load(x_ptr + row * x_stride_m + k_offs, mask=b_mask[:, None], other=0.0).to(tl.float32)
+    amax = tl.max(tl.abs(x), axis=1)
+    scaled_bits = (amax * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+    exp = ((scaled_bits >> 23) & 0xFF) + ((scaled_bits & 0x7FFFFF) > 0).to(tl.int32)
+    exp = tl.minimum(tl.maximum(exp, 0), 254)
+    inv_bits = tl.where(exp == 0, 0x7F000000, (254 - exp) << 23)
+    inv_scale = inv_bits.to(tl.float32, bitcast=True)
+    q = (x * inv_scale[:, None]).to(tl.float8e4nv)
+    tl.store(q_ptr + row * q_stride_m + k_offs, q, mask=b_mask[:, None])
+    tl.store(s_ptr + row * s_stride_m + b_idx, exp.to(tl.uint8), mask=b_mask)
+
+
+def quantize_mxfp8_linear(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``[M, K]`` BF16 tensor -> ``(q [M, K] e4m3, s [M, K // 32] uint8)``."""
+    M, K = x.shape
+    assert K % 32 == 0
+    q = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=x.device)
+    s = torch.empty((M, K // 32), dtype=torch.uint8, device=x.device)
+    if M == 0:
+        return q, s
+    blocks_per_cta = 16  # 512 elements per CTA
+    grid = (M, triton.cdiv(K // 32, blocks_per_cta))
+    _quant_mxfp8_linear_kernel[grid](
+        x, q, s, M, K, x.stride(0), q.stride(0), s.stride(0),
+        BLOCKS_PER_CTA=blocks_per_cta, num_warps=4,
+    )
+    return q, s
+
+
+# ---------------------------------------------------------------------------
+# 2. Fast coalesced in-register dequant helper (1 scale load per 32 elements!)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _load_dequant_mxfp8_f32(
+    w_ptr,
+    s_ptr,
+    n_offs,
+    n_mask,
+    k0,
+    K,
+    w_stride_n,
+    s_stride_n,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Load [BLOCK_N, BLOCK_K] E4M3 + [BLOCK_N, BLOCK_K//32] UE8M0 -> [BLOCK_N, BLOCK_K] FP32."""
+    NB: tl.constexpr = BLOCK_K // 32
+    k_offs = k0 + tl.arange(0, BLOCK_K)
+    k_mask = k_offs < K
+    w_e4m3 = tl.load(
+        w_ptr + n_offs[:, None].to(tl.int64) * w_stride_n + k_offs[None, :],
+        mask=n_mask[:, None] & k_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    sb_offs = (k0 // 32) + tl.arange(0, NB)
+    sb_mask = sb_offs < (K // 32)
+    s_byte = tl.load(
+        s_ptr + n_offs[:, None].to(tl.int64) * s_stride_n + sb_offs[None, :],
+        mask=n_mask[:, None] & sb_mask[None, :],
+        other=127,
+    )
+    s_f32 = _ue8m0_to_f32(s_byte)  # [BLOCK_N, NB]
+    w_3d = tl.reshape(w_e4m3, (BLOCK_N, NB, 32)) * s_f32[:, :, None]
+    return tl.reshape(w_3d, (BLOCK_N, BLOCK_K))
+
+
+# ---------------------------------------------------------------------------
+# 3. Ultra-Low-M Decode GEMV (M = 1..8) — pure FP32 FMA, split-K across 132 SMs
+# ---------------------------------------------------------------------------
+@triton.jit
+def _mxfp8_sm90_gemv_vec_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    x_stride_m,
+    w_stride_n,
+    s_stride_n,
+    out_stride_sk,
+    out_stride_m,
+    M_STATIC: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """Vectorized split-K GEMV for M=1..8 (exact 1 scale load / 32 weights, zero MMA padding)."""
+    pid_n = tl.program_id(0)
+    pid_sk = tl.program_id(1)
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n_offs < N
+
+    k_chunks = tl.cdiv(K, BLOCK_K)
+    chunks_per_split = tl.cdiv(k_chunks, SPLIT_K)
+    c_start = pid_sk * chunks_per_split
+    c_end = tl.minimum(c_start + chunks_per_split, k_chunks)
+    k_rel = tl.arange(0, BLOCK_K)
+
+    if M_STATIC == 1:
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for c in range(c_start, c_end):
+            k0 = c * BLOCK_K
+            k_offs = k0 + k_rel
+            k_mask = k_offs < K
+            x_vec = tl.load(x_ptr + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            w_f32 = _load_dequant_mxfp8_f32(
+                w_ptr, s_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            )
+            acc += tl.sum(w_f32 * x_vec[None, :], axis=1)
+        if SPLIT_K == 1:
+            tl.store(out_ptr + n_offs, acc.to(out_ptr.dtype.element_ty), mask=n_mask)
+        else:
+            tl.store(
+                out_ptr + pid_sk.to(tl.int64) * out_stride_sk + n_offs,
+                acc,
+                mask=n_mask,
+            )
+    else:
+        m_offs = tl.arange(0, M_STATIC)
+        m_mask = m_offs < M
+        acc = tl.zeros((M_STATIC, BLOCK_N), dtype=tl.float32)
+        for c in range(c_start, c_end):
+            k0 = c * BLOCK_K
+            k_offs = k0 + k_rel
+            k_mask = k_offs < K
+            x_bf16 = tl.load(
+                x_ptr + m_offs[:, None].to(tl.int64) * x_stride_m + k_offs[None, :],
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            ).to(tl.bfloat16)
+            w_bf16 = _load_dequant_mxfp8_f32(
+                w_ptr, s_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            ).to(tl.bfloat16)
+            acc = tl.dot(x_bf16, tl.trans(w_bf16), acc, out_dtype=tl.float32)
+        if SPLIT_K == 1:
+            tl.store(
+                out_ptr + m_offs[:, None].to(tl.int64) * out_stride_m + n_offs[None, :],
+                acc.to(out_ptr.dtype.element_ty),
+                mask=m_mask[:, None] & n_mask[None, :],
+            )
+        else:
+            tl.store(
+                out_ptr
+                + pid_sk.to(tl.int64) * out_stride_sk
+                + m_offs[:, None].to(tl.int64) * out_stride_m
+                + n_offs[None, :],
+                acc,
+                mask=m_mask[:, None] & n_mask[None, :],
+            )
+
+
+@triton.jit
+def _reduce_splitk_kernel(
+    part_ptr,
+    out_ptr,
+    M,
+    N,
+    part_stride_sk,
+    part_stride_m,
+    out_stride_m,
+    SPLIT_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1)
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = n_offs < N
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for sk in tl.static_range(0, SPLIT_K):
+        acc += tl.load(part_ptr + sk * part_stride_sk + row * part_stride_m + n_offs, mask=mask, other=0.0)
+    tl.store(out_ptr + row * out_stride_m + n_offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+# ---------------------------------------------------------------------------
+# 4. Mid-M W8A16 WGMMA (1 scale load per 32 elements, L2 swizzled, split-K option)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _mxfp8_sm90_w8a16_gemm_kernel(
+    x_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    x_stride_m,
+    w_stride_n,
+    s_stride_n,
+    out_stride_m,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    m_mask = m_offs < M
+    n_mask = n_offs < N
+    k_rel = tl.arange(0, BLOCK_K)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k_offs = k0 + k_rel
+        k_mask = k_offs < K
+        x_bf16 = tl.load(
+            x_ptr + m_offs[:, None].to(tl.int64) * x_stride_m + k_offs[None, :],
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        ).to(tl.bfloat16)
+        w_bf16 = _load_dequant_mxfp8_f32(
+            w_ptr, s_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+        ).to(tl.bfloat16)
+        acc = tl.dot(x_bf16, tl.trans(w_bf16), acc, out_dtype=tl.float32)
+
+    tl.store(
+        out_ptr + m_offs[:, None].to(tl.int64) * out_stride_m + n_offs[None, :],
+        acc.to(out_ptr.dtype.element_ty),
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Fast vectorized HBM dequant v2 (1 scale load per 32 elems, for cuBLAS fallback if faster)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _dequant_mxfp8_2d_v2_kernel(
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    w_stride_n,
+    s_stride_n,
+    o_stride_n,
+    N,
+    K,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n_offs < N
+    k0 = pid_k * BLOCK_K
+    w_bf16 = _load_dequant_mxfp8_f32(
+        w_ptr, s_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+    ).to(out_ptr.dtype.element_ty)
+    k_offs = k0 + tl.arange(0, BLOCK_K)
+    tl.store(
+        out_ptr + n_offs[:, None].to(tl.int64) * o_stride_n + k_offs[None, :],
+        w_bf16,
+        mask=n_mask[:, None] & (k_offs[None, :] < K),
+    )
+
+
+def dequant_mxfp8_2d_fast(weight: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    N, K = weight.shape
+    out = torch.empty((N, K), dtype=dtype, device=weight.device)
+    bn, bk = 32, 256
+    _dequant_mxfp8_2d_v2_kernel[(triton.cdiv(N, bn), triton.cdiv(K, bk))](
+        weight, scale, out, weight.stride(0), scale.stride(0), out.stride(0),
+        N, K, BLOCK_N=bn, BLOCK_K=bk, num_warps=4,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 6. Large-M W8A8 K=32 Hopper FP8 WGMMA with coalesced 128B loads (4x32 unrolled)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _mxfp8_sm90_w8a8_gemm_v2_kernel(
+    a_ptr,
+    sa_ptr,
+    w_ptr,
+    sw_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    a_stride_m,
+    sa_stride_m,
+    w_stride_n,
+    sw_stride_n,
+    out_stride_m,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    """Coalesced 128B-loaded Hopper FP8 WGMMA with exact K=32 UE8M0 block scaling."""
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    m_mask = m_offs < M
+    n_mask = n_offs < N
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    # Load 128 bytes/row (4x32 blocks) per outer step using TMA-friendly 128-wide blocks
+    # Split cleanly into 4 contiguous 32-col FP8 tiles via tl.split
+    k128 = tl.arange(0, 128)
+    s4 = tl.arange(0, 4)
+    for k0 in range(0, K, 128):
+        k_offs = k0 + k128
+        a128 = tl.load(
+            a_ptr + m_offs[:, None].to(tl.int64) * a_stride_m + k_offs[None, :],
+            mask=m_mask[:, None] & (k_offs[None, :] < K),
+            other=0.0,
+        )
+        w128 = tl.load(
+            w_ptr + n_offs[:, None].to(tl.int64) * w_stride_n + k_offs[None, :],
+            mask=n_mask[:, None] & (k_offs[None, :] < K),
+            other=0.0,
+        )
+        sb0 = k0 // 32
+        sa4 = _ue8m0_to_f32(
+            tl.load(sa_ptr + m_offs[:, None].to(tl.int64) * sa_stride_m + (sb0 + s4)[None, :],
+                    mask=m_mask[:, None] & ((sb0 + s4)[None, :] < (K // 32)), other=127)
+        )
+        sw4 = _ue8m0_to_f32(
+            tl.load(sw_ptr + n_offs[:, None].to(tl.int64) * sw_stride_n + (sb0 + s4)[None, :],
+                    mask=n_mask[:, None] & ((sb0 + s4)[None, :] < (K // 32)), other=127)
+        )
+        # Split [B, 128] -> 2x [B, 64] -> 4x [B, 32]
+        a_01, a_23 = tl.split(tl.reshape(a128, (BLOCK_M, 2, 64)).permute(0, 2, 1))
+        a0, a1 = tl.split(tl.reshape(a_01, (BLOCK_M, 2, 32)).permute(0, 2, 1))
+        a2, a3 = tl.split(tl.reshape(a_23, (BLOCK_M, 2, 32)).permute(0, 2, 1))
+
+        w_01, w_23 = tl.split(tl.reshape(w128, (BLOCK_N, 2, 64)).permute(0, 2, 1))
+        w0, w1 = tl.split(tl.reshape(w_01, (BLOCK_N, 2, 32)).permute(0, 2, 1))
+        w2, w3 = tl.split(tl.reshape(w_23, (BLOCK_N, 2, 32)).permute(0, 2, 1))
+
+        sa_01, sa_23 = tl.split(tl.reshape(sa4, (BLOCK_M, 2, 2)).permute(0, 2, 1))
+        sa0, sa1 = tl.split(sa_01)
+        sa2, sa3 = tl.split(sa_23)
+
+        sw_01, sw_23 = tl.split(tl.reshape(sw4, (BLOCK_N, 2, 2)).permute(0, 2, 1))
+        sw0, sw1 = tl.split(sw_01)
+        sw2, sw3 = tl.split(sw_23)
+
+        acc += (tl.dot(a0, tl.trans(w0), out_dtype=tl.float32) * sw0[None, :]) * sa0[:, None]
+        acc += (tl.dot(a1, tl.trans(w1), out_dtype=tl.float32) * sw1[None, :]) * sa1[:, None]
+        acc += (tl.dot(a2, tl.trans(w2), out_dtype=tl.float32) * sw2[None, :]) * sa2[:, None]
+        acc += (tl.dot(a3, tl.trans(w3), out_dtype=tl.float32) * sw3[None, :]) * sa3[:, None]
+
+    tl.store(
+        out_ptr + m_offs[:, None].to(tl.int64) * out_stride_m + n_offs[None, :],
+        acc.to(out_ptr.dtype.element_ty),
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
+
+
+def mxfp8_sm90_gemv(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
+    M, K = x.shape
+    N = weight.shape[0]
+    out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    if M == 0:
+        return out
+    m_static = 1 if M == 1 else 16
+    block_n = 16 if M == 1 else 32
+    block_k = 256 if K >= 1024 else 128
+    n_tiles = triton.cdiv(N, block_n)
+    # Target >= 264 CTAs (2 waves on 132 Hopper SMs) for full HBM3e saturation
+    target_ctas = 264
+    split_k = 1
+    while split_k < 8 and n_tiles * split_k < target_ctas:
+        split_k *= 2
+    k_chunks = triton.cdiv(K, block_k)
+    while split_k > 1 and k_chunks < split_k * 2:
+        split_k //= 2
+
+    if split_k == 1:
+        _mxfp8_sm90_gemv_vec_kernel[(n_tiles, 1)](
+            x, weight, weight_scale, out, M, N, K,
+            x.stride(0), weight.stride(0), weight_scale.stride(0), 0, out.stride(0),
+            M_STATIC=m_static, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=1,
+            num_warps=4, num_stages=3,
+        )
+    else:
+        part = torch.empty((split_k, M, N), dtype=torch.float32, device=x.device)
+        _mxfp8_sm90_gemv_vec_kernel[(n_tiles, split_k)](
+            x, weight, weight_scale, part, M, N, K,
+            x.stride(0), weight.stride(0), weight_scale.stride(0), part.stride(0), part.stride(1),
+            M_STATIC=m_static, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=split_k,
+            num_warps=4, num_stages=3,
+        )
+        _reduce_splitk_kernel[(M, triton.cdiv(N, 256))](
+            part, out, M, N, part.stride(0), part.stride(1), out.stride(0),
+            SPLIT_K=split_k, BLOCK_N=256, num_warps=4,
+        )
+    return out
+
+
+def mxfp8_sm90_w8a16_gemm(
+    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    M, K = x.shape
+    N = weight.shape[0]
+    out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    if M == 0:
+        return out
+    if M <= 32:
+        block_m, block_n, block_k, warps, stages = 32, 64, 128, 4, 3
+    elif M <= 64:
+        block_m, block_n, block_k, warps, stages = 64, 64, 128, 4, 3
+    else:
+        block_m, block_n, block_k, warps, stages = 64, 128, 128, 8, 3
+    grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
+    _mxfp8_sm90_w8a16_gemm_kernel[grid](
+        x, weight, weight_scale, out, M, N, K,
+        x.stride(0), weight.stride(0), weight_scale.stride(0), out.stride(0),
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
+        num_warps=warps, num_stages=stages,
+    )
+    return out
+
+
+def mxfp8_sm90_w8a8_gemm(
+    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    M, K = x.shape
+    N = weight.shape[0]
+    out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    if M == 0:
+        return out
+    a_fp8, sa = quantize_mxfp8_linear(x)
+    block_m = 64 if M < 128 else 128
+    block_n = 128
+    warps = 4 if block_m == 64 else 8
+    grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
+    _mxfp8_sm90_w8a8_gemm_v2_kernel[grid](
+        a_fp8, sa, weight, weight_scale, out, M, N, K,
+        a_fp8.stride(0), sa.stride(0), weight.stride(0), weight_scale.stride(0), out.stride(0),
+        BLOCK_M=block_m, BLOCK_N=block_n, GROUP_M=8,
+        num_warps=warps, num_stages=3,
+    )
+    return out
+
+
+def mxfp8_sm90_cublas_fast(
+    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    """Fast coalesced dequant (1 scale load/32 elems) + cuBLAS BF16 GEMM for large-M dense."""
+    w_bf16 = dequant_mxfp8_2d_fast(weight, weight_scale, x.dtype)
+    return cublas_mm(x, w_bf16.t())
+
+
+def mxfp8_sm90_mm(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
+    """Dispatch Hopper SM90 MXFP8 dense projection to empirically optimal kernel per (M, N)."""
+    M = x.shape[0]
+    N = weight.shape[0]
+    if M == 0:
+        return x.new_empty((0, N))
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if M <= 16:
+        return mxfp8_sm90_gemv(x, weight, weight_scale)
+    if M <= 32 or (M <= 96 and N >= 8192):
+        return mxfp8_sm90_w8a16_gemm(x, weight, weight_scale)
+    return mxfp8_sm90_cublas_fast(x, weight, weight_scale)

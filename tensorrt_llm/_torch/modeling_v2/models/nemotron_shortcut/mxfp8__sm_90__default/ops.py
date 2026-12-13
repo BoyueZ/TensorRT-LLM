@@ -5,17 +5,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 
 import torch
 
+from ..ops.gemm.mxfp8_sm90 import mxfp8_sm90_mm
+from ..ops.gemm.mxfp8_sm90_moe import mxfp8_sm90_fused_experts
 from ..ops.gemm.mxfp8_w8a16 import mxfp8_w8a16_experts, mxfp8_w8a16_mm
 
 __all__ = ["Mxfp8W8A16Projection", "grouped_mxfp8_w8a16_experts"]
 
+_USE_FUSED_SM90_MXFP8 = os.environ.get("TLLM_SHORTCUT_SM90_FUSED_MXFP8", "1") != "0"
+
 
 @dataclass
 class Mxfp8W8A16Projection:
-    """Linear E4M3 weights + UE8M0 block scales executed as W8A16 (BF16 activations) on SM90."""
+    """Linear E4M3 weights + UE8M0 block scales executed via fused SM90 MXFP8 kernels."""
 
     weight: torch.Tensor
     block_scales: torch.Tensor
@@ -24,6 +29,8 @@ class Mxfp8W8A16Projection:
     def apply(self, x: torch.Tensor) -> torch.Tensor:
         if x.shape[0] == 0:
             return x.new_empty((0, self.out_features))
+        if _USE_FUSED_SM90_MXFP8:
+            return mxfp8_sm90_mm(x, self.weight, self.block_scales)
         return mxfp8_w8a16_mm(x, self.weight, self.block_scales)
 
 
@@ -36,7 +43,19 @@ def grouped_mxfp8_w8a16_experts(
     ep_rank: int,
     clamp: float,
 ) -> torch.Tensor:
-    """Run active-only W8A16 MXFP8 dequantization followed by ungated grouped experts."""
+    """Run fused active-expert SM90 MXFP8 routed experts (with opt-out to chunked reference)."""
+    if _USE_FUSED_SM90_MXFP8:
+        return mxfp8_sm90_fused_experts(
+            x,
+            expert_ids,
+            scores,
+            up.weight,
+            up.block_scales,
+            down.weight,
+            down.block_scales,
+            ep_rank,
+            clamp,
+        )
     return mxfp8_w8a16_experts(
         x,
         expert_ids,
