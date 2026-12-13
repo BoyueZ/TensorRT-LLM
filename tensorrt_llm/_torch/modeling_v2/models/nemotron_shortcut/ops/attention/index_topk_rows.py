@@ -40,7 +40,7 @@ class IndexTopkRows(OpWrapper):
             lengths,
             indices,
             deterministic=True,
-            sorting="ascending" if sort else "none",
+            sorting="ascending" if sort else None,
         )
         return indices
 
