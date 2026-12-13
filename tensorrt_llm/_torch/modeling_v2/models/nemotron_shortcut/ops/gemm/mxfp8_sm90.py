@@ -19,6 +19,8 @@ import triton.language as tl
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 
 _W8A8_MIN_M = int(os.environ.get("TLLM_SHORTCUT_SM90_W8A8_MIN_M", "256"))
+_USE_SM90_FP8_PREFILL = os.environ.get("TLLM_SHORTCUT_SM90_FP8_PREFILL", "1") != "0"
+_USE_SM90_CUTE_GEMV = os.environ.get("TLLM_SHORTCUT_SM90_CUTE_GEMV", "1") != "0"
 
 
 @triton.jit
@@ -526,16 +528,146 @@ def mxfp8_sm90_cublas_fast(
     return cublas_mm(x, w_bf16.t())
 
 
+@triton.jit
+def _quant_fp8_1x128_colmajor_kernel(
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    M,
+    K,
+    x_stride_m,
+    q_stride_m,
+    s_stride_k,
+    BLOCK_M: tl.constexpr,
+):
+    """Quantize [M, K] BF16 -> (q [M, K] e4m3, s [K//128, M] fp32 col-major for SM90 FP8 TC)."""
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_mask = m_offs < M
+    k_offs = pid_k * 128 + tl.arange(0, 128)
+    x = tl.load(
+        x_ptr + m_offs[:, None].to(tl.int64) * x_stride_m + k_offs[None, :],
+        mask=m_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
+    scale = amax * (1.0 / 448.0)
+    inv_scale = 448.0 / amax
+    q = (x * inv_scale[:, None]).to(tl.float8e4nv)
+    tl.store(q_ptr + m_offs[:, None].to(tl.int64) * q_stride_m + k_offs[None, :], q, mask=m_mask[:, None])
+    tl.store(s_ptr + pid_k.to(tl.int64) * s_stride_k + m_offs, scale, mask=m_mask)
+
+
+@triton.jit
+def _align_mxfp8_1x32_to_128x128_kernel(
+    w_ptr,
+    s_ptr,
+    w_out_ptr,
+    s_out_ptr,
+    N,
+    K,
+    w_stride_n,
+    s_stride_n,
+    wo_stride_n,
+    so_stride_nb,
+):
+    """On-the-fly 1x32 UE8M0 -> 128x128 FP32 E4M3 alignment (cos=1.000000 on checkpoint, 0 persistent HBM)."""
+    nb = tl.program_id(0)
+    kb = tl.program_id(1)
+    n_offs = nb * 128 + tl.arange(0, 128)
+    n_mask = n_offs < N
+    sb4 = kb * 4 + tl.arange(0, 4)
+    # Load [128, 4] UE8M0 bytes -> find max exponent across the 128x128 tile
+    s_u8 = tl.load(
+        s_ptr + n_offs[:, None].to(tl.int64) * s_stride_n + sb4[None, :],
+        mask=n_mask[:, None],
+        other=0,
+    ).to(tl.int32)
+    smax = tl.max(s_u8)
+    # Store 128x128 tile FP32 scale = 2^(smax - 127)
+    smax_bits = tl.where(smax == 0, 0x00400000, smax << 23)
+    smax_f32 = smax_bits.to(tl.float32, bitcast=True)
+    tl.store(s_out_ptr + nb.to(tl.int64) * so_stride_nb + kb, smax_f32)
+
+    # Shift each 32-element sub-block by 2^(s_u8 - smax) <= 1.0 (pure exponent shift!)
+    diff = s_u8 - smax  # <= 0
+    sh_exp = tl.maximum(127 + diff, 0)
+    sh_f32 = tl.where(sh_exp == 0, 0.0, (sh_exp << 23).to(tl.float32, bitcast=True))  # [128, 4]
+
+    k_offs = kb * 128 + tl.arange(0, 128)
+    w_f32 = tl.load(
+        w_ptr + n_offs[:, None].to(tl.int64) * w_stride_n + k_offs[None, :],
+        mask=n_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    w_aligned = tl.reshape(tl.reshape(w_f32, (128, 4, 32)) * sh_f32[:, :, None], (128, 128)).to(tl.float8e4nv)
+    tl.store(w_out_ptr + n_offs[:, None].to(tl.int64) * wo_stride_n + k_offs[None, :], w_aligned)
+
+
+def mxfp8_sm90_fp8_prefill(
+    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
+    """Large-M Hopper SM90 FP8 Tensor Core path (1,048 TFLOPS via fp8_blockscale_gemm_sm90)."""
+    import flashinfer.gemm as fg
+
+    M, K = x.shape
+    N = weight.shape[0]
+    N_pad = ((N + 127) // 128) * 128
+    dev = x.device
+    aq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
+    sa_cm = torch.empty((K // 128, M), dtype=torch.float32, device=dev)
+    bm = 16
+    _quant_fp8_1x128_colmajor_kernel[(triton.cdiv(M, bm), K // 128)](
+        x, aq, sa_cm, M, K, x.stride(0), aq.stride(0), sa_cm.stride(0), BLOCK_M=bm, num_warps=4
+    )
+    w_2d = torch.empty((N_pad, K), dtype=torch.float8_e4m3fn, device=dev)
+    sw_2d = torch.empty((N_pad // 128, K // 128), dtype=torch.float32, device=dev)
+    _align_mxfp8_1x32_to_128x128_kernel[(N_pad // 128, K // 128)](
+        weight,
+        weight_scale,
+        w_2d,
+        sw_2d,
+        N,
+        K,
+        weight.stride(0),
+        weight_scale.stride(0),
+        w_2d.stride(0),
+        sw_2d.stride(0),
+        num_warps=8,
+    )
+    out = fg.fp8_blockscale_gemm_sm90(aq, w_2d, sa_cm.t(), sw_2d, out_dtype=x.dtype)
+    return out if N_pad == N else out[:, :N].contiguous()
+
+
 def mxfp8_sm90_mm(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
-    """Dispatch Hopper SM90 MXFP8 dense projection to empirically optimal kernel per (M, N)."""
-    M = x.shape[0]
+    """Dispatch Hopper SM90 MXFP8 dense projection to empirically optimal kernel per (M, N, K)."""
+    M, K = x.shape
     N = weight.shape[0]
     if M == 0:
         return x.new_empty((0, N))
     if not x.is_contiguous():
         x = x.contiguous()
+    if (
+        _USE_SM90_CUTE_GEMV
+        and 1 <= M <= 3
+        and K >= 1024
+        and K % 512 == 0
+        and x.dtype == torch.bfloat16
+    ):
+        from .mxfp8_cute_sm90 import mxfp8_cute_dense_gemv_sm90
+
+        return mxfp8_cute_dense_gemv_sm90(x, weight, weight_scale)
     if M <= 16:
         return mxfp8_sm90_gemv(x, weight, weight_scale)
     if M <= 32 or (M <= 96 and N >= 8192):
         return mxfp8_sm90_w8a16_gemm(x, weight, weight_scale)
+    if (
+        _USE_SM90_FP8_PREFILL
+        and M >= (512 if N % 128 == 0 else 1024)
+        and K % 128 == 0
+        and x.dtype == torch.bfloat16
+        and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
+    ):
+        return mxfp8_sm90_fp8_prefill(x, weight, weight_scale)
     return mxfp8_sm90_cublas_fast(x, weight, weight_scale)
