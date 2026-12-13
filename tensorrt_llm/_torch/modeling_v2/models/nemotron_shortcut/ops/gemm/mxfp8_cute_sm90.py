@@ -587,8 +587,14 @@ class Mxfp8MoePairFc2Sm90Kernel:
 
 
 @functools.lru_cache(maxsize=64)
-def _compile_dense(m_static: int, k_dim: int, warps_per_cta: int = 4):
+def _compile_dense(m_static: int, k_dim: int, warps_per_cta: int = 8):
     ker = Mxfp8DenseGemvSm90Kernel(m_static, k_dim, warps_per_cta)
+    if hasattr(ker.kernel, "set_name_prefix"):
+        ker.kernel.set_name_prefix(
+            Mxfp8DenseGemvSm90Kernel.__name__,
+            remove_cutlass_symbol=True,
+            keep_mangled_name=False,
+        )
     from cuda.bindings import driver as _drv
     return cute.compile(
         ker,

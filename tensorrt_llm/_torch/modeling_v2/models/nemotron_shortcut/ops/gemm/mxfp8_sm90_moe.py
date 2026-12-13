@@ -23,6 +23,38 @@ _MOE_W8A8_MIN_AVG = float(os.environ.get("TLLM_SHORTCUT_SM90_MOE_W8A8_MIN_AVG", 
 _MOE_SCRATCH: dict[tuple, dict[str, torch.Tensor]] = {}
 
 
+@triton.jit
+def _load_dequant_128x128_f32(
+    w_e_ptr,
+    s128_e_ptr,
+    n_offs,
+    n_mask,
+    k0,
+    K,
+    w_stride_n,
+    s_stride_nb,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Dequantize [BLOCK_N, BLOCK_K] E4M3 tile using 128x128 FP32 scales (zero UE8M0 ALU)."""
+    k_offs = k0 + tl.arange(0, BLOCK_K)
+    k_mask = k_offs < K
+    w_f32 = tl.load(
+        w_e_ptr + n_offs[:, None].to(tl.int64) * w_stride_n + k_offs[None, :],
+        mask=n_mask[:, None] & k_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    nb = n_offs // 128
+    NK: tl.constexpr = BLOCK_K // 128
+    kb = (k0 // 128) + tl.arange(0, NK)
+    s_f32 = tl.load(
+        s128_e_ptr + nb[:, None].to(tl.int64) * s_stride_nb + kb[None, :],
+        mask=n_mask[:, None],
+        other=1.0,
+    )
+    return tl.reshape(tl.reshape(w_f32, (BLOCK_N, NK, 128)) * s_f32[:, :, None], (BLOCK_N, BLOCK_K))
+
+
 def _get_moe_scratch(
     dev: torch.device,
     n_pairs: int,
@@ -104,6 +136,7 @@ def _mxfp8_moe_fc1_pair_gemv_kernel(
     TOPK: tl.constexpr,
     CLAMP: tl.constexpr,
     INV_CLAMP: tl.constexpr,
+    USE_128: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -124,9 +157,14 @@ def _mxfp8_moe_fc1_pair_gemv_kernel(
         k_offs = k0 + k_rel
         k_mask = k_offs < K
         x_vec = tl.load(x_ptr + tok * x_stride_t + k_offs, mask=k_mask, other=0.0).to(tl.float32)
-        w_f32 = _load_dequant_mxfp8_f32(
-            w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
-        )
+        if USE_128:
+            w_f32 = _load_dequant_128x128_f32(
+                w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            )
+        else:
+            w_f32 = _load_dequant_mxfp8_f32(
+                w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            )
         acc += tl.sum(w_f32 * x_vec[None, :], axis=1)
 
     sc = tl.load(scores_ptr + p).to(tl.float32)
@@ -160,6 +198,7 @@ def _mxfp8_moe_fc2_pair_gemv_kernel(
     out_stride_t,
     TOPK: tl.constexpr,
     ATOMIC_FINALIZE: tl.constexpr,
+    USE_128: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -179,9 +218,14 @@ def _mxfp8_moe_fc2_pair_gemv_kernel(
         k_offs = k0 + k_rel
         k_mask = k_offs < K
         a_vec = tl.load(inter_ptr + p.to(tl.int64) * inter_stride_p + k_offs, mask=k_mask, other=0.0).to(tl.float32)
-        w_f32 = _load_dequant_mxfp8_f32(
-            w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
-        )
+        if USE_128:
+            w_f32 = _load_dequant_128x128_f32(
+                w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            )
+        else:
+            w_f32 = _load_dequant_mxfp8_f32(
+                w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            )
         acc += tl.sum(w_f32 * a_vec[None, :], axis=1)
 
     res_f32 = acc.to(tl.bfloat16).to(tl.float32)
@@ -527,6 +571,7 @@ def _mxfp8_moe_fc1_kernel(
     inter_stride_p,
     CLAMP: tl.constexpr,
     INV_CLAMP: tl.constexpr,
+    USE_128: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -561,9 +606,14 @@ def _mxfp8_moe_fc1_kernel(
             mask=m_mask[:, None] & k_mask[None, :],
             other=0.0,
         ).to(tl.bfloat16)
-        w_bf16 = _load_dequant_mxfp8_f32(
-            w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
-        ).to(tl.bfloat16)
+        if USE_128:
+            w_bf16 = _load_dequant_128x128_f32(
+                w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            ).to(tl.bfloat16)
+        else:
+            w_bf16 = _load_dequant_mxfp8_f32(
+                w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            ).to(tl.bfloat16)
         acc = tl.dot(x_tile, tl.trans(w_bf16), acc, out_dtype=tl.float32)
 
     # Exact clamped_relu2(acc.to(bf16), clamp) * score -> bf16 (matches moe.py)
@@ -604,6 +654,7 @@ def _mxfp8_moe_fc2_kernel(
     s_stride_n,
     out_stride_t,
     ATOMIC_FINALIZE: tl.constexpr,
+    USE_128: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -636,9 +687,14 @@ def _mxfp8_moe_fc2_kernel(
             mask=m_mask[:, None] & k_mask[None, :],
             other=0.0,
         ).to(tl.bfloat16)
-        w_bf16 = _load_dequant_mxfp8_f32(
-            w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
-        ).to(tl.bfloat16)
+        if USE_128:
+            w_bf16 = _load_dequant_128x128_f32(
+                w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            ).to(tl.bfloat16)
+        else:
+            w_bf16 = _load_dequant_mxfp8_f32(
+                w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            ).to(tl.bfloat16)
         acc = tl.dot(a_tile, tl.trans(w_bf16), acc, out_dtype=tl.float32)
 
     # Round down-projection result to BF16 then accumulate in FP32 (matches grouped_experts)
@@ -874,6 +930,22 @@ def mxfp8_sm90_fused_experts(
     ep_start = ep_rank * num_local
     dev = x.device
     use_atomic = not deterministic and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
+    use_128 = up_scale.dtype == torch.float32
+
+    # Wave 7 DeepGEMM SM90 grouped FP8 MoE fast path when weights are 128x128 aligned
+    if use_128 and use_atomic and force_mode is None and inter_dim % 128 == 0 and latent % 128 == 0:
+        if 32 <= T <= 512:
+            from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_masked_sm90
+
+            return deepgemm_moe_masked_sm90(
+                x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp
+            )
+        if T > 512:
+            from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_contiguous_sm90
+
+            return deepgemm_moe_contiguous_sm90(
+                x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp
+            )
 
     # Pair-grid zero-binning GEMV fast path for ultra-low-M decode (T <= 6, n_pairs <= 64)
     if force_mode is None and T <= 6 and n_pairs <= 64:
@@ -901,6 +973,7 @@ def mxfp8_sm90_fused_experts(
             TOPK=topk,
             CLAMP=float(clamp),
             INV_CLAMP=float(1.0 / clamp),
+            USE_128=use_128,
             BLOCK_N=bn1,
             BLOCK_K=bk,
             num_warps=4,
@@ -925,6 +998,7 @@ def mxfp8_sm90_fused_experts(
             out_buf.stride(0),
             TOPK=topk,
             ATOMIC_FINALIZE=use_atomic,
+            USE_128=use_128,
             BLOCK_N=bn2,
             BLOCK_K=bk,
             num_warps=4,
@@ -934,8 +1008,11 @@ def mxfp8_sm90_fused_experts(
 
     avg_per_e = n_pairs / max(num_local, 1)
     use_w8a8 = (
-        force_mode == "w8a8"
-        or (force_mode is None and _MOE_W8A8_MIN_AVG > 0 and avg_per_e >= _MOE_W8A8_MIN_AVG and inter_dim % 32 == 0)
+        not use_128
+        and (
+            force_mode == "w8a8"
+            or (force_mode is None and _MOE_W8A8_MIN_AVG > 0 and avg_per_e >= _MOE_W8A8_MIN_AVG and inter_dim % 32 == 0)
+        )
     )
     if use_w8a8:
         block_m = 64 if avg_per_e >= 48.0 else 32
@@ -1095,6 +1172,7 @@ def mxfp8_sm90_fused_experts(
         inter.stride(0),
         CLAMP=float(clamp),
         INV_CLAMP=float(1.0 / clamp),
+        USE_128=use_128,
         BLOCK_M=block_m,
         BLOCK_N=block_n1,
         BLOCK_K=block_k,
@@ -1123,6 +1201,7 @@ def mxfp8_sm90_fused_experts(
         down_scale.stride(1),
         out_buf.stride(0),
         ATOMIC_FINALIZE=use_atomic,
+        USE_128=use_128,
         BLOCK_M=block_m,
         BLOCK_N=block_n2,
         BLOCK_K=block_k,
