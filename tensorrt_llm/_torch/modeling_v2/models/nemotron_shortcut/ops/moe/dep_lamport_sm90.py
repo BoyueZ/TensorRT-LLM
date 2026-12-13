@@ -850,3 +850,370 @@ def tp_lamport_allreduce_sm90(x: torch.Tensor, ar: TpLamportArSm90) -> torch.Ten
         num_warps=4,
     )
     return dst
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 10B: Fused TP Lamport FP32 AllReduce + RMSNorm (for MoE fc2_norm, -37 launches/step)
+# ---------------------------------------------------------------------------
+@triton.jit(do_not_specialize=["rows", "n_words", "rank", "slot_words", "eps"])
+def _tp_lamport_ar_rmsnorm_kernel(
+    src_i32,
+    norm_w,
+    dst_bf16,
+    args,
+    state,
+    rows,
+    n_words,
+    rank,
+    slot_words,
+    eps,
+    L: tl.constexpr,
+    L_PAD: tl.constexpr,
+    WORLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    slot = tl.load(state)
+    clear_slot = (slot + 2) % 4
+    prev_words = tl.load(state + 3 + clear_slot)
+    offs = tl.arange(0, BLOCK)
+    local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
+    slot_off = slot.to(tl.int64) * slot_words
+    nw64 = n_words.to(tl.int64)
+    own_off = rank.to(tl.int64) * nw64
+
+    # 1. Push FP32 words to all peers
+    for start in range(pid * BLOCK, n_words, nprog * BLOCK):
+        w = start + offs
+        mw = w < n_words
+        v = tl.load(src_i32 + w, mask=mw, other=0)
+        vp = tl.where(v == _SENTINEL_C, _FALLBACK_C, v)
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+                tl.store(peer + slot_off + own_off + w, vp, mask=mw)
+
+    # 2. Poll peers per row, sum FP32, round to BF16, apply RMSNorm -> BF16
+    cols = tl.arange(0, L_PAD)
+    col_ok = cols < L
+    nw = tl.load(norm_w + cols, mask=col_ok, other=0.0).to(tl.float32)
+    for r in range(pid, rows, nprog):
+        row_off = r.to(tl.int64) * L + cols
+        acc = tl.zeros([L_PAD], dtype=tl.float32)
+        for q in tl.static_range(WORLD):
+            if q == rank:
+                vq = tl.load(src_i32 + row_off, mask=col_ok, other=0)
+            else:
+                q_ptr = local + slot_off + q * nw64 + row_off
+                vq = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
+                pending = tl.sum(((vq == _SENTINEL_C) & col_ok).to(tl.int32), axis=0)
+                while pending > 0:
+                    vq = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
+                    pending = tl.sum(((vq == _SENTINEL_C) & col_ok).to(tl.int32), axis=0)
+            acc += vq.to(tl.float32, bitcast=True)
+        xf = tl.where(col_ok, acc.to(tl.bfloat16).to(tl.float32), 0.0)
+        inv = tl.math.rsqrt(tl.sum(xf * xf, axis=0) * (1.0 / L) + eps)
+        tl.store(dst_bf16 + row_off, ((xf * inv) * nw).to(tl.bfloat16), mask=col_ok)
+
+    # 3. Post-poll clear of clear_slot = (slot + 2) % 4
+    prev_off = clear_slot.to(tl.int64) * slot_words
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            q0 = q * prev_words.to(tl.int64)
+            for start in range(pid * BLOCK, prev_words, nprog * BLOCK):
+                w = start + offs
+                tl.store(
+                    local + prev_off + q0 + w,
+                    tl.full([BLOCK], _SENTINEL_C, tl.int32),
+                    mask=w < prev_words,
+                )
+
+    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    if ticket == nprog - 1:
+        tl.store(state + 3 + slot, n_words)
+        tl.store(state + 3 + clear_slot, 0)
+        tl.store(state, (slot + 1) % 4)
+        tl.store(state + 2, 0)
+
+
+def tp_lamport_ar_rmsnorm_sm90(
+    mixed_local: torch.Tensor, norm_weight: torch.Tensor, eps: float, ar: TpLamportArSm90
+) -> torch.Tensor:
+    rows, L = mixed_local.shape
+    xc = mixed_local.contiguous()
+    dst = torch.empty((rows, L), dtype=norm_weight.dtype, device=xc.device)
+    _tp_lamport_ar_rmsnorm_kernel[(_PROGRAMS,)](
+        xc.view(torch.int32).reshape(-1),
+        norm_weight,
+        dst,
+        ar.ring.args,
+        ar.ring.state,
+        rows,
+        rows * L,
+        ar.rank,
+        ar.ring.max_words,
+        float(eps),
+        L=L,
+        L_PAD=triton.next_power_of_2(L),
+        WORLD=ar.world,
+        BLOCK=_BLOCK,
+        num_warps=4 if L <= 1024 else 8,
+    )
+    return dst
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 10A: Fused TP Lamport BF16 AllReduce (+ optional replicated add) + WideResidual + RMSNorm
+#    Eliminates ~127 kernel launches/step and ~127 full [M, H] HBM round-trips!
+# ---------------------------------------------------------------------------
+@triton.jit(do_not_specialize=["rows", "n_words", "rank", "slot_words", "eps", "s_stride_row", "s_stride_stream", "os_stride_row", "os_stride_stream", "add_stride_row"])
+def _tp_lamport_ar_wide_residual_kernel(
+    src_i32,
+    add_i32,
+    streams_ptr,
+    out_streams_ptr,
+    write_f_ptr,
+    retain_f_ptr,
+    r0_f_ptr,
+    w0_ptr,
+    out0_i32,
+    r1_f_ptr,
+    w1_ptr,
+    out1_i32,
+    args,
+    state,
+    rows,
+    n_words,
+    rank,
+    slot_words,
+    s_stride_row,
+    s_stride_stream,
+    os_stride_row,
+    os_stride_stream,
+    add_stride_row,
+    eps,
+    H: tl.constexpr,
+    H_WORDS: tl.constexpr,
+    H_WORDS_PAD: tl.constexpr,
+    HAS_ADD: tl.constexpr,
+    STORE_STREAMS: tl.constexpr,
+    NUM_READS: tl.constexpr,
+    WORLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    slot = tl.load(state)
+    clear_slot = (slot + 2) % 4
+    prev_words = tl.load(state + 3 + clear_slot)
+    offs = tl.arange(0, BLOCK)
+    local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
+    slot_off = slot.to(tl.int64) * slot_words
+    nw64 = n_words.to(tl.int64)
+    own_off = rank.to(tl.int64) * nw64
+
+    # 1. All CTAs push BF16 packed int32 words to peers
+    for start in range(pid * BLOCK, n_words, nprog * BLOCK):
+        w = start + offs
+        mw = w < n_words
+        v = tl.load(src_i32 + w, mask=mw, other=0)
+        vp = tl.where(v == _SENTINEL_C, _FALLBACK_BF16_C, v)
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+                tl.store(peer + slot_off + own_off + w, vp, mask=mw)
+
+    # 2. Row CTAs poll row r, sum BF16 (+ optional add_replicated), update S=3 streams, RMSNorm reads
+    if pid < rows:
+        w_idx = tl.arange(0, H_WORDS_PAD)
+        w_ok = w_idx < H_WORDS
+        c_lo = w_idx * 2
+        c_hi = c_lo + 1
+
+        rt0 = tl.load(retain_f_ptr + 0)
+        rt1 = tl.load(retain_f_ptr + 1)
+        rt2 = tl.load(retain_f_ptr + 2)
+        wr0 = tl.load(write_f_ptr + 0)
+        wr1 = tl.load(write_f_ptr + 1)
+        wr2 = tl.load(write_f_ptr + 2)
+        f00 = tl.load(r0_f_ptr + 0)
+        f01 = tl.load(r0_f_ptr + 1)
+        f02 = tl.load(r0_f_ptr + 2)
+        if NUM_READS == 2:
+            f10 = tl.load(r1_f_ptr + 0)
+            f11 = tl.load(r1_f_ptr + 1)
+            f12 = tl.load(r1_f_ptr + 2)
+
+        for r in range(pid, rows, nprog):
+            r64 = r.to(tl.int64)
+            row_w = r64 * H_WORDS + w_idx
+            acc_lo = tl.zeros([H_WORDS_PAD], dtype=tl.float32)
+            acc_hi = tl.zeros([H_WORDS_PAD], dtype=tl.float32)
+            for q in tl.static_range(WORLD):
+                if q == rank:
+                    vq = tl.load(src_i32 + row_w, mask=w_ok, other=0)
+                else:
+                    q_ptr = local + slot_off + q * nw64 + row_w
+                    vq = tl.load(q_ptr, mask=w_ok, other=0, volatile=True)
+                    pending = tl.sum(((vq == _SENTINEL_C) & w_ok).to(tl.int32), axis=0)
+                    while pending > 0:
+                        vq = tl.load(q_ptr, mask=w_ok, other=0, volatile=True)
+                        pending = tl.sum(((vq == _SENTINEL_C) & w_ok).to(tl.int32), axis=0)
+                acc_lo += (vq & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+                acc_hi += ((vq >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+
+            u_lo = acc_lo.to(tl.bfloat16).to(tl.float32)
+            u_hi = acc_hi.to(tl.bfloat16).to(tl.float32)
+            if HAS_ADD:
+                av = tl.load(add_i32 + r64 * add_stride_row + w_idx, mask=w_ok, other=0)
+                u_lo = (u_lo + (av & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+                u_hi = (u_hi + ((av >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+
+            base = streams_ptr + r64 * s_stride_row
+            s0_lo = tl.load(base + 0 * s_stride_stream + c_lo, mask=w_ok, other=0.0).to(tl.float32) * rt0 + u_lo * wr0
+            s0_hi = tl.load(base + 0 * s_stride_stream + c_hi, mask=w_ok, other=0.0).to(tl.float32) * rt0 + u_hi * wr0
+            s1_lo = tl.load(base + 1 * s_stride_stream + c_lo, mask=w_ok, other=0.0).to(tl.float32) * rt1 + u_lo * wr1
+            s1_hi = tl.load(base + 1 * s_stride_stream + c_hi, mask=w_ok, other=0.0).to(tl.float32) * rt1 + u_hi * wr1
+            s2_lo = tl.load(base + 2 * s_stride_stream + c_lo, mask=w_ok, other=0.0).to(tl.float32) * rt2 + u_lo * wr2
+            s2_hi = tl.load(base + 2 * s_stride_stream + c_hi, mask=w_ok, other=0.0).to(tl.float32) * rt2 + u_hi * wr2
+
+            if STORE_STREAMS:
+                obase = out_streams_ptr + r64 * os_stride_row
+                tl.store(obase + 0 * os_stride_stream + c_lo, s0_lo, mask=w_ok)
+                tl.store(obase + 0 * os_stride_stream + c_hi, s0_hi, mask=w_ok)
+                tl.store(obase + 1 * os_stride_stream + c_lo, s1_lo, mask=w_ok)
+                tl.store(obase + 1 * os_stride_stream + c_hi, s1_hi, mask=w_ok)
+                tl.store(obase + 2 * os_stride_stream + c_lo, s2_lo, mask=w_ok)
+                tl.store(obase + 2 * os_stride_stream + c_hi, s2_hi, mask=w_ok)
+
+            # Read 0 + RMSNorm -> load norm weights right before store (avoids register spill!)
+            m0_lo = tl.where(w_ok, (s0_lo * f00 + s1_lo * f01 + s2_lo * f02).to(tl.bfloat16).to(tl.float32), 0.0)
+            m0_hi = tl.where(w_ok, (s0_hi * f00 + s1_hi * f01 + s2_hi * f02).to(tl.bfloat16).to(tl.float32), 0.0)
+            inv0 = tl.math.rsqrt(tl.sum(m0_lo * m0_lo + m0_hi * m0_hi, axis=0) * (1.0 / H) + eps)
+            nw0_lo = tl.load(w0_ptr + c_lo, mask=w_ok, other=0.0).to(tl.float32)
+            nw0_hi = tl.load(w0_ptr + c_hi, mask=w_ok, other=0.0).to(tl.float32)
+            o0_lo = ((m0_lo * inv0) * nw0_lo).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
+            o0_hi = ((m0_hi * inv0) * nw0_hi).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
+            tl.store(out0_i32 + row_w, o0_lo | (o0_hi << 16), mask=w_ok)
+
+            if NUM_READS == 2:
+                m1_lo = tl.where(w_ok, (s0_lo * f10 + s1_lo * f11 + s2_lo * f12).to(tl.bfloat16).to(tl.float32), 0.0)
+                m1_hi = tl.where(w_ok, (s0_hi * f10 + s1_hi * f11 + s2_hi * f12).to(tl.bfloat16).to(tl.float32), 0.0)
+                inv1 = tl.math.rsqrt(tl.sum(m1_lo * m1_lo + m1_hi * m1_hi, axis=0) * (1.0 / H) + eps)
+                nw1_lo = tl.load(w1_ptr + c_lo, mask=w_ok, other=0.0).to(tl.float32)
+                nw1_hi = tl.load(w1_ptr + c_hi, mask=w_ok, other=0.0).to(tl.float32)
+                o1_lo = ((m1_lo * inv1) * nw1_lo).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
+                o1_hi = ((m1_hi * inv1) * nw1_hi).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
+                tl.store(out1_i32 + row_w, o1_lo | (o1_hi << 16), mask=w_ok)
+
+    # 3. Post-poll clear of clear_slot = (slot + 2) % 4
+    prev_off = clear_slot.to(tl.int64) * slot_words
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            q0 = q * prev_words.to(tl.int64)
+            for start in range(pid * BLOCK, prev_words, nprog * BLOCK):
+                w = start + offs
+                tl.store(
+                    local + prev_off + q0 + w,
+                    tl.full([BLOCK], _SENTINEL_C, tl.int32),
+                    mask=w < prev_words,
+                )
+
+    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    if ticket == nprog - 1:
+        tl.store(state + 3 + slot, n_words)
+        tl.store(state + 3 + clear_slot, 0)
+        tl.store(state, (slot + 1) % 4)
+        tl.store(state + 2, 0)
+
+
+def tp_lamport_ar_wide_residual_sm90(
+    u_local: torch.Tensor,
+    streams: torch.Tensor,
+    write_f: torch.Tensor,
+    retain_f: torch.Tensor,
+    reads: tuple[tuple[torch.Tensor, torch.Tensor], ...],
+    eps: float,
+    ar: TpLamportArSm90,
+    *,
+    add_replicated: torch.Tensor | None = None,
+    store_streams: bool = True,
+) -> tuple[torch.Tensor, list[torch.Tensor]] | None:
+    """Fused TP Lamport BF16 AllReduce (+ optional replicated add) + S=3 WideResidual + 1-2 RMSNorm reads."""
+    if (
+        not streams.is_cuda
+        or streams.ndim != 3
+        or streams.shape[1] != 3
+        or streams.dtype != torch.float32
+        or streams.stride(2) != 1
+        or u_local.dtype != torch.bfloat16
+        or len(reads) not in (1, 2)
+    ):
+        return None
+    rows, _, H = streams.shape
+    if rows == 0 or rows > 32 or H % 2 != 0 or H > 8192:
+        return None
+    h_words = H // 2
+    n_words = rows * h_words
+    if not ar.fits(n_words):
+        return None
+
+    uc = u_local.contiguous()
+    has_add = add_replicated is not None
+    addc = add_replicated.contiguous() if has_add else uc
+    broadcast = streams.stride(1) == 0
+    if store_streams:
+        out_streams = (
+            torch.empty((rows, 3, H), dtype=torch.float32, device=streams.device)
+            if broadcast
+            else streams
+        )
+    else:
+        out_streams = streams
+
+    r0_f, w0 = reads[0]
+    out0 = torch.empty((rows, H), dtype=w0.dtype, device=streams.device)
+    if len(reads) == 2:
+        r1_f, w1 = reads[1]
+        out1 = torch.empty((rows, H), dtype=w1.dtype, device=streams.device)
+    else:
+        r1_f, w1, out1 = r0_f, w0, out0
+
+    _tp_lamport_ar_wide_residual_kernel[(_PROGRAMS,)](
+        uc.view(torch.int32).reshape(-1),
+        addc.view(torch.int32).reshape(-1),
+        streams,
+        out_streams,
+        write_f,
+        retain_f,
+        r0_f,
+        w0,
+        out0.view(torch.int32).reshape(-1),
+        r1_f,
+        w1,
+        out1.view(torch.int32).reshape(-1),
+        ar.ring.args,
+        ar.ring.state,
+        rows,
+        n_words,
+        ar.rank,
+        ar.ring.max_words,
+        streams.stride(0),
+        streams.stride(1),
+        out_streams.stride(0),
+        out_streams.stride(1),
+        h_words,
+        float(eps),
+        H=H,
+        H_WORDS=h_words,
+        H_WORDS_PAD=triton.next_power_of_2(h_words),
+        HAS_ADD=has_add,
+        STORE_STREAMS=store_streams,
+        NUM_READS=len(reads),
+        WORLD=ar.world,
+        BLOCK=_BLOCK,
+        num_warps=8,
+    )
+    outs = [out0, out1] if len(reads) == 2 else [out0]
+    return out_streams, outs

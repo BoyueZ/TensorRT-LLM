@@ -46,6 +46,7 @@ from .ops.moe.dep_lamport_sm90 import (
     dep_lmhead_alltoall_transpose_sm90,
     dep_lmhead_argmax_exchange_sm90,
     tp_lamport_allreduce_sm90,
+    tp_lamport_ar_rmsnorm_sm90,
 )
 from .ops.router import fused_router
 from .ops.wide_residual_sm90 import fused_rmsnorm_sm90, wide_residual_norm_reads_sm90
@@ -910,12 +911,21 @@ class ShortcutDecoder(DecoderModel):
                 self.moe_ep_rank,
                 self.clamp,
             )
-        mixed = (
-            reducescatter(mixed, sizes, self.tp_group, self.process_group)
-            if self.attn_dp
-            else tp_reduce(mixed)
-        )
-        routed = self.mm(self._norm(mixed, p["fc2_norm"]), p["fc2_latent"])
+        if self.attn_dp:
+            mixed = reducescatter(mixed, sizes, self.tp_group, self.process_group)
+            normed = self._norm(mixed, p["fc2_norm"])
+        elif (
+            self._tp_lam is not None
+            and not self.batch_invariant
+            and mixed.dtype == torch.float32
+            and 0 < mixed.shape[0] <= 64
+            and self._tp_lam.fits(mixed.numel())
+        ):
+            normed = tp_lamport_ar_rmsnorm_sm90(mixed, p["fc2_norm"], self.eps, self._tp_lam)
+        else:
+            mixed = tp_reduce(mixed)
+            normed = self._norm(mixed, p["fc2_norm"])
+        routed = self.mm(normed, p["fc2_latent"])
         return routed + self._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
 
     def _read_streams(
@@ -1156,8 +1166,19 @@ class _DecoderTarget:
                     )
                     main_stream.wait_event(join_evs[li])
                     mixed_local.record_stream(main_stream)
-                    mixed = tp_reduce(mixed_local)
-                    routed = core.mm(core._norm(mixed, p["fc2_norm"]), p["fc2_latent"])
+                    if (
+                        core._tp_lam is not None
+                        and not core.batch_invariant
+                        and mixed_local.dtype == torch.float32
+                        and 0 < mixed_local.shape[0] <= 64
+                        and core._tp_lam.fits(mixed_local.numel())
+                    ):
+                        normed = tp_lamport_ar_rmsnorm_sm90(
+                            mixed_local, p["fc2_norm"], core.eps, core._tp_lam
+                        )
+                    else:
+                        normed = core._norm(tp_reduce(mixed_local), p["fc2_norm"])
+                    routed = core.mm(normed, p["fc2_latent"])
                     u = routed + core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
                 else:
                     if kind == _ATTN_MOE:
