@@ -832,7 +832,7 @@ def warmup_cute_dense_gemv_sm90(
     for k in k_dims:
         if k > 0 and k % 128 == 0:
             for m in (1, 2, 3):
-                _compile_dense(m, k, 1, use_f16x2=(m >= 2))
+                _compile_dense(m, k, 1, use_f16x2=False)
     for k in bf16_k_dims:
         if k > 0 and k % 128 == 0:
             _compile_bf16_dense(1, k, 1)
@@ -848,7 +848,7 @@ def mxfp8_cute_dense_gemv_sm90(
     N = weight.shape[0]
     assert 1 <= M <= 4 and K % 32 == 0 and x.dtype == torch.bfloat16
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
-    fn = _compile_dense(M, K, warps_per_cta, use_f16x2=(M >= 2))
+    fn = _compile_dense(M, K, warps_per_cta, use_f16x2=False)
     from cuda.bindings import driver as _drv
     stream = _drv.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
     fn(
