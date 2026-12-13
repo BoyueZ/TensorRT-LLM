@@ -55,6 +55,53 @@ def fused_clamped_relu2(x: torch.Tensor, clamp: float) -> torch.Tensor:
 
 
 @triton.jit
+def _clamped_relu2_scaled_inplace_kernel(
+    x_ptr,
+    scale_ptr,
+    rows,
+    cols,
+    stride_r,
+    CLAMP: tl.constexpr,
+    INV_CLAMP: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    c0 = tl.program_id(1) * BLOCK_C
+    c = c0 + tl.arange(0, BLOCK_C)
+    mask = (r < rows) & (c < cols)
+    sc = tl.load(scale_ptr + r, mask=r < rows, other=0.0).to(tl.float32)
+    off = r * stride_r + c
+    v = tl.load(x_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    limited = (CLAMP * libdevice.tanh(v * INV_CLAMP)).to(tl.bfloat16)
+    pos = tl.maximum(limited.to(tl.float32), 0.0)
+    sq = (pos * pos).to(tl.bfloat16).to(tl.float32)
+    tl.store(x_ptr + off, (sq * sc).to(tl.bfloat16), mask=mask)
+
+
+def fused_clamped_relu2_scaled_inplace(x: torch.Tensor, scale: torch.Tensor, clamp: float) -> torch.Tensor:
+    """In-place ``(clamped_relu2(x, clamp).float() * scale[:, None]).to(bf16)`` with zero temp HBM."""
+    if not x.is_cuda or x.dtype != torch.bfloat16 or x.ndim != 2 or x.stride(1) != 1:
+        limited = (clamp * torch.tanh(x.float() / clamp)).to(x.dtype)
+        return (limited.relu().square().float() * scale[:, None]).to(x.dtype)
+    rows, cols = x.shape
+    if rows == 0 or cols == 0:
+        return x
+    block_c = 512
+    _clamped_relu2_scaled_inplace_kernel[(rows, triton.cdiv(cols, block_c))](
+        x,
+        scale,
+        rows,
+        cols,
+        x.stride(0),
+        CLAMP=float(clamp),
+        INV_CLAMP=float(1.0 / clamp),
+        BLOCK_C=block_c,
+        num_warps=4,
+    )
+    return x
+
+
+@triton.jit
 def _mtp_embed_eh_norm_sm90_kernel(
     ids_ptr,
     embed_ptr,

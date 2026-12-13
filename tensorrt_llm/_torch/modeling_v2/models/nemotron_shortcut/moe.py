@@ -12,6 +12,8 @@ from torch.nn import functional as F
 
 from tensorrt_llm._torch.moe.fused_moe.triton_dequant_nvfp4 import build_active_expert_mask
 
+from .ops.clamped_relu2_triton import fused_clamped_relu2_scaled_inplace
+
 
 def routing_weights(
     logits: torch.Tensor, bias: torch.Tensor, topk: int, scale: float
@@ -52,7 +54,7 @@ def grouped_experts(
     rows = F.pad(x[tokens], (0, 0, 0, 1))
     hidden = F.grouped_mm(rows, up.transpose(1, 2), offs=ends)
     scale = F.pad(scores.flatten()[perm], (0, 1))
-    hidden = (clamped_relu2(hidden, clamp).float() * scale[:, None]).to(x.dtype)
+    hidden = fused_clamped_relu2_scaled_inplace(hidden, scale, clamp)
     result = F.grouped_mm(hidden, down.transpose(1, 2), offs=ends)[:-1]
     result = torch.where((ordered < num_local)[:, None], result, 0)
     slots = torch.empty_like(result).index_copy_(0, perm, result)
