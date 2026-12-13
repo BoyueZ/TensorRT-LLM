@@ -498,7 +498,7 @@ class ShortcutDecoder(DecoderModel):
             if dev.type == "cuda":
                 if _USE_SM90_LAMPORT and self.attn_dp and self._dep_lam is None and self.dp_size in (2, 4, 8):
                     self._dep_lam = build_dep_lamport_sm90(
-                        self._mapping, self.latent, self.topk, max_rows=512, device=dev
+                        self._mapping, self.latent, self.topk, max_rows=192, device=dev
                     )
                 if (
                     _USE_SM90_LAMPORT
@@ -1235,7 +1235,7 @@ class DepShardedLmHeadSm90(nn.Module):
                 self._mapping,
                 self._hidden,
                 self._shard,
-                max_rows=256,
+                max_rows=64,
                 elem_bytes=4,
                 device=device,
             )

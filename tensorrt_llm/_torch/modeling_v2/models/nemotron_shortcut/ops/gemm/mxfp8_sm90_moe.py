@@ -31,9 +31,30 @@ def _get_moe_scratch(
     inter_dim: int,
     dtype: torch.dtype,
     scores_dtype: torch.dtype,
+    use_w8a8: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Reusable per-shape scratch buffers (zero per-layer malloc, CUDA-graph safe)."""
-    key = (dev, n_pairs, num_local, max_blocks, inter_dim, dtype, scores_dtype)
+    """Reusable per-shape scratch buffers for decode (n_pairs <= 4096); eager alloc for huge prefill."""
+    if n_pairs > 4096:
+        bufs = dict(
+            counts=torch.empty((num_local,), dtype=torch.int32, device=dev),
+            blk_offsets=torch.empty((num_local,), dtype=torch.int32, device=dev),
+            tok_offsets=torch.empty((num_local,), dtype=torch.int32, device=dev),
+            cursor=torch.empty((num_local,), dtype=torch.int32, device=dev),
+            num_blks=torch.empty((1,), dtype=torch.int32, device=dev),
+            blk_expert=torch.empty((max_blocks,), dtype=torch.int32, device=dev),
+            blk_tok_start=torch.empty((max_blocks,), dtype=torch.int32, device=dev),
+            blk_tok_end=torch.empty((max_blocks,), dtype=torch.int32, device=dev),
+            sorted_pair=torch.empty((n_pairs,), dtype=torch.int32, device=dev),
+            sorted_tok=torch.empty((n_pairs,), dtype=torch.int32, device=dev),
+            sorted_score=torch.empty((n_pairs,), dtype=scores_dtype, device=dev),
+        )
+        if use_w8a8:
+            bufs["inter_q"] = torch.empty((n_pairs, inter_dim), dtype=torch.float8_e4m3fn, device=dev)
+            bufs["inter_s"] = torch.empty((n_pairs, inter_dim // 32), dtype=torch.uint8, device=dev)
+        else:
+            bufs["inter"] = torch.empty((n_pairs, inter_dim), dtype=dtype, device=dev)
+        return bufs
+    key = (dev, n_pairs, num_local, max_blocks, inter_dim, dtype, scores_dtype, use_w8a8)
     bufs = _MOE_SCRATCH.get(key)
     if bufs is None:
         bufs = dict(
@@ -48,10 +69,12 @@ def _get_moe_scratch(
             sorted_pair=torch.empty((n_pairs,), dtype=torch.int32, device=dev),
             sorted_tok=torch.empty((n_pairs,), dtype=torch.int32, device=dev),
             sorted_score=torch.empty((n_pairs,), dtype=scores_dtype, device=dev),
-            inter=torch.empty((n_pairs, inter_dim), dtype=dtype, device=dev),
-            inter_q=torch.empty((n_pairs, inter_dim), dtype=torch.float8_e4m3fn, device=dev),
-            inter_s=torch.empty((n_pairs, inter_dim // 32), dtype=torch.uint8, device=dev),
         )
+        if use_w8a8:
+            bufs["inter_q"] = torch.empty((n_pairs, inter_dim), dtype=torch.float8_e4m3fn, device=dev)
+            bufs["inter_s"] = torch.empty((n_pairs, inter_dim // 32), dtype=torch.uint8, device=dev)
+        else:
+            bufs["inter"] = torch.empty((n_pairs, inter_dim), dtype=dtype, device=dev)
         _MOE_SCRATCH[key] = bufs
     return bufs
 
@@ -820,7 +843,7 @@ def mxfp8_sm90_fused_experts(
     max_blocks = min(n_pairs, (n_pairs // block_m) + num_local)
     e_pad = triton.next_power_of_2(max(num_local, 16))
 
-    bufs = _get_moe_scratch(dev, n_pairs, num_local, max_blocks, inter_dim, x.dtype, scores.dtype)
+    bufs = _get_moe_scratch(dev, n_pairs, num_local, max_blocks, inter_dim, x.dtype, scores.dtype, use_w8a8=use_w8a8)
     counts = bufs["counts"]
     counts.zero_()
     blk_offsets = bufs["blk_offsets"]
