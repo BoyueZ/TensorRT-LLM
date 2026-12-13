@@ -1246,12 +1246,9 @@ class DepShardedLmHeadSm90(nn.Module):
             x_all = dep_lmhead_allgather_bf16_sm90(x, self._lam)
             shard_out = self._head(x_all)
             return dep_lmhead_alltoall_transpose_sm90(shard_out, self._lam)
-        import torch.distributed as dist
-
         m_t = torch.tensor([m], dtype=torch.int64, device=x.device)
-        m_list = [torch.empty_like(m_t) for _ in range(self._dp)]
-        dist.all_gather(m_list, m_t, group=self._pg)
-        max_m = max(int(t.item()) for t in m_list)
+        m_all = allgather(m_t, None, self._tp_group, self._pg)
+        max_m = int(m_all.max().item())
         if max_m == 0:
             return x.new_empty((0, self._vocab))
         if m < max_m:
