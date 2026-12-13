@@ -54,6 +54,15 @@ def output_head_entry(core: Any, head: torch.Tensor) -> list[tuple[Any, ...]]:
     vocab_size = getattr(core, "vocab_size", None)
     if vocab_size is None:
         vocab_size = core.w["embed"].shape[0]
+    if getattr(core, "attn_dp", False) and local_vocab * getattr(core, "dp_size", 1) == vocab_size:
+        return [
+            (
+                "lm_head.weight",
+                row_window(core.dp_rank * local_vocab, local_vocab),
+                None,
+                None,
+            )
+        ]
     if local_vocab * core.tp_size != vocab_size:
         raise ValueError("The vocabulary must divide evenly across the output projection ranks.")
     return [

@@ -29,6 +29,8 @@ class IndexTopkRows(OpWrapper):
         logits: torch.Tensor,
         lengths: torch.Tensor,
         indices: torch.Tensor,
+        *,
+        sort: bool = True,
     ) -> torch.Tensor:
         from tensorrt_llm._torch.kernels.blackwell.top_k import selfsampling_topk_run_prefill
 
@@ -38,7 +40,7 @@ class IndexTopkRows(OpWrapper):
             lengths,
             indices,
             deterministic=True,
-            sorting="ascending",
+            sorting="ascending" if sort else "none",
         )
         return indices
 

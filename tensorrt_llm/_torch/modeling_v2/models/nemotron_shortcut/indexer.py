@@ -35,7 +35,7 @@ from .ops.attention.index_topk_rows import index_topk_rows
 _PREFILL_ROWS = 64
 _DECODE_ROWS = 16
 _SCORE_COLS = 64
-_PREFILL_SCORE_BYTES = 256 << 20
+_PREFILL_SCORE_BYTES = 1 << 30
 _DECODE_SCORE_BYTES = 1 << 30
 
 
@@ -140,6 +140,8 @@ class IndexPlan:
         self.nvfp4_kv_store = nvfp4_kv_store
         self.nvfp4_sparse_gqa = nvfp4_sparse_gqa
         self.causal_indices = None
+        self._step_indices: torch.Tensor | None = None
+        self._step_logits: torch.Tensor | None = None
         self.block_table = (
             offsets[:, 0] // layout.slot_scale
             if (layout.nvfp4_planes or getattr(layout, "bf16_planes", None))
@@ -180,20 +182,29 @@ class IndexPlan:
         if self.buffers is None:
             if not logical:
                 out = torch.empty(1, n, 2, self.topk, dtype=torch.int32, device=q.device)
-            indices = torch.empty(n, self.topk, dtype=torch.int32, device=q.device)
+            if self._step_indices is None or self._step_indices.shape[0] < n:
+                self._step_indices = torch.empty(n, self.topk, dtype=torch.int32, device=q.device)
+            indices = self._step_indices[:n]
+            max_pass_rows = max((w.end - w.start for w in self.passes), default=0)
+            max_pass_width = max((w.width for w in self.passes), default=0)
+            aligned_w = triton.cdiv(max_pass_width, 4) * 4
+            if max_pass_rows > 0 and (
+                self._step_logits is None
+                or self._step_logits.shape[0] < max_pass_rows
+                or self._step_logits.shape[1] < aligned_w
+            ):
+                self._step_logits = torch.empty(
+                    max_pass_rows, aligned_w, dtype=torch.float32, device=q.device
+                )
         else:
             if not logical:
                 out = self.buffers.pool_rows[:, :n]
             indices = self.buffers.indices[:n]
+        need_sort = self.batch_invariant or not logical
         for work in self.passes:
             rows = slice(work.start, work.end)
             if self.buffers is None:
-                logits = torch.empty(
-                    work.end - work.start,
-                    triton.cdiv(work.width, 4) * 4,
-                    dtype=torch.float32,
-                    device=q.device,
-                )[:, : work.width]
+                logits = self._step_logits[: work.end - work.start, : work.width]
             else:
                 logits = self.buffers.logits[: work.end - work.start]
             index_scores(
@@ -209,7 +220,7 @@ class IndexPlan:
                 work.splits,
                 work.block_m,
             )
-            index_topk_rows(logits, self.lengths[rows], indices[rows])
+            index_topk_rows(logits, self.lengths[rows], indices[rows], sort=need_sort)
             if out is not None:
                 index_pool_rows(
                     indices[rows],

@@ -15,6 +15,7 @@ from torch import nn
 
 from tensorrt_llm._torch.distributed.allreduce_helper import force_all_reduce_deterministic
 from tensorrt_llm._torch.distributed.communicator import pp_recv_tensors, pp_send_tensors
+from tensorrt_llm._torch.distributed.ops import alltoall_helix
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
@@ -23,9 +24,11 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducesca
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_call
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer, LoraModuleType
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.logger import logger
+from tensorrt_llm.mapping import Mapping as _Mapping
 
 from .attention_metadata import attention_step_args
 from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
@@ -33,8 +36,23 @@ from .indexer import IndexPlan, IndexState
 from .lora import ShortcutLoraOwner
 from .moe import clamped_relu2, grouped_experts, routing_weights
 from .ops.clamped_relu2_triton import fused_clamped_relu2
+from .ops.moe.dep_lamport_sm90 import (
+    build_dep_lamport_sm90,
+    build_dep_lmhead_lamport_sm90,
+    build_tp_lamport_ar_sm90,
+    dep_lamport_allgather_sm90,
+    dep_lamport_reducescatter_rmsnorm_sm90,
+    dep_lmhead_allgather_bf16_sm90,
+    dep_lmhead_alltoall_transpose_sm90,
+    dep_lmhead_argmax_exchange_sm90,
+    tp_lamport_allreduce_sm90,
+)
 from .ops.router import fused_router
 from .ops.wide_residual_sm90 import wide_residual_norm_reads_sm90
+
+_USE_SM90_LAMPORT = os.environ.get("TLLM_SHORTCUT_SM90_LAMPORT", "1") != "0"
+_USE_SM90_MOE_OVERLAP = os.environ.get("TLLM_SHORTCUT_SM90_MOE_OVERLAP", "1") != "0"
+_USE_SM90_DEP_SHARDED_HEAD = os.environ.get("TLLM_SHORTCUT_SM90_DEP_SHARDED_HEAD", "1") != "0"
 from .ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
     qsa_paged_kv_store_nvfp4_sm90,
@@ -169,6 +187,12 @@ class ShortcutDecoder(DecoderModel):
         cfg = model_config.pretrained_config
         mapping = model_config.mapping
         dt = model_config.torch_dtype
+        self._mapping = mapping
+        self._dep_lam = None
+        self._tp_lam = None
+        self._moe_stream = None
+        self._fork_evs = None
+        self._join_evs = None
         self.attn_dp = mapping.enable_attention_dp
         tp = 1 if self.attn_dp else mapping.tp_size
         tp_rank = 0 if self.attn_dp else mapping.tp_rank
@@ -469,6 +493,33 @@ class ShortcutDecoder(DecoderModel):
             self.mtp["eh"] = self._matrix_view("mtp_eh")
             self.mtp.update(self._attention_views("mtp_"))
             self.mtp.update(self._moe_views("mtp_"))
+        if not self.batch_invariant:
+            dev = next(iter(w.values())).device
+            if dev.type == "cuda":
+                if _USE_SM90_LAMPORT and self.attn_dp and self._dep_lam is None and self.dp_size in (2, 4, 8):
+                    self._dep_lam = build_dep_lamport_sm90(
+                        self._mapping, self.latent, self.topk, max_rows=512, device=dev
+                    )
+                if (
+                    _USE_SM90_LAMPORT
+                    and not self.attn_dp
+                    and not self.deterministic_allreduce
+                    and self._tp_lam is None
+                    and self.tp_size in (2, 4, 8)
+                ):
+                    self._tp_lam = build_tp_lamport_ar_sm90(
+                        self._mapping,
+                        max_words=64 * max(self.hidden, self.latent),
+                        device=dev,
+                    )
+                if _USE_SM90_MOE_OVERLAP and self._moe_stream is None and len(self._layers) > 0:
+                    self._moe_stream = torch.cuda.Stream(device=dev)
+                    self._fork_evs = [torch.cuda.Event() for _ in range(len(self._layers))]
+                    self._join_evs = [torch.cuda.Event() for _ in range(len(self._layers))]
+                    logger.info(
+                        f"Nemotron Shortcut SM90 dual-stream MoE/mixer overlap active "
+                        f"(layers={len(self._layers)}, attn_dp={self.attn_dp})"
+                    )
 
     def _attention_views(self, prefix: str) -> dict:
         views = {"qkv": self._matrix_view(f"{prefix}qkv"), "o": self._matrix_view(f"{prefix}o")}
@@ -583,6 +634,15 @@ class ShortcutDecoder(DecoderModel):
         return total.to(x.dtype)
 
     def _allreduce(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self._tp_lam is not None
+            and x.ndim == 2
+            and 0 < x.shape[0] <= 64
+            and x.dtype in (torch.bfloat16, torch.float32)
+        ):
+            n_words = x.numel() // 2 if x.dtype == torch.bfloat16 else x.numel()
+            if self._tp_lam.fits(n_words):
+                return tp_lamport_allreduce_sm90(x, self._tp_lam)
         return allreduce(
             x.contiguous(),
             residual=None,
@@ -720,14 +780,9 @@ class ShortcutDecoder(DecoderModel):
         )
         return None if len(set(sizes)) == 1 else sizes
 
-    def moe(
-        self,
-        p: Mapping[str, Any],
-        routed_in: torch.Tensor,
-        shared_in: torch.Tensor,
-        sizes: list[int] | None,
-        tp_reduce: Callable[[torch.Tensor], torch.Tensor],
-    ) -> torch.Tensor:
+    def _route_and_latent(
+        self, p: Mapping[str, Any], routed_in: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         routed_sel = (
             None
             if self.batch_invariant
@@ -739,6 +794,58 @@ class ShortcutDecoder(DecoderModel):
             logits = self.mm(routed_in, p["router"], out_dtype=torch.float32)
             weights, ids = routing_weights(logits, p["router_bias"], self.topk, self.routed_scale)
         latent = self.mm(routed_in, p["fc1_latent"])
+        return latent, ids, weights
+
+    def _moe_routed_dep_lamport(
+        self, p: Mapping[str, Any], routed_in: torch.Tensor
+    ) -> torch.Tensor:
+        """Full routed branch on uniform DEP decode using NVLink P2P Lamport AG + fused RS+RMSNorm."""
+        latent, ids, weights = self._route_and_latent(p, routed_in)
+        latent, ids, weights = dep_lamport_allgather_sm90(latent, ids, weights, self._dep_lam)
+        with eplb_call(p.get("placement"), ids) as (slot_ids, _):
+            mixed = p["expert_op"](
+                latent,
+                slot_ids,
+                weights,
+                p["experts_up"],
+                p["experts_down"],
+                self.moe_ep_rank,
+                self.clamp,
+            )
+        normed = dep_lamport_reducescatter_rmsnorm_sm90(mixed, p["fc2_norm"], self.eps, self._dep_lam)
+        return self.mm(normed, p["fc2_latent"])
+
+    def _moe_routed_tp_local(self, p: Mapping[str, Any], routed_in: torch.Tensor) -> torch.Tensor:
+        """Rank-local TP routed compute (no collectives) safe to overlap beside mixer on _moe_stream."""
+        latent, ids, weights = self._route_and_latent(p, routed_in)
+        with eplb_call(p.get("placement"), ids) as (slot_ids, _):
+            return p["expert_op"](
+                latent,
+                slot_ids,
+                weights,
+                p["experts_up"],
+                p["experts_down"],
+                self.moe_ep_rank,
+                self.clamp,
+            )
+
+    def moe(
+        self,
+        p: Mapping[str, Any],
+        routed_in: torch.Tensor,
+        shared_in: torch.Tensor,
+        sizes: list[int] | None,
+        tp_reduce: Callable[[torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        if (
+            self.attn_dp
+            and self._dep_lam is not None
+            and sizes is None
+            and self._dep_lam.fits_rows(routed_in.shape[0])
+        ):
+            routed = self._moe_routed_dep_lamport(p, routed_in)
+            return routed + self._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
+        latent, ids, weights = self._route_and_latent(p, routed_in)
         if self.attn_dp:
             latent, ids, weights = [
                 allgather(x, sizes, self.tp_group, self.process_group)
@@ -917,9 +1024,22 @@ class _DecoderTarget:
 
         step, plan = prepared.step, prepared.plan
         read_streams, tp_reduce = prepared.read_streams, prepared.tp_reduce
+        n_rows = streams.shape[0]
+        dep_ovl = (
+            core._moe_stream is not None
+            and core.attn_dp
+            and core._dep_lam is not None
+            and prepared.dp_sizes is None
+            and core._dep_lam.fits_rows(n_rows)
+        )
+        tp_ovl = core._moe_stream is not None and not core.attn_dp and n_rows > 0
+        main_stream = torch.cuda.current_stream(streams.device) if (dep_ovl or tp_ovl) else None
+        moe_stream = core._moe_stream
+        fork_evs = core._fork_evs
+        join_evs = core._join_evs
         pending = None
 
-        for p in core._layers:
+        for li, p in enumerate(core._layers):
             i = p["layer_idx"]
             kind = p["kind"]
             if kind in (_GDP, _MLP):
@@ -941,21 +1061,73 @@ class _DecoderTarget:
                     ((p["shortcut_read"], p["shortcut_norm"]), (p["mix_read"], p["norm_in"])),
                     read_streams,
                 )
-                if kind == _ATTN_MOE:
-                    u = core.attention(
-                        core._kv_layer[i], p, x, step, md, tp_reduce, plan, i, lora_params
+                if dep_ovl:
+                    fork_evs[li].record(main_stream)
+                    moe_stream.wait_event(fork_evs[li])
+                    with torch.cuda.stream(moe_stream):
+                        routed = core._moe_routed_dep_lamport(p, routed_in)
+                        join_evs[li].record(moe_stream)
+                    if kind == _ATTN_MOE:
+                        u = core.attention(
+                            core._kv_layer[i], p, x, step, md, tp_reduce, plan, i, lora_params
+                        )
+                    else:
+                        u = tp_reduce(
+                            core.mm(gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"])
+                        )
+                    streams, (shared_in,) = core._norm_reads(
+                        streams,
+                        (u, p["mix_write"], p["mix_retain"]),
+                        ((p["moe_read"], p["pre_moe_norm"]),),
+                        read_streams,
                     )
+                    shared = core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
+                    main_stream.wait_event(join_evs[li])
+                    routed.record_stream(main_stream)
+                    u = routed + shared
+                elif tp_ovl:
+                    fork_evs[li].record(main_stream)
+                    moe_stream.wait_event(fork_evs[li])
+                    with torch.cuda.stream(moe_stream):
+                        mixed_local = core._moe_routed_tp_local(p, routed_in)
+                        join_evs[li].record(moe_stream)
+                    if kind == _ATTN_MOE:
+                        u = core.attention(
+                            core._kv_layer[i], p, x, step, md, tp_reduce, plan, i, lora_params
+                        )
+                    else:
+                        u = tp_reduce(
+                            core.mm(gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"])
+                        )
+                    streams, (shared_in,) = core._norm_reads(
+                        streams,
+                        (u, p["mix_write"], p["mix_retain"]),
+                        ((p["moe_read"], p["pre_moe_norm"]),),
+                        read_streams,
+                    )
+                    main_stream.wait_event(join_evs[li])
+                    mixed_local.record_stream(main_stream)
+                    mixed = tp_reduce(mixed_local)
+                    routed = core.mm(
+                        core._norm(mixed.to(routed_in.dtype), p["fc2_norm"]), p["fc2_latent"]
+                    )
+                    u = routed + core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
                 else:
-                    u = tp_reduce(
-                        core.mm(gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"])
+                    if kind == _ATTN_MOE:
+                        u = core.attention(
+                            core._kv_layer[i], p, x, step, md, tp_reduce, plan, i, lora_params
+                        )
+                    else:
+                        u = tp_reduce(
+                            core.mm(gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"])
+                        )
+                    streams, (shared_in,) = core._norm_reads(
+                        streams,
+                        (u, p["mix_write"], p["mix_retain"]),
+                        ((p["moe_read"], p["pre_moe_norm"]),),
+                        read_streams,
                     )
-                streams, (shared_in,) = core._norm_reads(
-                    streams,
-                    (u, p["mix_write"], p["mix_retain"]),
-                    ((p["moe_read"], p["pre_moe_norm"]),),
-                    read_streams,
-                )
-                u = core.moe(p, routed_in, shared_in, prepared.dp_sizes, tp_reduce)
+                    u = core.moe(p, routed_in, shared_in, prepared.dp_sizes, tp_reduce)
                 pending = (u, p["moe_write"], p["moe_retain"])
 
         if not core.is_last_pp:
@@ -989,6 +1161,122 @@ class DecodeTarget(_DecoderTarget):
     decode = True
 
 
+class DepShardedLmHeadSm90(nn.Module):
+    """Vocab-sharded BF16 LMHead across attention-DP ranks via Lamport AG + sharded GEMM + A2A."""
+
+    dep_sharded = True
+    tp_mode = None
+    gather_output = False
+    padding_size = 0
+
+    def __init__(
+        self,
+        head: nn.Module,
+        dp_size: int,
+        tp_group: list[int],
+        pg: Any,
+        vocab_size: int,
+        *,
+        mapping: Any = None,
+        hidden_size: int = 0,
+    ) -> None:
+        super().__init__()
+        self._head = head
+        self._dp = dp_size
+        self._tp_group = tp_group
+        self._pg = pg
+        self._vocab = vocab_size
+        self._shard = vocab_size // dp_size
+        self._mapping = mapping
+        self._hidden = hidden_size
+        self._lam = None
+        self._lam_init = False
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self._head.weight
+
+    @property
+    def bias(self) -> torch.Tensor | None:
+        return getattr(self._head, "bias", None)
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self._head.weight.dtype
+
+    @property
+    def mapping(self) -> Any:
+        return self._head.mapping
+
+    def ensure_lamport(self, device: torch.device) -> None:
+        if self._lam_init:
+            return
+        self._lam_init = True
+        if _USE_SM90_LAMPORT and self._mapping is not None and self._hidden > 0 and device.type == "cuda":
+            self._lam = build_dep_lmhead_lamport_sm90(
+                self._mapping,
+                self._hidden,
+                self._shard,
+                max_rows=256,
+                elem_bytes=4,
+                device=device,
+            )
+
+    def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        m = x.shape[0]
+        if self._lam is not None and torch.cuda.is_current_stream_capturing() and self._lam.fits_rows(m, 4):
+            x_all = dep_lmhead_allgather_bf16_sm90(x, self._lam)
+            shard_out = self._head(x_all)
+            return dep_lmhead_alltoall_transpose_sm90(shard_out, self._lam)
+        import torch.distributed as dist
+
+        m_t = torch.tensor([m], dtype=torch.int64, device=x.device)
+        m_list = [torch.empty_like(m_t) for _ in range(self._dp)]
+        dist.all_gather(m_list, m_t, group=self._pg)
+        max_m = max(int(t.item()) for t in m_list)
+        if max_m == 0:
+            return x.new_empty((0, self._vocab))
+        if m < max_m:
+            x_in = torch.zeros((max_m, x.shape[1]), dtype=x.dtype, device=x.device)
+            if m > 0:
+                x_in[:m] = x
+        else:
+            x_in = x.contiguous()
+        if self._lam is not None and self._lam.fits_rows(max_m, 4):
+            x_all = dep_lmhead_allgather_bf16_sm90(x_in, self._lam)
+            shard_out = self._head(x_all)
+            out = dep_lmhead_alltoall_transpose_sm90(shard_out, self._lam)
+            return out if m == max_m else out[:m]
+        x_all = allgather(x_in, None, self._tp_group, self._pg)
+        shard_out = self._head(x_all)
+        chunks = [c.contiguous() for c in shard_out.view(self._dp, max_m, self._shard).unbind(0)]
+        gathered = alltoall_helix(chunks, self._tp_group)[0]
+        out = gathered.permute(1, 0, 2).reshape(max_m, self._vocab)
+        return out if m == max_m else out[:m]
+
+
+class DepDraftHeadSm90:
+    """Zero-A2A local-shard greedy verify/draft head for DEP vocab-sharded BF16 LMHead."""
+
+    def __init__(self, lm_head: DepShardedLmHeadSm90) -> None:
+        self._lm_head = lm_head
+
+    def supports(self, rows: int) -> bool:
+        lam = self._lm_head._lam
+        return (
+            lam is not None
+            and torch.cuda.is_current_stream_capturing()
+            and lam.fits_rows(rows, 2)
+            and self._lm_head.weight.dtype == torch.bfloat16
+        )
+
+    def sample(self, x: torch.Tensor) -> torch.Tensor:
+        lam = self._lm_head._lam
+        x_all = dep_lmhead_allgather_bf16_sm90(x, lam)
+        shard_out = self._lm_head._head(x_all)
+        return dep_lmhead_argmax_exchange_sm90(shard_out, lam)
+
+
 class ShortcutForCausalLM(DecoderModelForCausalLM):
     step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
@@ -1009,6 +1297,47 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
         )
+        self._dep_draft_head = None
+        if (
+            _USE_SM90_DEP_SHARDED_HEAD
+            and self.model.attn_dp
+            and self.model.is_last_pp
+            and self.model.dp_size in (2, 4, 8)
+            and not self.model.batch_invariant
+            and cfg.vocab_size % self.model.dp_size == 0
+            and self.lm_head.weight.dtype == torch.bfloat16
+        ):
+            head_mapping = _Mapping(
+                world_size=self.model.dp_size,
+                rank=self.model.dp_rank,
+                tp_size=self.model.dp_size,
+                gpus_per_node=model_config.mapping.gpus_per_node,
+            )
+            lm_head_cls = type(self.lm_head)
+            sharded = lm_head_cls(
+                cfg.vocab_size,
+                cfg.hidden_size,
+                dtype=cfg.torch_dtype,
+                mapping=head_mapping,
+                tensor_parallel_mode=TensorParallelMode.COLUMN,
+                gather_output=False,
+                reduce_output=False,
+                quant_config=getattr(self.lm_head, "quant_config", None),
+                output_dtype=model_config.lm_head_output_dtype,
+            )
+            self.lm_head = DepShardedLmHeadSm90(
+                sharded,
+                self.model.dp_size,
+                self.model.tp_group,
+                self.model.process_group,
+                cfg.vocab_size,
+                mapping=self.model._mapping,
+                hidden_size=cfg.hidden_size,
+            )
+            logger.info(
+                f"Nemotron Shortcut SM90 DEP{self.model.dp_size} vocab-sharded BF16 LMHead active "
+                f"(shard={cfg.vocab_size // self.model.dp_size})"
+            )
         self.lora_owner = ShortcutLoraOwner(
             module_path="model",
             head_size=self.model.head_dim,
@@ -1041,6 +1370,27 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             ):
                 self.spec_worker._promotion_stream = torch.cuda.Stream()
                 self.spec_worker._promotion_done = torch.cuda.Event()
+            if (
+                _USE_SM90_LAMPORT
+                and isinstance(self.lm_head, DepShardedLmHeadSm90)
+                and hasattr(self.spec_worker, "draft_head")
+            ):
+                self._dep_draft_head = DepDraftHeadSm90(self.lm_head)
+                self.spec_worker.draft_head = self._dep_draft_head
+                worker = self.spec_worker
+                orig_sample = worker._sample_tokens_for_batch
+                worker._dep_precomputed_tokens = None
+
+                def _shortcut_sample_tokens_for_batch(
+                    logits, spec_metadata, num_contexts, batch_size
+                ):
+                    pre = worker._dep_precomputed_tokens
+                    if pre is not None:
+                        worker._dep_precomputed_tokens = None
+                        return pre
+                    return orig_sample(logits, spec_metadata, num_contexts, batch_size)
+
+                worker._sample_tokens_for_batch = _shortcut_sample_tokens_for_batch
             if (
                 not self.model.batch_invariant
                 and getattr(self.spec_worker, "is_mtp_eagle", False)
@@ -1180,19 +1530,39 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             inputs_embeds=inputs_embeds,
             lora_params=lora_params,
         )
-        logits = self.logits_processor(
-            hidden[spec_metadata.gather_ids], self.lm_head, attn_metadata, True
+        gather_hidden = hidden[spec_metadata.gather_ids]
+        use_dep_verify_argmax = (
+            self._dep_draft_head is not None
+            and attn_metadata.num_contexts == 0
+            and not return_context_logits
+            and getattr(spec_metadata, "is_all_greedy_sample", False)
+            and not getattr(spec_metadata, "return_generation_logits", False)
+            and getattr(spec_metadata, "runtime_draft_len", 0) > 0
+            and self.spec_worker.guided_decoder is None
+            and self.spec_worker._verifies_target_by_argmax()
+            and self._dep_draft_head.supports(gather_hidden.shape[0])
         )
-        return self.spec_worker(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            hidden_states=hidden,
-            logits=logits,
-            attn_metadata=attn_metadata,
-            spec_metadata=spec_metadata,
-            draft_model=self.draft_model,
-            resource_manager=kwargs.get("resource_manager"),
-        )
+        if use_dep_verify_argmax:
+            self.spec_worker._dep_precomputed_tokens = self._dep_draft_head.sample(gather_hidden)
+            logits = torch.empty((0, 0), dtype=hidden.dtype, device=hidden.device)
+        else:
+            logits = self.logits_processor(gather_hidden, self.lm_head, attn_metadata, True)
+        try:
+            return self.spec_worker(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                hidden_states=hidden,
+                logits=logits,
+                attn_metadata=attn_metadata,
+                spec_metadata=spec_metadata,
+                draft_model=self.draft_model,
+                resource_manager=kwargs.get("resource_manager"),
+            )
+        finally:
+            if hasattr(self.spec_worker, "_dep_precomputed_tokens"):
+                self.spec_worker._dep_precomputed_tokens = None
+            if hasattr(self.spec_worker, "_fused_draft0_ids"):
+                self.spec_worker._fused_draft0_ids = None
 
     def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         self.weight_loader(self, weights)
@@ -1200,3 +1570,5 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     def cache_derived_state(self) -> None:
         super().cache_derived_state()
         self.model.build_layer_views()
+        if isinstance(self.lm_head, DepShardedLmHeadSm90):
+            self.lm_head.ensure_lamport(self.lm_head.weight.device)

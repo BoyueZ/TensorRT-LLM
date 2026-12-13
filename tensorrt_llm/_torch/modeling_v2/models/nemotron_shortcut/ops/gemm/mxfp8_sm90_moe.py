@@ -20,6 +20,245 @@ from triton.language.extra.cuda import libdevice
 from .mxfp8_sm90 import _load_dequant_mxfp8_f32, _ue8m0_to_f32, quantize_mxfp8_linear
 
 _MOE_W8A8_MIN_AVG = float(os.environ.get("TLLM_SHORTCUT_SM90_MOE_W8A8_MIN_AVG", "24.0"))
+_MOE_SCRATCH: dict[tuple, dict[str, torch.Tensor]] = {}
+
+
+def _get_moe_scratch(
+    dev: torch.device,
+    n_pairs: int,
+    num_local: int,
+    max_blocks: int,
+    inter_dim: int,
+    dtype: torch.dtype,
+    scores_dtype: torch.dtype,
+) -> dict[str, torch.Tensor]:
+    """Reusable per-shape scratch buffers (zero per-layer malloc, CUDA-graph safe)."""
+    key = (dev, n_pairs, num_local, max_blocks, inter_dim, dtype, scores_dtype)
+    bufs = _MOE_SCRATCH.get(key)
+    if bufs is None:
+        bufs = dict(
+            counts=torch.empty((num_local,), dtype=torch.int32, device=dev),
+            blk_offsets=torch.empty((num_local,), dtype=torch.int32, device=dev),
+            tok_offsets=torch.empty((num_local,), dtype=torch.int32, device=dev),
+            cursor=torch.empty((num_local,), dtype=torch.int32, device=dev),
+            num_blks=torch.empty((1,), dtype=torch.int32, device=dev),
+            blk_expert=torch.empty((max_blocks,), dtype=torch.int32, device=dev),
+            blk_tok_start=torch.empty((max_blocks,), dtype=torch.int32, device=dev),
+            blk_tok_end=torch.empty((max_blocks,), dtype=torch.int32, device=dev),
+            sorted_pair=torch.empty((n_pairs,), dtype=torch.int32, device=dev),
+            sorted_tok=torch.empty((n_pairs,), dtype=torch.int32, device=dev),
+            sorted_score=torch.empty((n_pairs,), dtype=scores_dtype, device=dev),
+            inter=torch.empty((n_pairs, inter_dim), dtype=dtype, device=dev),
+            inter_q=torch.empty((n_pairs, inter_dim), dtype=torch.float8_e4m3fn, device=dev),
+            inter_s=torch.empty((n_pairs, inter_dim // 32), dtype=torch.uint8, device=dev),
+        )
+        _MOE_SCRATCH[key] = bufs
+    return bufs
+
+
+# ---------------------------------------------------------------------------
+# 0. Zero-binning direct register-mask GEMV MoE for ultra-low-M decode (n_pairs <= 128)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _mxfp8_moe_fc1_direct_gemv_kernel(
+    x_ptr,
+    expert_ids_ptr,
+    scores_ptr,
+    w_ptr,
+    s_ptr,
+    inter_ptr,
+    n_pairs,
+    ep_start,
+    N,
+    K,
+    x_stride_t,
+    w_stride_e,
+    w_stride_n,
+    s_stride_e,
+    s_stride_n,
+    inter_stride_p,
+    TOPK: tl.constexpr,
+    P_PAD: tl.constexpr,
+    CLAMP: tl.constexpr,
+    INV_CLAMP: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Zero-binning FC1+ClampedReLU2+score for n_pairs <= 128 (inactive experts exit in 1 load)."""
+    e = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    p_idx = tl.arange(0, P_PAD)
+    p_mask = p_idx < n_pairs
+    eids = tl.load(expert_ids_ptr + p_idx, mask=p_mask, other=-1)
+    match = p_mask & (eids == (ep_start + e))
+    cnt = tl.sum(match.to(tl.int32), axis=0)
+    if cnt == 0:
+        return
+
+    # Extract up to 4 matching pair indices directly in registers (if >4, loop handles rest!)
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n_offs < N
+    k_rel = tl.arange(0, BLOCK_K)
+    w_e_ptr = w_ptr + e.to(tl.int64) * w_stride_e
+    s_e_ptr = s_ptr + e.to(tl.int64) * s_stride_e
+
+    rem = match
+    while tl.sum(rem.to(tl.int32), axis=0) > 0:
+        p0 = tl.min(tl.where(rem, p_idx, P_PAD), axis=0)
+        rem = rem & (p_idx != p0)
+        has1 = tl.sum(rem.to(tl.int32), axis=0) > 0
+        p1 = tl.min(tl.where(rem, p_idx, P_PAD), axis=0) if has1 else p0
+        rem = rem & (p_idx != p1)
+        has2 = tl.sum(rem.to(tl.int32), axis=0) > 0
+        p2 = tl.min(tl.where(rem, p_idx, P_PAD), axis=0) if has2 else p0
+        rem = rem & (p_idx != p2)
+        has3 = tl.sum(rem.to(tl.int32), axis=0) > 0
+        p3 = tl.min(tl.where(rem, p_idx, P_PAD), axis=0) if has3 else p0
+        rem = rem & (p_idx != p3)
+
+        t0 = (p0 // TOPK).to(tl.int64)
+        t1 = (p1 // TOPK).to(tl.int64)
+        t2 = (p2 // TOPK).to(tl.int64)
+        t3 = (p3 // TOPK).to(tl.int64)
+
+        acc0 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc1 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc2 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc3 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+        for k0 in range(0, K, BLOCK_K):
+            k_offs = k0 + k_rel
+            k_mask = k_offs < K
+            w_f32 = _load_dequant_mxfp8_f32(
+                w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            )
+            x0 = tl.load(x_ptr + t0 * x_stride_t + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            acc0 += tl.sum(w_f32 * x0[None, :], axis=1)
+            if has1:
+                x1 = tl.load(x_ptr + t1 * x_stride_t + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+                acc1 += tl.sum(w_f32 * x1[None, :], axis=1)
+            if has2:
+                x2 = tl.load(x_ptr + t2 * x_stride_t + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+                acc2 += tl.sum(w_f32 * x2[None, :], axis=1)
+            if has3:
+                x3 = tl.load(x_ptr + t3 * x_stride_t + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+                acc3 += tl.sum(w_f32 * x3[None, :], axis=1)
+
+        # Store up to 4 activated & scaled outputs directly at pair index p_i
+        sc0 = tl.load(scores_ptr + p0).to(tl.float32)
+        h0 = (CLAMP * libdevice.tanh(acc0.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
+        q0 = tl.maximum(h0.to(tl.float32), 0.0)
+        tl.store(inter_ptr + p0.to(tl.int64) * inter_stride_p + n_offs, ((q0 * q0).to(tl.bfloat16).to(tl.float32) * sc0).to(tl.bfloat16), mask=n_mask)
+        if has1:
+            sc1 = tl.load(scores_ptr + p1).to(tl.float32)
+            h1 = (CLAMP * libdevice.tanh(acc1.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
+            q1 = tl.maximum(h1.to(tl.float32), 0.0)
+            tl.store(inter_ptr + p1.to(tl.int64) * inter_stride_p + n_offs, ((q1 * q1).to(tl.bfloat16).to(tl.float32) * sc1).to(tl.bfloat16), mask=n_mask)
+        if has2:
+            sc2 = tl.load(scores_ptr + p2).to(tl.float32)
+            h2 = (CLAMP * libdevice.tanh(acc2.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
+            q2 = tl.maximum(h2.to(tl.float32), 0.0)
+            tl.store(inter_ptr + p2.to(tl.int64) * inter_stride_p + n_offs, ((q2 * q2).to(tl.bfloat16).to(tl.float32) * sc2).to(tl.bfloat16), mask=n_mask)
+        if has3:
+            sc3 = tl.load(scores_ptr + p3).to(tl.float32)
+            h3 = (CLAMP * libdevice.tanh(acc3.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
+            q3 = tl.maximum(h3.to(tl.float32), 0.0)
+            tl.store(inter_ptr + p3.to(tl.int64) * inter_stride_p + n_offs, ((q3 * q3).to(tl.bfloat16).to(tl.float32) * sc3).to(tl.bfloat16), mask=n_mask)
+
+
+@triton.jit
+def _mxfp8_moe_fc2_direct_gemv_kernel(
+    inter_ptr,
+    expert_ids_ptr,
+    w_ptr,
+    s_ptr,
+    out_ptr,
+    n_pairs,
+    ep_start,
+    N,
+    K,
+    inter_stride_p,
+    w_stride_e,
+    w_stride_n,
+    s_stride_e,
+    s_stride_n,
+    out_stride_t,
+    TOPK: tl.constexpr,
+    P_PAD: tl.constexpr,
+    ATOMIC_FINALIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Zero-binning FC2 + FP32 finalize for n_pairs <= 128."""
+    e = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    p_idx = tl.arange(0, P_PAD)
+    p_mask = p_idx < n_pairs
+    eids = tl.load(expert_ids_ptr + p_idx, mask=p_mask, other=-1)
+    match = p_mask & (eids == (ep_start + e))
+    if tl.sum(match.to(tl.int32), axis=0) == 0:
+        return
+
+    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = n_offs < N
+    k_rel = tl.arange(0, BLOCK_K)
+    w_e_ptr = w_ptr + e.to(tl.int64) * w_stride_e
+    s_e_ptr = s_ptr + e.to(tl.int64) * s_stride_e
+
+    rem = match
+    while tl.sum(rem.to(tl.int32), axis=0) > 0:
+        p0 = tl.min(tl.where(rem, p_idx, P_PAD), axis=0)
+        rem = rem & (p_idx != p0)
+        has1 = tl.sum(rem.to(tl.int32), axis=0) > 0
+        p1 = tl.min(tl.where(rem, p_idx, P_PAD), axis=0) if has1 else p0
+        rem = rem & (p_idx != p1)
+        has2 = tl.sum(rem.to(tl.int32), axis=0) > 0
+        p2 = tl.min(tl.where(rem, p_idx, P_PAD), axis=0) if has2 else p0
+        rem = rem & (p_idx != p2)
+        has3 = tl.sum(rem.to(tl.int32), axis=0) > 0
+        p3 = tl.min(tl.where(rem, p_idx, P_PAD), axis=0) if has3 else p0
+        rem = rem & (p_idx != p3)
+
+        acc0 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc1 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc2 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc3 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+        for k0 in range(0, K, BLOCK_K):
+            k_offs = k0 + k_rel
+            k_mask = k_offs < K
+            w_f32 = _load_dequant_mxfp8_f32(
+                w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
+            )
+            a0 = tl.load(inter_ptr + p0.to(tl.int64) * inter_stride_p + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            acc0 += tl.sum(w_f32 * a0[None, :], axis=1)
+            if has1:
+                a1 = tl.load(inter_ptr + p1.to(tl.int64) * inter_stride_p + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+                acc1 += tl.sum(w_f32 * a1[None, :], axis=1)
+            if has2:
+                a2 = tl.load(inter_ptr + p2.to(tl.int64) * inter_stride_p + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+                acc2 += tl.sum(w_f32 * a2[None, :], axis=1)
+            if has3:
+                a3 = tl.load(inter_ptr + p3.to(tl.int64) * inter_stride_p + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+                acc3 += tl.sum(w_f32 * a3[None, :], axis=1)
+
+        r0 = acc0.to(tl.bfloat16).to(tl.float32)
+        if ATOMIC_FINALIZE:
+            tl.atomic_add(out_ptr + (p0 // TOPK).to(tl.int64) * out_stride_t + n_offs, r0, mask=n_mask)
+            if has1:
+                tl.atomic_add(out_ptr + (p1 // TOPK).to(tl.int64) * out_stride_t + n_offs, acc1.to(tl.bfloat16).to(tl.float32), mask=n_mask)
+            if has2:
+                tl.atomic_add(out_ptr + (p2 // TOPK).to(tl.int64) * out_stride_t + n_offs, acc2.to(tl.bfloat16).to(tl.float32), mask=n_mask)
+            if has3:
+                tl.atomic_add(out_ptr + (p3 // TOPK).to(tl.int64) * out_stride_t + n_offs, acc3.to(tl.bfloat16).to(tl.float32), mask=n_mask)
+        else:
+            tl.store(out_ptr + p0.to(tl.int64) * out_stride_t + n_offs, r0, mask=n_mask)
+            if has1:
+                tl.store(out_ptr + p1.to(tl.int64) * out_stride_t + n_offs, acc1.to(tl.bfloat16).to(tl.float32), mask=n_mask)
+            if has2:
+                tl.store(out_ptr + p2.to(tl.int64) * out_stride_t + n_offs, acc2.to(tl.bfloat16).to(tl.float32), mask=n_mask)
+            if has3:
+                tl.store(out_ptr + p3.to(tl.int64) * out_stride_t + n_offs, acc3.to(tl.bfloat16).to(tl.float32), mask=n_mask)
 
 
 # ---------------------------------------------------------------------------
@@ -501,6 +740,66 @@ def mxfp8_sm90_fused_experts(
     num_local, inter_dim, _ = up_weight.shape
     ep_start = ep_rank * num_local
     dev = x.device
+    use_atomic = not deterministic and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
+
+    # Zero-binning direct register-mask GEMV fast path for ultra-low-M decode (T <= 4, n_pairs <= 128)
+    if force_mode is None and n_pairs <= 128 and T <= 4:
+        p_pad = max(16, triton.next_power_of_2(n_pairs))
+        bn1, bn2, bk = 16, 16, 256 if (latent >= 256 and inter_dim >= 256) else 128
+        bufs = _get_moe_scratch(dev, n_pairs, num_local, 1, inter_dim, x.dtype, scores.dtype)
+        inter = bufs["inter"]
+        _mxfp8_moe_fc1_direct_gemv_kernel[(num_local, triton.cdiv(inter_dim, bn1))](
+            x,
+            expert_ids,
+            scores,
+            up_weight,
+            up_scale,
+            inter,
+            n_pairs,
+            ep_start,
+            inter_dim,
+            latent,
+            x.stride(0),
+            up_weight.stride(0),
+            up_weight.stride(1),
+            up_scale.stride(0),
+            up_scale.stride(1),
+            inter.stride(0),
+            TOPK=topk,
+            P_PAD=p_pad,
+            CLAMP=float(clamp),
+            INV_CLAMP=float(1.0 / clamp),
+            BLOCK_N=bn1,
+            BLOCK_K=bk,
+            num_warps=4,
+            num_stages=2,
+        )
+        out_buf = torch.zeros((T if use_atomic else n_pairs, latent), dtype=torch.float32, device=dev)
+        _mxfp8_moe_fc2_direct_gemv_kernel[(num_local, triton.cdiv(latent, bn2))](
+            inter,
+            expert_ids,
+            down_weight,
+            down_scale,
+            out_buf,
+            n_pairs,
+            ep_start,
+            latent,
+            inter_dim,
+            inter.stride(0),
+            down_weight.stride(0),
+            down_weight.stride(1),
+            down_scale.stride(0),
+            down_scale.stride(1),
+            out_buf.stride(0),
+            TOPK=topk,
+            P_PAD=p_pad,
+            ATOMIC_FINALIZE=use_atomic,
+            BLOCK_N=bn2,
+            BLOCK_K=bk,
+            num_warps=4,
+            num_stages=2,
+        )
+        return out_buf if use_atomic else out_buf.view(T, topk, latent).sum(1)
 
     avg_per_e = n_pairs / max(num_local, 1)
     use_w8a8 = (
@@ -521,17 +820,20 @@ def mxfp8_sm90_fused_experts(
     max_blocks = min(n_pairs, (n_pairs // block_m) + num_local)
     e_pad = triton.next_power_of_2(max(num_local, 16))
 
-    counts = torch.zeros((num_local,), dtype=torch.int32, device=dev)
-    blk_offsets = torch.empty((num_local,), dtype=torch.int32, device=dev)
-    tok_offsets = torch.empty((num_local,), dtype=torch.int32, device=dev)
-    cursor = torch.zeros((num_local,), dtype=torch.int32, device=dev)
-    num_blks = torch.empty((1,), dtype=torch.int32, device=dev)
-    blk_expert = torch.empty((max_blocks,), dtype=torch.int32, device=dev)
-    blk_tok_start = torch.empty((max_blocks,), dtype=torch.int32, device=dev)
-    blk_tok_end = torch.empty((max_blocks,), dtype=torch.int32, device=dev)
-    sorted_pair = torch.empty((n_pairs,), dtype=torch.int32, device=dev)
-    sorted_tok = torch.empty((n_pairs,), dtype=torch.int32, device=dev)
-    sorted_score = torch.empty((n_pairs,), dtype=scores.dtype, device=dev)
+    bufs = _get_moe_scratch(dev, n_pairs, num_local, max_blocks, inter_dim, x.dtype, scores.dtype)
+    counts = bufs["counts"]
+    counts.zero_()
+    blk_offsets = bufs["blk_offsets"]
+    tok_offsets = bufs["tok_offsets"]
+    cursor = bufs["cursor"]
+    cursor.zero_()
+    num_blks = bufs["num_blks"]
+    blk_expert = bufs["blk_expert"]
+    blk_tok_start = bufs["blk_tok_start"]
+    blk_tok_end = bufs["blk_tok_end"]
+    sorted_pair = bufs["sorted_pair"]
+    sorted_tok = bufs["sorted_tok"]
+    sorted_score = bufs["sorted_score"]
 
     bin_blk = 256
     _moe_count_and_bin_stage1_kernel[(triton.cdiv(n_pairs, bin_blk),)](
@@ -576,11 +878,10 @@ def mxfp8_sm90_fused_experts(
         num_warps=4,
     )
 
-    use_atomic = not deterministic and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
     if use_w8a8:
         a_fp8, sa = quantize_mxfp8_linear(x)
-        inter_q = torch.empty((n_pairs, inter_dim), dtype=torch.float8_e4m3fn, device=dev)
-        inter_s = torch.empty((n_pairs, inter_dim // 32), dtype=torch.uint8, device=dev)
+        inter_q = bufs["inter_q"]
+        inter_s = bufs["inter_s"]
         _mxfp8_moe_fc1_w8a8_kernel[(max_blocks, triton.cdiv(inter_dim, block_n1))](
             a_fp8,
             sa,
@@ -641,7 +942,7 @@ def mxfp8_sm90_fused_experts(
         )
         return out_buf if use_atomic else out_buf.view(T, topk, latent).sum(1)
 
-    inter = torch.empty((n_pairs, inter_dim), dtype=x.dtype, device=dev)
+    inter = bufs["inter"]
     _mxfp8_moe_fc1_kernel[(max_blocks, triton.cdiv(inter_dim, block_n1))](
         x,
         up_weight,
