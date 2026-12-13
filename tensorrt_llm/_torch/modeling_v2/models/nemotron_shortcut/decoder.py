@@ -1285,11 +1285,15 @@ class DepDraftHeadSm90:
             and self._lm_head.weight.dtype == torch.bfloat16
         )
 
-    def sample(self, x: torch.Tensor) -> torch.Tensor:
+    def sample(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
         lam = self._lm_head._lam
         x_all = dep_lmhead_allgather_bf16_sm90(x, lam)
         shard_out = self._lm_head._head(x_all)
-        return dep_lmhead_argmax_exchange_sm90(shard_out, lam)
+        res = dep_lmhead_argmax_exchange_sm90(shard_out, lam)
+        if out is not None:
+            out[: res.numel()].copy_(res)
+            return out
+        return res
 
 
 class ShortcutForCausalLM(DecoderModelForCausalLM):
