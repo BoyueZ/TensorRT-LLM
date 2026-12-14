@@ -237,20 +237,23 @@ def deepgemm_moe_masked_sm90(
     dn_s_128: torch.Tensor,
     ep_rank: int,
     clamp: float,
+    num_experts: int | None = None,
 ) -> torch.Tensor:
-    """100% CUDA-graph-safe masked DeepGEMM MoE for T=32..512 (zero host sync, ~285 us E2E!)."""
+    """100% CUDA-graph-safe masked DeepGEMM MoE (uses exact total num_experts for exp_m & BLOCK_P=8 coalescing!)."""
     from tensorrt_llm import deep_gemm
 
     T, latent = x.shape
     topk = expert_ids.shape[1]
     n_pairs = T * topk
     E_loc, inter, _ = up_w_128.shape
+    E_tot = int(num_experts) if num_experts is not None and num_experts >= E_loc else E_loc
     ep_start = ep_rank * E_loc
     dev = x.device
 
-    exp_m = max(1, (n_pairs + E_loc - 1) // E_loc)
-    # Must be >= 64 and multiple of 64 for Hopper SM90 WGMMA masked TMA layout
-    max_m = max(64, ((exp_m * 4 + 63) // 64) * 64)
+    # True expected tokens per local expert divides by total experts E_tot (NOT E_loc -> fixes 8x DEP8 / 4x DEP4 over-padding!)
+    exp_m = max(1, (n_pairs + E_tot - 1) // E_tot)
+    # 6x skew headroom, >= 64 and multiple of 64 for Hopper SM90 WGMMA masked TMA layout
+    max_m = max(64, ((exp_m * 6 + 63) // 64) * 64)
     b = _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs)
     masked_m = b["masked_m"]
     masked_m.zero_()
@@ -259,11 +262,12 @@ def deepgemm_moe_masked_sm90(
     _masked_assign_slots_kernel[(triton.cdiv(n_pairs, 256),)](
         expert_ids, masked_m, pair_e, pair_slot, n_pairs, ep_start, E_loc, max_m, BLOCK=256, num_warps=4
     )
+    bp = 8
     a1, sa1_cm, h1 = b["a1"], b["sa1_cm"], b["h1"]
-    _masked_gather_quant_1x128_kernel[(n_pairs, latent // 128)](
-        x, pair_e, pair_slot, a1, sa1_cm,
+    _masked_gather_quant_1x128_kernel[(triton.cdiv(n_pairs, bp), latent // 128)](
+        x, pair_e, pair_slot, a1, sa1_cm, n_pairs,
         x.stride(0), a1.stride(0), a1.stride(1), sa1_cm.stride(0), sa1_cm.stride(1),
-        TOPK=topk, num_warps=4,
+        TOPK=topk, BLOCK_P=bp, num_warps=4,
     )
     sa1 = sa1_cm.transpose(1, 2)
     deep_gemm.m_grouped_fp8_gemm_nt_masked(
@@ -271,10 +275,10 @@ def deepgemm_moe_masked_sm90(
     )
 
     a2, sa2_cm, y2 = b["a2"], b["sa2_cm"], b["y2"]
-    _masked_act_quant_1x128_kernel[(n_pairs, inter // 128)](
-        h1, scores, pair_e, pair_slot, a2, sa2_cm,
+    _masked_act_quant_1x128_kernel[(triton.cdiv(n_pairs, bp), inter // 128)](
+        h1, scores, pair_e, pair_slot, a2, sa2_cm, n_pairs,
         h1.stride(0), h1.stride(1), a2.stride(0), a2.stride(1), sa2_cm.stride(0), sa2_cm.stride(1),
-        CLAMP=float(clamp), INV_CLAMP=float(1.0 / clamp), num_warps=4,
+        CLAMP=float(clamp), INV_CLAMP=float(1.0 / clamp), BLOCK_P=bp, num_warps=4,
     )
     sa2 = sa2_cm.transpose(1, 2)
     deep_gemm.m_grouped_fp8_gemm_nt_masked(
@@ -282,9 +286,9 @@ def deepgemm_moe_masked_sm90(
     )
 
     out = torch.zeros((T, latent), dtype=torch.float32, device=dev)
-    _masked_unpermute_sum_kernel[(n_pairs, triton.cdiv(latent, 256))](
-        y2, pair_e, pair_slot, out, latent, y2.stride(0), y2.stride(1), out.stride(0),
-        TOPK=topk, BLOCK_N=256, num_warps=4,
+    _masked_unpermute_sum_kernel[(triton.cdiv(n_pairs, bp), triton.cdiv(latent, 256))](
+        y2, pair_e, pair_slot, out, n_pairs, latent, y2.stride(0), y2.stride(1), out.stride(0),
+        TOPK=topk, BLOCK_N=256, BLOCK_P=bp, num_warps=4,
     )
     return out
 
