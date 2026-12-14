@@ -106,29 +106,33 @@ def _masked_gather_quant_1x128_kernel(
     pair_slot_ptr,
     a_out_ptr,
     sa_out_ptr,
+    n_pairs,
     x_stride_t,
     a_stride_e,
     a_stride_m,
     sa_stride_e,
     sa_stride_k,
     TOPK: tl.constexpr,
+    BLOCK_P: tl.constexpr,
 ):
     """Gather x[p // TOPK] and quantize 1x128 into MN-major TMA-aligned [E, max_m, K] / [E, K//128, max_m]."""
-    p = tl.program_id(0)
+    p0 = tl.program_id(0) * BLOCK_P
     kb = tl.program_id(1)
-    e = tl.load(pair_e_ptr + p)
-    if e < 0:
-        return
-    slot = tl.load(pair_slot_ptr + p).to(tl.int64)
-    tok = (p // TOPK).to(tl.int64)
     k_offs = kb * 128 + tl.arange(0, 128)
-    x = tl.load(x_ptr + tok * x_stride_t + k_offs).to(tl.float32)
-    amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-12)
-    scale = amax * (1.0 / 448.0)
-    q = (x * (448.0 / amax)).to(tl.float8e4nv)
-    e64 = e.to(tl.int64)
-    tl.store(a_out_ptr + e64 * a_stride_e + slot * a_stride_m + k_offs, q)
-    tl.store(sa_out_ptr + e64 * sa_stride_e + kb.to(tl.int64) * sa_stride_k + slot, scale)
+    for dp in tl.static_range(0, BLOCK_P):
+        p = p0 + dp
+        if p < n_pairs:
+            e = tl.load(pair_e_ptr + p)
+            if e >= 0:
+                slot = tl.load(pair_slot_ptr + p).to(tl.int64)
+                tok = (p // TOPK).to(tl.int64)
+                x = tl.load(x_ptr + tok * x_stride_t + k_offs).to(tl.float32)
+                amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-12)
+                scale = amax * (1.0 / 448.0)
+                q = (x * (448.0 / amax)).to(tl.float8e4nv)
+                e64 = e.to(tl.int64)
+                tl.store(a_out_ptr + e64 * a_stride_e + slot * a_stride_m + k_offs, q)
+                tl.store(sa_out_ptr + e64 * sa_stride_e + kb.to(tl.int64) * sa_stride_k + slot, scale)
 
 
 @triton.jit
@@ -139,6 +143,7 @@ def _masked_act_quant_1x128_kernel(
     pair_slot_ptr,
     a2_out_ptr,
     sa2_out_ptr,
+    n_pairs,
     h_stride_e,
     h_stride_m,
     a2_stride_e,
@@ -147,25 +152,28 @@ def _masked_act_quant_1x128_kernel(
     sa2_stride_k,
     CLAMP: tl.constexpr,
     INV_CLAMP: tl.constexpr,
+    BLOCK_P: tl.constexpr,
 ):
-    p = tl.program_id(0)
+    p0 = tl.program_id(0) * BLOCK_P
     kb = tl.program_id(1)
-    e = tl.load(pair_e_ptr + p)
-    if e < 0:
-        return
-    slot = tl.load(pair_slot_ptr + p).to(tl.int64)
-    sc = tl.load(scores_ptr + p).to(tl.float32)
-    e64 = e.to(tl.int64)
     k_offs = kb * 128 + tl.arange(0, 128)
-    v = tl.load(h_ptr + e64 * h_stride_e + slot * h_stride_m + k_offs).to(tl.float32)
-    lim = (CLAMP * libdevice.tanh(v * INV_CLAMP)).to(tl.bfloat16)
-    pos = tl.maximum(lim.to(tl.float32), 0.0)
-    sq = (pos * pos).to(tl.bfloat16).to(tl.float32) * sc
-    amax = tl.maximum(tl.max(tl.abs(sq), axis=0), 1e-12)
-    scale = amax * (1.0 / 448.0)
-    q = (sq * (448.0 / amax)).to(tl.float8e4nv)
-    tl.store(a2_out_ptr + e64 * a2_stride_e + slot * a2_stride_m + k_offs, q)
-    tl.store(sa2_out_ptr + e64 * sa2_stride_e + kb.to(tl.int64) * sa2_stride_k + slot, scale)
+    for dp in tl.static_range(0, BLOCK_P):
+        p = p0 + dp
+        if p < n_pairs:
+            e = tl.load(pair_e_ptr + p)
+            if e >= 0:
+                slot = tl.load(pair_slot_ptr + p).to(tl.int64)
+                sc = tl.load(scores_ptr + p).to(tl.float32)
+                e64 = e.to(tl.int64)
+                v = tl.load(h_ptr + e64 * h_stride_e + slot * h_stride_m + k_offs).to(tl.float32)
+                lim = (CLAMP * libdevice.tanh(v * INV_CLAMP)).to(tl.bfloat16)
+                pos = tl.maximum(lim.to(tl.float32), 0.0)
+                sq = (pos * pos).to(tl.bfloat16).to(tl.float32) * sc
+                amax = tl.maximum(tl.max(tl.abs(sq), axis=0), 1e-12)
+                scale = amax * (1.0 / 448.0)
+                q = (sq * (448.0 / amax)).to(tl.float8e4nv)
+                tl.store(a2_out_ptr + e64 * a2_stride_e + slot * a2_stride_m + k_offs, q)
+                tl.store(sa2_out_ptr + e64 * sa2_stride_e + kb.to(tl.int64) * sa2_stride_k + slot, scale)
 
 
 @triton.jit
@@ -174,23 +182,27 @@ def _masked_unpermute_sum_kernel(
     pair_e_ptr,
     pair_slot_ptr,
     out_ptr,
+    n_pairs,
     N,
     y_stride_e,
     y_stride_m,
     out_stride_t,
     TOPK: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    BLOCK_P: tl.constexpr,
 ):
-    p = tl.program_id(0)
-    e = tl.load(pair_e_ptr + p)
-    if e < 0:
-        return
-    slot = tl.load(pair_slot_ptr + p).to(tl.int64)
-    tok = (p // TOPK).to(tl.int64)
+    p0 = tl.program_id(0) * BLOCK_P
     n_offs = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = n_offs < N
-    val = tl.load(y_ptr + e.to(tl.int64) * y_stride_e + slot * y_stride_m + n_offs, mask=mask, other=0.0).to(tl.float32)
-    tl.atomic_add(out_ptr + tok * out_stride_t + n_offs, val, mask=mask)
+    for dp in tl.static_range(0, BLOCK_P):
+        p = p0 + dp
+        if p < n_pairs:
+            e = tl.load(pair_e_ptr + p)
+            if e >= 0:
+                slot = tl.load(pair_slot_ptr + p).to(tl.int64)
+                tok = (p // TOPK).to(tl.int64)
+                val = tl.load(y_ptr + e.to(tl.int64) * y_stride_e + slot * y_stride_m + n_offs, mask=mask, other=0.0).to(tl.float32)
+                tl.atomic_add(out_ptr + tok * out_stride_t + n_offs, val, mask=mask)
 
 
 def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs):
