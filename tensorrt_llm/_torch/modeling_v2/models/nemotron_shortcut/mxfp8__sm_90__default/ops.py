@@ -30,7 +30,7 @@ class Mxfp8W8A16Projection:
         if x.shape[0] == 0:
             return x.new_empty((0, self.out_features))
         if _USE_FUSED_SM90_MXFP8:
-            return mxfp8_sm90_mm(x, self.weight, self.block_scales)
+            return mxfp8_sm90_mm(x, self.weight, self.block_scales, out_features=self.out_features)
         return mxfp8_w8a16_mm(x, self.weight, self.block_scales)
 
 

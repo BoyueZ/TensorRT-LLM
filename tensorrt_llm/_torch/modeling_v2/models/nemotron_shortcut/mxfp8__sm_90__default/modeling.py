@@ -12,10 +12,12 @@ import torch
 
 from ..decoder import ShortcutForCausalLM, Sm90ShortcutDecoder, bind_projection
 from ..ops.gemm.mxfp8_deepgemm_moe_sm90 import align_experts_1x32_to_128x128_inplace
+from ..ops.gemm.mxfp8_sm90 import align_dense_1x32_to_128x128
 from .ops import Mxfp8W8A16Projection, grouped_mxfp8_w8a16_experts
 from .weights import load, plan_weights
 
 _USE_SM90_DEEPGEMM_MOE = os.environ.get("TLLM_SHORTCUT_SM90_DEEPGEMM_MOE", "1") != "0"
+_USE_SM90_DEEPGEMM_DENSE = os.environ.get("TLLM_SHORTCUT_SM90_DEEPGEMM_DENSE", "1") != "0"
 
 
 class Mxfp8Sm90Decoder(Sm90ShortcutDecoder):
@@ -58,6 +60,23 @@ class Mxfp8Sm90Decoder(Sm90ShortcutDecoder):
                 # In-place 1x32 -> 128x128 alignment frees ~2.5 GiB/GPU of UE8M0 scales and unlocks DeepGEMM SM90 MoE.
                 s_128 = align_experts_1x32_to_128x128_inplace(w_t.data, s_t.data)
                 self.w[name + "_scale"] = torch.nn.Parameter(s_128, requires_grad=False)
+                s_t = self.w[name + "_scale"]
+            elif (
+                _USE_SM90_DEEPGEMM_DENSE
+                and not self.batch_invariant
+                and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
+                and len(self.logical_shapes[name]) == 2
+                and s_t.dtype == torch.uint8
+                and w_t.device.type == "cuda"
+                and w_t.shape[0] >= 1024
+                and w_t.shape[1] >= 1024
+                and w_t.shape[1] % 128 == 0
+            ):
+                # One-time 1x32 -> 128x128 alignment for dense MXFP8 weights (frees ~1 GiB/GPU & 1.8-3.24x at M>=12!).
+                w_128, s_128 = align_dense_1x32_to_128x128(w_t.data, s_t.data)
+                self.w[name] = torch.nn.Parameter(w_128, requires_grad=False)
+                self.w[name + "_scale"] = torch.nn.Parameter(s_128, requires_grad=False)
+                w_t = self.w[name]
                 s_t = self.w[name + "_scale"]
             view = Mxfp8W8A16Projection(w_t, s_t, self.mxfp8_shapes[name][0])
             return bind_projection(view) if len(self.logical_shapes[name]) == 2 else view

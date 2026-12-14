@@ -529,10 +529,15 @@ class ShortcutDecoder(DecoderModel):
                     # Pre-warm only the exact dense K-dims present in this layout (cuts startup by ~3 min).
                     k_dims = {self.hidden}
                     bf16_shapes: set[tuple[int, int]] = set()
+                    has_128_dense = False
                     for p in self._layers:
                         for kname in ("shared_up", "shared_down", "gdp_in", "gdp_out", "mlp_up", "mlp_down"):
                             v = p.get(kname)
-                            wt = getattr(getattr(v, "__self__", None), "weight", None)
+                            obj = getattr(v, "__self__", None)
+                            wt = getattr(obj, "weight", None)
+                            bs = getattr(obj, "block_scales", None)
+                            if bs is not None and bs.dtype == torch.float32:
+                                has_128_dense = True
                             if wt is not None and wt.ndim == 2 and wt.shape[1] >= 1024 and wt.shape[1] % 128 == 0:
                                 k_dims.add(int(wt.shape[1]))
                         for kname in ("qkv", "o", "fc1_latent", "fc2_latent"):
@@ -548,6 +553,7 @@ class ShortcutDecoder(DecoderModel):
                         moe_topk=self.topk,
                         moe_clamp=self.clamp,
                         bf16_shapes=tuple(sorted(bf16_shapes)) if _USE_SM90_CUTE_BF16_GEMV else (),
+                        use_128_dense=has_128_dense,
                     )
                 except Exception:
                     pass
