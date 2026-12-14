@@ -966,7 +966,7 @@ def warmup_cute_dense_gemv_sm90(
     """Pre-compile CuTe DSL LDG.E.128 Dense, K-Split BF16 & 4-Row Pair-Grid MoE kernels during startup."""
     for k in k_dims:
         if k > 0 and k % 128 == 0:
-            for m in (1, 2, 3):
+            for m in (1, 2, 3, 4):
                 _compile_dense(m, k, 1, use_f16x2=False)
     for n, k in bf16_shapes:
         if k >= 512 and k % 128 == 0:

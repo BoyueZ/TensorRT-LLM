@@ -1217,3 +1217,121 @@ def tp_lamport_ar_wide_residual_sm90(
     )
     outs = [out0, out1] if len(reads) == 2 else [out0]
     return out_streams, outs
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 12: Zero-NCCL TP4/TP8 Lamport Argmax Exchange (reuses TpLamportArSm90 ring, 0 extra HBM!)
+# ---------------------------------------------------------------------------
+@triton.jit(do_not_specialize=["m", "n_words", "rank", "slot_words"])
+def _tp_lamport_argmax_kernel(
+    local_vals_f32,
+    local_idxs_i32,
+    out_tok_i32,
+    args,
+    state,
+    m,
+    n_words,
+    rank,
+    slot_words,
+    WORLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Exchange [m] (val, global_idx) pairs across TP ranks on the shared 4-slot TpLamportArSm90 ring."""
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    slot = tl.load(state)
+    clear_slot = (slot + 2) % 4
+    prev_words = tl.load(state + 3 + clear_slot)
+    offs = tl.arange(0, BLOCK)
+    local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
+    slot_off = slot.to(tl.int64) * slot_words
+    nw64 = n_words.to(tl.int64)
+    own_off = rank.to(tl.int64) * nw64
+
+    # 1. Push (val_bits, idx) pairs for all m rows from pid 0 (only 2*m words = 6 words at m=3!)
+    if pid == 0:
+        for r in range(0, m):
+            vb = tl.load(local_vals_f32 + r).to(tl.int32, bitcast=True)
+            ib = tl.load(local_idxs_i32 + r)
+            vb_s = tl.where(vb == _SENTINEL_C, _FALLBACK_C, vb)
+            ib_s = tl.where(ib == _SENTINEL_C, _FALLBACK_C, ib)
+            for q in tl.static_range(WORLD):
+                if q != rank:
+                    peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+                    tl.store(peer + slot_off + own_off + r * 2, vb_s)
+                    tl.store(peer + slot_off + own_off + r * 2 + 1, ib_s)
+
+        # 2. Poll all peers & compute exact global argmax (tie-break: lower vocab id wins)
+        for r in range(0, m):
+            best_v = tl.load(local_vals_f32 + r)
+            best_i = tl.load(local_idxs_i32 + r)
+            for q in tl.static_range(WORLD):
+                if q != rank:
+                    base_q = local + slot_off + q * nw64 + r * 2
+                    vb = tl.load(base_q, volatile=True)
+                    while vb == _SENTINEL_C:
+                        vb = tl.load(base_q, volatile=True)
+                    ib = tl.load(base_q + 1, volatile=True)
+                    while ib == _SENTINEL_C:
+                        ib = tl.load(base_q + 1, volatile=True)
+                    vf = vb.to(tl.float32, bitcast=True)
+                    better = (vf > best_v) | ((vf == best_v) & (ib < best_i))
+                    best_v = tl.where(better, vf, best_v)
+                    best_i = tl.where(better, ib, best_i)
+            tl.store(out_tok_i32 + r, best_i)
+
+    # 3. All CTAs clear clear_slot = (slot + 2) % 4 using prev_words (100% ring-compatible!)
+    prev_off = clear_slot.to(tl.int64) * slot_words
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            q0 = q * prev_words.to(tl.int64)
+            for start in range(pid * BLOCK, prev_words, nprog * BLOCK):
+                w = start + offs
+                tl.store(
+                    local + prev_off + q0 + w,
+                    tl.full([BLOCK], _SENTINEL_C, tl.int32),
+                    mask=w < prev_words,
+                )
+
+    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    if ticket == nprog - 1:
+        tl.store(state + 3 + slot, n_words)
+        tl.store(state + 3 + clear_slot, 0)
+        tl.store(state, (slot + 1) % 4)
+        tl.store(state + 2, 0)
+
+
+def tp_lamport_argmax_exchange_sm90(
+    shard_out: torch.Tensor, ar: TpLamportArSm90
+) -> torch.Tensor:
+    """Local-shard argmax + 8-byte/row Lamport exchange on TpLamportArSm90 (0 NCCL in TP decode!)."""
+    m, v_shard = shard_out.shape
+    dev = shard_out.device
+    vals = torch.empty((m,), dtype=torch.float32, device=dev)
+    idxs = torch.empty((m,), dtype=torch.int32, device=dev)
+    _local_argmax_shard_kernel[(m,)](
+        shard_out,
+        vals,
+        idxs,
+        v_shard,
+        shard_out.stride(0),
+        ar.rank * v_shard,
+        BLOCK=1024,
+        num_warps=8,
+    )
+    out = torch.empty((m,), dtype=torch.int32, device=dev)
+    _tp_lamport_argmax_kernel[(_PROGRAMS,)](
+        vals,
+        idxs,
+        out,
+        ar.ring.args,
+        ar.ring.state,
+        m,
+        m * 2,
+        ar.rank,
+        ar.ring.max_words,
+        WORLD=ar.world,
+        BLOCK=_BLOCK,
+        num_warps=4,
+    )
+    return out

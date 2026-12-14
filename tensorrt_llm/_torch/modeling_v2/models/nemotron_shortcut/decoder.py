@@ -47,6 +47,7 @@ from .ops.moe.dep_lamport_sm90 import (
     dep_lmhead_argmax_exchange_sm90,
     tp_lamport_allreduce_sm90,
     tp_lamport_ar_rmsnorm_sm90,
+    tp_lamport_argmax_exchange_sm90,
 )
 from .ops.router import fused_router
 from .ops.wide_residual_sm90 import fused_rmsnorm_sm90, wide_residual_norm_reads_sm90
@@ -538,6 +539,8 @@ class ShortcutDecoder(DecoderModel):
                             v = p.get(kname)
                             if isinstance(v, torch.Tensor) and v.ndim == 2 and v.shape[0] >= 512 and v.shape[0] % 128 == 0 and v.shape[1] >= 512:
                                 bf16_shapes.add((int(v.shape[1]), int(v.shape[0])))
+                    # Also pre-warm LMHead CuTe BF16 GEMV (N >= 16384, K = hidden)
+                    bf16_shapes.add((32784, self.hidden))
                     warmup_cute_dense_gemv_sm90(
                         tuple(sorted(k_dims)),
                         moe_latent=self.latent,
@@ -1369,6 +1372,46 @@ class DepDraftHeadSm90:
         return res
 
 
+class TpDraftHeadSm90:
+    """Zero-NCCL local-shard 4.07 TB/s CuTe BF16 LMHead + 8-byte Lamport argmax for TP4/TP8 decode."""
+
+    def __init__(self, lm_head: Any, core: Any) -> None:
+        self._lm_head = lm_head
+        self._core = core
+
+    def supports(self, rows: int) -> bool:
+        ar = getattr(self._core, "_tp_lam", None)
+        w = getattr(self._lm_head, "weight", None)
+        return (
+            ar is not None
+            and torch.cuda.is_current_stream_capturing()
+            and 0 < rows <= 128
+            and ar.fits(rows * 2)
+            and isinstance(w, torch.Tensor)
+            and w.dtype == torch.bfloat16
+            and w.ndim == 2
+            and w.shape[1] % 128 == 0
+            and getattr(self._lm_head, "bias", None) is None
+        )
+
+    def sample(self, x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+        w = self._lm_head.weight
+        m = x.shape[0]
+        if _USE_SM90_CUTE_BF16_GEMV and 1 <= m <= 3 and w.shape[0] >= 16384:
+            from .ops.gemm.mxfp8_cute_sm90 import bf16_cute_dense_gemv_sm90
+
+            shard_out = bf16_cute_dense_gemv_sm90(x.contiguous(), w)
+        else:
+            from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+
+            shard_out = cublas_mm(x.contiguous(), w.t())
+        res = tp_lamport_argmax_exchange_sm90(shard_out, self._core._tp_lam)
+        if out is not None:
+            out[: res.numel()].copy_(res)
+            return out
+        return res
+
+
 class ShortcutForCausalLM(DecoderModelForCausalLM):
     step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
@@ -1462,27 +1505,37 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             ):
                 self.spec_worker._promotion_stream = torch.cuda.Stream()
                 self.spec_worker._promotion_done = torch.cuda.Event()
-            if (
-                _USE_SM90_LAMPORT
-                and isinstance(self.lm_head, DepShardedLmHeadSm90)
-                and hasattr(self.spec_worker, "draft_head")
-            ):
-                self._dep_draft_head = DepDraftHeadSm90(self.lm_head)
-                self.spec_worker.draft_head = self._dep_draft_head
-                worker = self.spec_worker
-                orig_sample = worker._sample_tokens_for_batch
-                worker._dep_precomputed_tokens = None
-
-                def _shortcut_sample_tokens_for_batch(
-                    logits, spec_metadata, num_contexts, batch_size
+            if _USE_SM90_LAMPORT and hasattr(self.spec_worker, "draft_head"):
+                draft_h = None
+                if isinstance(self.lm_head, DepShardedLmHeadSm90):
+                    draft_h = DepDraftHeadSm90(self.lm_head)
+                elif (
+                    not self.model.attn_dp
+                    and self.model.tp_size in (2, 4, 8)
+                    and not self.model.batch_invariant
+                    and getattr(self.lm_head, "tp_mode", None) == TensorParallelMode.COLUMN
+                    and getattr(self.lm_head, "weight", None) is not None
+                    and self.lm_head.weight.dtype == torch.bfloat16
+                    and getattr(self.lm_head, "bias", None) is None
                 ):
-                    pre = worker._dep_precomputed_tokens
-                    if pre is not None:
-                        worker._dep_precomputed_tokens = None
-                        return pre
-                    return orig_sample(logits, spec_metadata, num_contexts, batch_size)
+                    draft_h = TpDraftHeadSm90(self.lm_head, self.model)
+                if draft_h is not None:
+                    self._dep_draft_head = draft_h
+                    self.spec_worker.draft_head = draft_h
+                    worker = self.spec_worker
+                    orig_sample = worker._sample_tokens_for_batch
+                    worker._dep_precomputed_tokens = None
 
-                worker._sample_tokens_for_batch = _shortcut_sample_tokens_for_batch
+                    def _shortcut_sample_tokens_for_batch(
+                        logits, spec_metadata, num_contexts, batch_size
+                    ):
+                        pre = worker._dep_precomputed_tokens
+                        if pre is not None:
+                            worker._dep_precomputed_tokens = None
+                            return pre
+                        return orig_sample(logits, spec_metadata, num_contexts, batch_size)
+
+                    worker._sample_tokens_for_batch = _shortcut_sample_tokens_for_batch
             if (
                 not self.model.batch_invariant
                 and getattr(self.spec_worker, "is_mtp_eagle", False)

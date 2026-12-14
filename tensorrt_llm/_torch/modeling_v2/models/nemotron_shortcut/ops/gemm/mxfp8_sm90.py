@@ -654,7 +654,7 @@ def mxfp8_sm90_mm(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Ten
         x = x.contiguous()
     if (
         _USE_SM90_CUTE_GEMV
-        and 1 <= M <= 3
+        and 1 <= M <= 4
         and K >= 1024
         and K % 128 == 0
         and x.dtype == torch.bfloat16
