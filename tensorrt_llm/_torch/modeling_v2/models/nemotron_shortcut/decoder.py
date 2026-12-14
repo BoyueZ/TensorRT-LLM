@@ -527,7 +527,7 @@ class ShortcutDecoder(DecoderModel):
 
                     # Pre-warm only the exact dense K-dims present in this layout (cuts startup by ~3 min).
                     k_dims = {self.hidden}
-                    bf16_k_dims = {self.hidden, self.latent}
+                    bf16_shapes: set[tuple[int, int]] = set()
                     for p in self._layers:
                         for kname in ("shared_up", "shared_down", "gdp_in", "gdp_out", "mlp_up", "mlp_down"):
                             v = p.get(kname)
@@ -536,15 +536,15 @@ class ShortcutDecoder(DecoderModel):
                                 k_dims.add(int(wt.shape[1]))
                         for kname in ("qkv", "o", "fc1_latent", "fc2_latent"):
                             v = p.get(kname)
-                            if isinstance(v, torch.Tensor) and v.ndim == 2 and v.shape[0] >= 512 and v.shape[0] % 128 == 0:
-                                bf16_k_dims.add(int(v.shape[0]))
+                            if isinstance(v, torch.Tensor) and v.ndim == 2 and v.shape[0] >= 512 and v.shape[0] % 128 == 0 and v.shape[1] >= 512:
+                                bf16_shapes.add((int(v.shape[1]), int(v.shape[0])))
                     warmup_cute_dense_gemv_sm90(
                         tuple(sorted(k_dims)),
                         moe_latent=self.latent,
                         moe_inter=self.expert_inter,
                         moe_topk=self.topk,
                         moe_clamp=self.clamp,
-                        bf16_k_dims=tuple(sorted(bf16_k_dims)) if _USE_SM90_CUTE_BF16_GEMV else (),
+                        bf16_shapes=tuple(sorted(bf16_shapes)) if _USE_SM90_CUTE_BF16_GEMV else (),
                     )
                 except Exception:
                     pass
@@ -647,18 +647,19 @@ class ShortcutDecoder(DecoderModel):
             and not self.batch_invariant
             and isinstance(weight, torch.Tensor)
             and x.ndim == 2
-            and x.shape[0] == 1
+            and 1 <= x.shape[0] <= 3
             and x.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16
             and weight.ndim == 2
-            and weight.shape[0] >= 512
+            and weight.shape[0] >= 1024
             and weight.shape[0] % 128 == 0
+            and weight.shape[1] >= 1024
             and weight.stride(0) == 1
             and x.is_cuda
         ):
             from .ops.gemm.mxfp8_cute_sm90 import bf16_cute_dense_gemv_sm90
 
-            return bf16_cute_dense_gemv_sm90(x.contiguous(), weight.t(), warps_per_cta=1)
+            return bf16_cute_dense_gemv_sm90(x.contiguous(), weight.t())
         return self._apply_rows(weight, x, out_dtype=out_dtype)
 
     def _norm(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:

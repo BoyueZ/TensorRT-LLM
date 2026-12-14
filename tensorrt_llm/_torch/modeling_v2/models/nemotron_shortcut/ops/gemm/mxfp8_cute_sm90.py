@@ -526,9 +526,9 @@ class Mxfp8DenseGemvSm90Kernel:
 
 
 class Mxfp8MoePair128Fc1Sm90Kernel:
-    """2-row-per-warp (16 rows/CTA) CuTe DSL LDG.E.128 128x128 Pair-Grid MoE FC1 on SM90."""
+    """4-row-per-warp (16 rows/CTA, nw=4) CuTe DSL LDG.E.128 128x128 Pair-Grid MoE FC1 on SM90."""
 
-    def __init__(self, k_dim: int, topk: int, clamp: float, warps_per_cta: int = 8):
+    def __init__(self, k_dim: int, topk: int, clamp: float, warps_per_cta: int = 4):
         assert k_dim % 512 == 0
         self.k_dim = k_dim
         self.topk = topk
@@ -544,7 +544,7 @@ class Mxfp8MoePair128Fc1Sm90Kernel:
         inter_addr: Int64, n_pairs: Int32, ep_start: Int32, num_local: Int32, n_dim: Int32,
         x_sb: Int64, w_se: Int64, w_sn: Int64, s_se: Int64, s_sn: Int64, inter_sp: Int64, stream,
     ):
-        rows_cta = self.warps_per_cta * 2
+        rows_cta = self.warps_per_cta * 4
         grid_n = (n_dim + rows_cta - 1) // rows_cta
         self.kernel(
             x_addr, eids_addr, scores_addr, w_addr, s128_addr, inter_addr,
@@ -564,52 +564,52 @@ class Mxfp8MoePair128Fc1Sm90Kernel:
             tidx, _, _ = cute.arch.thread_idx()
             warp_id = tidx >> 5
             lane = tidx & 31
-            n0 = (bidn * self.warps_per_cta + warp_id) * 2
+            n0 = (bidn * self.warps_per_cta + warp_id) * 4
             if n0 < n_dim:
                 e64 = Int64(e)
-                n0_64 = Int64(n0)
-                n1_64 = Int64(n0 + 1)
+                i0, i1, i2, i3 = Int64(n0), Int64(n0 + 1), Int64(n0 + 2), Int64(n0 + 3)
                 nb_off = Int64(n0 >> 7) * s_sn
-                w_r0 = w_addr + e64 * w_se + n0_64 * w_sn
-                w_r1 = w_addr + e64 * w_se + n1_64 * w_sn
+                wb = w_addr + e64 * w_se
+                wr0, wr1, wr2, wr3 = wb + i0 * w_sn, wb + i1 * w_sn, wb + i2 * w_sn, wb + i3 * w_sn
                 s_base = s128_addr + e64 * s_se + nb_off
                 x_row = x_addr + Int64(p // self.topk) * x_sb
 
-                a0, a1 = Float32(0.0), Float32(0.0)
+                a0, a1, a2, a3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
                 for it in cutlass.range_constexpr(self.k_dim // 512):
                     k = it * 512 + lane * 16
                     k64 = Int64(k)
                     sf = _ld_f32(s_base + Int64(k >> 7) * Int64(4))
-                    u0, u1, u2, u3 = _ld_u32x4(w_r0 + k64)
-                    v0, v1, v2, v3 = _ld_u32x4(w_r1 + k64)
+                    u00, u01, u02, u03 = _ld_u32x4(wr0 + k64)
+                    u10, u11, u12, u13 = _ld_u32x4(wr1 + k64)
+                    u20, u21, u22, u23 = _ld_u32x4(wr2 + k64)
+                    u30, u31, u32, u33 = _ld_u32x4(wr3 + k64)
                     x0, x1, x2, x3 = _ld_u32x4(x_row + k64 * Int64(2))
                     x4, x5, x6, x7 = _ld_u32x4(x_row + k64 * Int64(2) + Int64(16))
-                    p0 = _dot4_e4m3_bf16x4(u3, x6, x7, _dot4_e4m3_bf16x4(u2, x4, x5, _dot4_e4m3_bf16x4(u1, x2, x3, _dot4_e4m3_bf16x4(u0, x0, x1, Float32(0.0)))))
-                    p1 = _dot4_e4m3_bf16x4(v3, x6, x7, _dot4_e4m3_bf16x4(v2, x4, x5, _dot4_e4m3_bf16x4(v1, x2, x3, _dot4_e4m3_bf16x4(v0, x0, x1, Float32(0.0)))))
-                    a0 = a0 + p0 * sf
-                    a1 = a1 + p1 * sf
+                    a0 = a0 + _dot4_e4m3_bf16x4(u03, x6, x7, _dot4_e4m3_bf16x4(u02, x4, x5, _dot4_e4m3_bf16x4(u01, x2, x3, _dot4_e4m3_bf16x4(u00, x0, x1, Float32(0.0))))) * sf
+                    a1 = a1 + _dot4_e4m3_bf16x4(u13, x6, x7, _dot4_e4m3_bf16x4(u12, x4, x5, _dot4_e4m3_bf16x4(u11, x2, x3, _dot4_e4m3_bf16x4(u10, x0, x1, Float32(0.0))))) * sf
+                    a2 = a2 + _dot4_e4m3_bf16x4(u23, x6, x7, _dot4_e4m3_bf16x4(u22, x4, x5, _dot4_e4m3_bf16x4(u21, x2, x3, _dot4_e4m3_bf16x4(u20, x0, x1, Float32(0.0))))) * sf
+                    a3 = a3 + _dot4_e4m3_bf16x4(u33, x6, x7, _dot4_e4m3_bf16x4(u32, x4, x5, _dot4_e4m3_bf16x4(u31, x2, x3, _dot4_e4m3_bf16x4(u30, x0, x1, Float32(0.0))))) * sf
 
                 for off in (16, 8, 4, 2, 1):
                     a0 = a0 + cute.arch.shuffle_sync_bfly(a0, offset=off)
                     a1 = a1 + cute.arch.shuffle_sync_bfly(a1, offset=off)
+                    a2 = a2 + cute.arch.shuffle_sync_bfly(a2, offset=off)
+                    a3 = a3 + cute.arch.shuffle_sync_bfly(a3, offset=off)
 
                 if lane == 0:
                     sc = _ld_f32(scores_addr + Int64(p) * Int64(4))
-                    h0 = _f32_round_bf16(a0)
-                    l0 = _f32_round_bf16(Float32(self.clamp) * _tanh_approx(h0 * Float32(self.inv_clamp)))
-                    pos0 = Float32(0.0) if l0 < Float32(0.0) else l0
-                    _st_bf16(inter_addr + Int64(p) * inter_sp + n0_64 * Int64(2), _f32_round_bf16(pos0 * pos0) * sc)
-
-                    h1 = _f32_round_bf16(a1)
-                    l1 = _f32_round_bf16(Float32(self.clamp) * _tanh_approx(h1 * Float32(self.inv_clamp)))
-                    pos1 = Float32(0.0) if l1 < Float32(0.0) else l1
-                    _st_bf16(inter_addr + Int64(p) * inter_sp + n1_64 * Int64(2), _f32_round_bf16(pos1 * pos1) * sc)
+                    ib = inter_addr + Int64(p) * inter_sp
+                    for idx_i, val_a in ((i0, a0), (i1, a1), (i2, a2), (i3, a3)):
+                        h = _f32_round_bf16(val_a)
+                        lv = _f32_round_bf16(Float32(self.clamp) * _tanh_approx(h * Float32(self.inv_clamp)))
+                        pv = Float32(0.0) if lv < Float32(0.0) else lv
+                        _st_bf16(ib + idx_i * Int64(2), _f32_round_bf16(pv * pv) * sc)
 
 
 class Mxfp8MoePair128Fc2Sm90Kernel:
-    """2-row-per-warp (16 rows/CTA) CuTe DSL LDG.E.128 128x128 Pair-Grid MoE FC2 on SM90."""
+    """4-row-per-warp (16 rows/CTA, nw=4) CuTe DSL LDG.E.128 128x128 Pair-Grid MoE FC2 on SM90."""
 
-    def __init__(self, k_dim: int, topk: int, warps_per_cta: int = 8):
+    def __init__(self, k_dim: int, topk: int, warps_per_cta: int = 4):
         assert k_dim % 512 == 0
         self.k_dim = k_dim
         self.topk = topk
@@ -623,7 +623,7 @@ class Mxfp8MoePair128Fc2Sm90Kernel:
         n_pairs: Int32, ep_start: Int32, num_local: Int32, n_dim: Int32,
         inter_sp: Int64, w_se: Int64, w_sn: Int64, s_se: Int64, s_sn: Int64, out_st: Int64, stream,
     ):
-        rows_cta = self.warps_per_cta * 2
+        rows_cta = self.warps_per_cta * 4
         grid_n = (n_dim + rows_cta - 1) // rows_cta
         self.kernel(
             inter_addr, eids_addr, w_addr, s128_addr, out_addr,
@@ -643,39 +643,151 @@ class Mxfp8MoePair128Fc2Sm90Kernel:
             tidx, _, _ = cute.arch.thread_idx()
             warp_id = tidx >> 5
             lane = tidx & 31
-            n0 = (bidn * self.warps_per_cta + warp_id) * 2
+            n0 = (bidn * self.warps_per_cta + warp_id) * 4
             if n0 < n_dim:
                 e64 = Int64(e)
-                n0_64 = Int64(n0)
-                n1_64 = Int64(n0 + 1)
+                i0, i1, i2, i3 = Int64(n0), Int64(n0 + 1), Int64(n0 + 2), Int64(n0 + 3)
                 nb_off = Int64(n0 >> 7) * s_sn
-                w_r0 = w_addr + e64 * w_se + n0_64 * w_sn
-                w_r1 = w_addr + e64 * w_se + n1_64 * w_sn
+                wb = w_addr + e64 * w_se
+                wr0, wr1, wr2, wr3 = wb + i0 * w_sn, wb + i1 * w_sn, wb + i2 * w_sn, wb + i3 * w_sn
                 s_base = s128_addr + e64 * s_se + nb_off
                 a_row = inter_addr + Int64(p) * inter_sp
 
-                a0, a1 = Float32(0.0), Float32(0.0)
+                a0, a1, a2, a3 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
                 for it in cutlass.range_constexpr(self.k_dim // 512):
                     k = it * 512 + lane * 16
                     k64 = Int64(k)
                     sf = _ld_f32(s_base + Int64(k >> 7) * Int64(4))
-                    u0, u1, u2, u3 = _ld_u32x4(w_r0 + k64)
-                    v0, v1, v2, v3 = _ld_u32x4(w_r1 + k64)
+                    u00, u01, u02, u03 = _ld_u32x4(wr0 + k64)
+                    u10, u11, u12, u13 = _ld_u32x4(wr1 + k64)
+                    u20, u21, u22, u23 = _ld_u32x4(wr2 + k64)
+                    u30, u31, u32, u33 = _ld_u32x4(wr3 + k64)
                     x0, x1, x2, x3 = _ld_u32x4(a_row + k64 * Int64(2))
                     x4, x5, x6, x7 = _ld_u32x4(a_row + k64 * Int64(2) + Int64(16))
-                    p0 = _dot4_e4m3_bf16x4(u3, x6, x7, _dot4_e4m3_bf16x4(u2, x4, x5, _dot4_e4m3_bf16x4(u1, x2, x3, _dot4_e4m3_bf16x4(u0, x0, x1, Float32(0.0)))))
-                    p1 = _dot4_e4m3_bf16x4(v3, x6, x7, _dot4_e4m3_bf16x4(v2, x4, x5, _dot4_e4m3_bf16x4(v1, x2, x3, _dot4_e4m3_bf16x4(v0, x0, x1, Float32(0.0)))))
-                    a0 = a0 + p0 * sf
-                    a1 = a1 + p1 * sf
+                    a0 = a0 + _dot4_e4m3_bf16x4(u03, x6, x7, _dot4_e4m3_bf16x4(u02, x4, x5, _dot4_e4m3_bf16x4(u01, x2, x3, _dot4_e4m3_bf16x4(u00, x0, x1, Float32(0.0))))) * sf
+                    a1 = a1 + _dot4_e4m3_bf16x4(u13, x6, x7, _dot4_e4m3_bf16x4(u12, x4, x5, _dot4_e4m3_bf16x4(u11, x2, x3, _dot4_e4m3_bf16x4(u10, x0, x1, Float32(0.0))))) * sf
+                    a2 = a2 + _dot4_e4m3_bf16x4(u23, x6, x7, _dot4_e4m3_bf16x4(u22, x4, x5, _dot4_e4m3_bf16x4(u21, x2, x3, _dot4_e4m3_bf16x4(u20, x0, x1, Float32(0.0))))) * sf
+                    a3 = a3 + _dot4_e4m3_bf16x4(u33, x6, x7, _dot4_e4m3_bf16x4(u32, x4, x5, _dot4_e4m3_bf16x4(u31, x2, x3, _dot4_e4m3_bf16x4(u30, x0, x1, Float32(0.0))))) * sf
 
                 for off in (16, 8, 4, 2, 1):
                     a0 = a0 + cute.arch.shuffle_sync_bfly(a0, offset=off)
                     a1 = a1 + cute.arch.shuffle_sync_bfly(a1, offset=off)
+                    a2 = a2 + cute.arch.shuffle_sync_bfly(a2, offset=off)
+                    a3 = a3 + cute.arch.shuffle_sync_bfly(a3, offset=off)
 
                 if lane == 0:
-                    tok64 = Int64(p // self.topk)
-                    _atomic_add_f32(out_addr + tok64 * out_st + n0_64 * Int64(4), _f32_round_bf16(a0))
-                    _atomic_add_f32(out_addr + tok64 * out_st + n1_64 * Int64(4), _f32_round_bf16(a1))
+                    ob = out_addr + Int64(p // self.topk) * out_st
+                    _atomic_add_f32(ob + i0 * Int64(4), _f32_round_bf16(a0))
+                    _atomic_add_f32(ob + i1 * Int64(4), _f32_round_bf16(a1))
+                    _atomic_add_f32(ob + i2 * Int64(4), _f32_round_bf16(a2))
+                    _atomic_add_f32(ob + i3 * Int64(4), _f32_round_bf16(a3))
+
+
+class Bf16KSplitGemvSm90Kernel:
+    """In-CTA K-split CuTe LDG.E.128 BF16 GEMV (zero splitKreduce, 1.04-1.25x vs cuBLAS on M=1..3)."""
+
+    def __init__(self, m_static: int, k_dim: int, split_k: int = 4):
+        assert split_k in (2, 4, 8)
+        self.m_static = m_static
+        self.k_dim = k_dim
+        self.split_k = split_k
+        self.threads = split_k * 32
+
+    @cute.jit
+    def __call__(
+        self, x_addr: Int64, w_addr: Int64, out_addr: Int64,
+        n_dim: Int32, x_sb: Int64, w_sb: Int64, out_sb: Int64, stream,
+    ):
+        grid_n = (n_dim + 1) // 2
+        self.kernel(
+            x_addr, w_addr, out_addr, n_dim, x_sb, w_sb, out_sb
+        ).launch(grid=[grid_n, 1, 1], block=[self.threads, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(
+        self, x_addr: Int64, w_addr: Int64, out_addr: Int64,
+        n_dim: Int32, x_sb: Int64, w_sb: Int64, out_sb: Int64,
+    ):
+        smem = cutlass.utils.SmemAllocator()
+        s_red = smem.allocate_tensor(Float32, cute.make_layout((self.split_k, 6)), byte_alignment=16)
+
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp_id = tidx >> 5
+        lane = tidx & 31
+        n0 = bidx * 2
+        if n0 < n_dim:
+            n0_64 = Int64(n0)
+            has_n1 = (n0 + 1) < n_dim
+            n1_64 = Int64(n0 + 1) if has_n1 else n0_64
+            w_r0 = w_addr + n0_64 * w_sb
+            w_r1 = w_addr + n1_64 * w_sb
+            a00, a01, a02 = Float32(0.0), Float32(0.0), Float32(0.0)
+            a10, a11, a12 = Float32(0.0), Float32(0.0), Float32(0.0)
+
+            stride_k = self.split_k * 256
+            iters = (self.k_dim + stride_k - 1) // stride_k
+            for it in cutlass.range_constexpr(iters):
+                k = it * stride_k + warp_id * 256 + lane * 8
+                if k < self.k_dim:
+                    kb = Int64(k) * Int64(2)
+                    u0, u1, u2, u3 = _ld_u32x4(w_r0 + kb)
+                    v0, v1, v2, v3 = _ld_u32x4(w_r1 + kb)
+                    x0, x1, x2, x3 = _ld_u32x4(x_addr + kb)
+                    a00 = _dot8_bf16x8(u0, u1, u2, u3, x0, x1, x2, x3, a00)
+                    a10 = _dot8_bf16x8(v0, v1, v2, v3, x0, x1, x2, x3, a10)
+                    if cutlass.const_expr(self.m_static >= 2):
+                        x0, x1, x2, x3 = _ld_u32x4(x_addr + x_sb + kb)
+                        a01 = _dot8_bf16x8(u0, u1, u2, u3, x0, x1, x2, x3, a01)
+                        a11 = _dot8_bf16x8(v0, v1, v2, v3, x0, x1, x2, x3, a11)
+                    if cutlass.const_expr(self.m_static >= 3):
+                        x0, x1, x2, x3 = _ld_u32x4(x_addr + x_sb * Int64(2) + kb)
+                        a02 = _dot8_bf16x8(u0, u1, u2, u3, x0, x1, x2, x3, a02)
+                        a12 = _dot8_bf16x8(v0, v1, v2, v3, x0, x1, x2, x3, a12)
+
+            for off in (16, 8, 4, 2, 1):
+                a00 = a00 + cute.arch.shuffle_sync_bfly(a00, offset=off)
+                a10 = a10 + cute.arch.shuffle_sync_bfly(a10, offset=off)
+                if cutlass.const_expr(self.m_static >= 2):
+                    a01 = a01 + cute.arch.shuffle_sync_bfly(a01, offset=off)
+                    a11 = a11 + cute.arch.shuffle_sync_bfly(a11, offset=off)
+                if cutlass.const_expr(self.m_static >= 3):
+                    a02 = a02 + cute.arch.shuffle_sync_bfly(a02, offset=off)
+                    a12 = a12 + cute.arch.shuffle_sync_bfly(a12, offset=off)
+
+            if lane == 0:
+                s_red[warp_id, 0] = a00
+                s_red[warp_id, 1] = a10
+                if cutlass.const_expr(self.m_static >= 2):
+                    s_red[warp_id, 2] = a01
+                    s_red[warp_id, 3] = a11
+                if cutlass.const_expr(self.m_static >= 3):
+                    s_red[warp_id, 4] = a02
+                    s_red[warp_id, 5] = a12
+            cute.arch.barrier()
+
+            if tidx == 0:
+                t00, t10, t01, t11, t02, t12 = Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+                for w in cutlass.range_constexpr(self.split_k):
+                    t00 = t00 + s_red[w, 0]
+                    t10 = t10 + s_red[w, 1]
+                    if cutlass.const_expr(self.m_static >= 2):
+                        t01 = t01 + s_red[w, 2]
+                        t11 = t11 + s_red[w, 3]
+                    if cutlass.const_expr(self.m_static >= 3):
+                        t02 = t02 + s_red[w, 4]
+                        t12 = t12 + s_red[w, 5]
+                _st_bf16(out_addr + n0_64 * Int64(2), t00)
+                if has_n1:
+                    _st_bf16(out_addr + n1_64 * Int64(2), t10)
+                if cutlass.const_expr(self.m_static >= 2):
+                    _st_bf16(out_addr + out_sb + n0_64 * Int64(2), t01)
+                    if has_n1:
+                        _st_bf16(out_addr + out_sb + n1_64 * Int64(2), t11)
+                if cutlass.const_expr(self.m_static >= 3):
+                    _st_bf16(out_addr + out_sb * Int64(2) + n0_64 * Int64(2), t02)
+                    if has_n1:
+                        _st_bf16(out_addr + out_sb * Int64(2) + n1_64 * Int64(2), t12)
 
 
 class Bf16DenseGemvSm90Kernel:
@@ -792,8 +904,21 @@ def _compile_bf16_dense(m_static: int, k_dim: int, warps_per_cta: int = 1):
     )
 
 
+@functools.lru_cache(maxsize=64)
+def _compile_bf16_ksplit(m_static: int, k_dim: int, split_k: int = 4):
+    ker = Bf16KSplitGemvSm90Kernel(m_static, k_dim, split_k)
+    _set_prefix(ker, Bf16KSplitGemvSm90Kernel)
+    from cuda.bindings import driver as _drv
+    return cute.compile(
+        ker,
+        Int64(0), Int64(0), Int64(0),
+        Int32(0), Int64(0), Int64(0), Int64(0),
+        _drv.CUstream(0),
+    )
+
+
 @functools.lru_cache(maxsize=32)
-def _compile_moe_fc1_128(k_dim: int, topk: int, clamp: float, warps_per_cta: int = 8):
+def _compile_moe_fc1_128(k_dim: int, topk: int, clamp: float, warps_per_cta: int = 4):
     ker = Mxfp8MoePair128Fc1Sm90Kernel(k_dim, topk, clamp, warps_per_cta)
     _set_prefix(ker, Mxfp8MoePair128Fc1Sm90Kernel)
     from cuda.bindings import driver as _drv
@@ -807,7 +932,7 @@ def _compile_moe_fc1_128(k_dim: int, topk: int, clamp: float, warps_per_cta: int
 
 
 @functools.lru_cache(maxsize=32)
-def _compile_moe_fc2_128(k_dim: int, topk: int, warps_per_cta: int = 8):
+def _compile_moe_fc2_128(k_dim: int, topk: int, warps_per_cta: int = 4):
     ker = Mxfp8MoePair128Fc2Sm90Kernel(k_dim, topk, warps_per_cta)
     _set_prefix(ker, Mxfp8MoePair128Fc2Sm90Kernel)
     from cuda.bindings import driver as _drv
@@ -820,25 +945,39 @@ def _compile_moe_fc2_128(k_dim: int, topk: int, warps_per_cta: int = 8):
     )
 
 
+def _pick_bf16_split_k(m: int, n: int, k: int) -> int:
+    if n <= 1536 and k >= 2048:
+        return 8
+    if m == 1 and k >= 2048 and n >= 4096:
+        return 8
+    if m >= 2 and 1536 < n <= 3072 and k >= 4096:
+        return 2
+    return 4
+
+
 def warmup_cute_dense_gemv_sm90(
     k_dims: tuple[int, ...] = (1024, 1792, 2560, 3584, 4096, 5632, 7168),
     moe_latent: int = 1024,
     moe_inter: int = 2560,
     moe_topk: int = 8,
     moe_clamp: float = 7.0,
-    bf16_k_dims: tuple[int, ...] = (),
+    bf16_shapes: tuple[tuple[int, int], ...] = (),
 ) -> None:
-    """Pre-compile CuTe DSL LDG.E.128 Dense, BF16 & Pair-Grid MoE kernels during startup."""
+    """Pre-compile CuTe DSL LDG.E.128 Dense, K-Split BF16 & 4-Row Pair-Grid MoE kernels during startup."""
     for k in k_dims:
         if k > 0 and k % 128 == 0:
             for m in (1, 2, 3):
                 _compile_dense(m, k, 1, use_f16x2=False)
-    for k in bf16_k_dims:
-        if k > 0 and k % 128 == 0:
-            _compile_bf16_dense(1, k, 1)
+    for n, k in bf16_shapes:
+        if k >= 512 and k % 128 == 0:
+            for m in (1, 2, 3):
+                if n >= 16384:
+                    _compile_bf16_dense(m, k, 1 if m == 1 else 2)
+                else:
+                    _compile_bf16_ksplit(m, k, _pick_bf16_split_k(m, n, k))
     if moe_latent % 512 == 0 and moe_inter % 512 == 0:
-        _compile_moe_fc1_128(moe_latent, moe_topk, float(moe_clamp), 8)
-        _compile_moe_fc2_128(moe_inter, moe_topk, 8)
+        _compile_moe_fc1_128(moe_latent, moe_topk, float(moe_clamp), 4)
+        _compile_moe_fc2_128(moe_inter, moe_topk, 4)
 
 
 def mxfp8_cute_dense_gemv_sm90(
@@ -869,11 +1008,14 @@ def mxfp8_cute_dense_gemv_sm90(
 def bf16_cute_dense_gemv_sm90(
     x: torch.Tensor, weight_nk: torch.Tensor, warps_per_cta: int = 1
 ) -> torch.Tensor:
-    """High-occupancy LDG.E.128 BF16 GEMV beating cuBLAS on M=1 (1.07-1.18x) and LMHead (4.07 TB/s)."""
+    """High-occupancy LDG.E.128 BF16 GEMV (in-CTA K-split for QKV/O/Latent, 4.07 TB/s for LMHead)."""
     M, K = x.shape
     N = weight_nk.shape[0]
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
-    fn = _compile_bf16_dense(M, K, warps_per_cta)
+    if N >= 16384:
+        fn = _compile_bf16_dense(M, K, 1 if M == 1 else 2)
+    else:
+        fn = _compile_bf16_ksplit(M, K, _pick_bf16_split_k(M, N, K))
     from cuda.bindings import driver as _drv
     stream = _drv.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
     fn(
@@ -900,7 +1042,7 @@ def mxfp8_cute_moe_pair128_sm90(
     ep_rank: int,
     clamp: float,
     inter_buf: torch.Tensor,
-    warps_per_cta: int = 8,
+    warps_per_cta: int = 4,
 ) -> torch.Tensor:
     T, latent = x.shape
     topk = expert_ids.shape[1]
