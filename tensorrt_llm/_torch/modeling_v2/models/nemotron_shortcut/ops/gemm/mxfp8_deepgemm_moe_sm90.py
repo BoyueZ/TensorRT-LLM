@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Hopper (SM90) DeepGEMM FP8 grouped MoE kernels (masked decode T=32..512 + contiguous prefill T>=1024).
+"""Hopper (SM90) DeepGEMM FP8 grouped MoE kernels (masked decode + zero-sync contiguous prefill).
 
-Zero torch.argsort, zero host sync on decode (100% CUDA-graph safe for m_grouped_fp8_gemm_nt_masked),
-reusing pre-aligned 128x128 FP8 expert weights (cos=1.000000 on real checkpoint routed experts).
+Zero torch.argsort, zero atomic contention on unpermute, single-pass x pre-quantization, linear
+coalesced activation+quantization, and deterministic zero-sync contiguous dispatch when DeepGEMM
+supports m_indices == -1 skip.
 """
 
 from __future__ import annotations
+
+import os
 
 import torch
 import triton
@@ -16,6 +19,8 @@ from triton.language.extra.cuda import libdevice
 from .mxfp8_sm90 import _align_mxfp8_1x32_to_128x128_kernel
 
 _DG_MASKED_SCRATCH: dict[tuple, dict[str, torch.Tensor]] = {}
+_CONTIG_NEG1_SUPPORT: dict[int, bool] = {}
+_USE_CONTIG_ZERO_SYNC = os.environ.get("TLLM_SHORTCUT_SM90_CONTIG_ZERO_SYNC", "1") != "0"
 
 
 def align_experts_1x32_to_128x128_inplace(
@@ -75,7 +80,43 @@ def align_experts_1x32_to_128x128(
 
 
 # ---------------------------------------------------------------------------
-# 1. Masked DeepGEMM MoE (T = 32..512, 100% CUDA-graph safe, zero host sync!)
+# 0. Shared single-pass 1x128 quantization of input tokens x [T, K]
+# ---------------------------------------------------------------------------
+@triton.jit
+def _quant_x_1x128_kernel(
+    x_ptr,
+    xq_ptr,
+    sx_ptr,
+    T,
+    x_stride_t,
+    xq_stride_t,
+    sx_stride_k,
+    BLOCK_T: tl.constexpr,
+):
+    """Quantize each token once into FP8 [T, K] + column-major scales [K//128, T]."""
+    t0 = tl.program_id(0) * BLOCK_T
+    kb = tl.program_id(1)
+    t_offs = t0 + tl.arange(0, BLOCK_T)
+    t_mask = t_offs < T
+    k_offs = kb * 128 + tl.arange(0, 128)
+    x = tl.load(
+        x_ptr + t_offs[:, None].to(tl.int64) * x_stride_t + k_offs[None, :],
+        mask=t_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
+    scale = amax * (1.0 / 448.0)
+    q = (x * (448.0 / amax)[:, None]).to(tl.float8e4nv)
+    tl.store(
+        xq_ptr + t_offs[:, None].to(tl.int64) * xq_stride_t + k_offs[None, :],
+        q,
+        mask=t_mask[:, None],
+    )
+    tl.store(sx_ptr + kb.to(tl.int64) * sx_stride_k + t_offs.to(tl.int64), scale, mask=t_mask)
+
+
+# ---------------------------------------------------------------------------
+# 1. Masked DeepGEMM MoE (T = 32..512 / graph capture, 100% CUDA-graph safe, zero atomic!)
 # ---------------------------------------------------------------------------
 @triton.jit
 def _masked_assign_slots_kernel(
@@ -100,14 +141,16 @@ def _masked_assign_slots_kernel(
 
 
 @triton.jit
-def _masked_gather_quant_1x128_kernel(
-    x_ptr,
+def _masked_scatter_fp8_kernel(
+    xq_ptr,
+    sx_ptr,
     pair_e_ptr,
     pair_slot_ptr,
     a_out_ptr,
     sa_out_ptr,
     n_pairs,
-    x_stride_t,
+    xq_stride_t,
+    sx_stride_k,
     a_stride_e,
     a_stride_m,
     sa_stride_e,
@@ -115,10 +158,12 @@ def _masked_gather_quant_1x128_kernel(
     TOPK: tl.constexpr,
     BLOCK_P: tl.constexpr,
 ):
-    """Gather x[p // TOPK] and quantize 1x128 into MN-major TMA-aligned [E, max_m, K] / [E, K//128, max_m]."""
+    """Copy pre-quantized FP8 x[tok] and scale into MN-major masked DeepGEMM buffers."""
     p0 = tl.program_id(0) * BLOCK_P
     kb = tl.program_id(1)
     k_offs = kb * 128 + tl.arange(0, 128)
+    kb64 = kb.to(tl.int64)
+    sx_base = sx_ptr + kb64 * sx_stride_k
     for dp in tl.static_range(0, BLOCK_P):
         p = p0 + dp
         if p < n_pairs:
@@ -126,13 +171,11 @@ def _masked_gather_quant_1x128_kernel(
             if e >= 0:
                 slot = tl.load(pair_slot_ptr + p).to(tl.int64)
                 tok = (p // TOPK).to(tl.int64)
-                x = tl.load(x_ptr + tok * x_stride_t + k_offs).to(tl.float32)
-                amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-12)
-                scale = amax * (1.0 / 448.0)
-                q = (x * (448.0 / amax)).to(tl.float8e4nv)
+                q = tl.load(xq_ptr + tok * xq_stride_t + k_offs)
+                s = tl.load(sx_base + tok)
                 e64 = e.to(tl.int64)
                 tl.store(a_out_ptr + e64 * a_stride_e + slot * a_stride_m + k_offs, q)
-                tl.store(sa_out_ptr + e64 * sa_stride_e + kb.to(tl.int64) * sa_stride_k + slot, scale)
+                tl.store(sa_out_ptr + e64 * sa_stride_e + kb64 * sa_stride_k + slot, s)
 
 
 @triton.jit
@@ -166,9 +209,9 @@ def _masked_act_quant_1x128_kernel(
                 sc = tl.load(scores_ptr + p).to(tl.float32)
                 e64 = e.to(tl.int64)
                 v = tl.load(h_ptr + e64 * h_stride_e + slot * h_stride_m + k_offs).to(tl.float32)
-                lim = (CLAMP * libdevice.tanh(v * INV_CLAMP)).to(tl.bfloat16)
-                pos = tl.maximum(lim.to(tl.float32), 0.0)
-                sq = (pos * pos).to(tl.bfloat16).to(tl.float32) * sc
+                pos_v = tl.maximum(v, 0.0)
+                lim = tl.where(v > 0.0, (CLAMP * libdevice.tanh(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32), 0.0)
+                sq = (lim * lim).to(tl.bfloat16).to(tl.float32) * sc
                 amax = tl.maximum(tl.max(tl.abs(sq), axis=0), 1e-12)
                 scale = amax * (1.0 / 448.0)
                 q = (sq * (448.0 / amax)).to(tl.float8e4nv)
@@ -177,47 +220,57 @@ def _masked_act_quant_1x128_kernel(
 
 
 @triton.jit
-def _masked_unpermute_sum_kernel(
+def _masked_gather_sum_kernel(
     y_ptr,
     pair_e_ptr,
     pair_slot_ptr,
     out_ptr,
-    n_pairs,
+    T,
     N,
     y_stride_e,
     y_stride_m,
     out_stride_t,
     TOPK: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    BLOCK_P: tl.constexpr,
 ):
-    p0 = tl.program_id(0) * BLOCK_P
+    """Zero-atomic, zero-memset token-centric unpermute + sum across TOPK local experts."""
+    tok = tl.program_id(0)
+    if tok >= T:
+        return
     n_offs = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = n_offs < N
-    for dp in tl.static_range(0, BLOCK_P):
-        p = p0 + dp
-        if p < n_pairs:
-            e = tl.load(pair_e_ptr + p)
-            if e >= 0:
-                slot = tl.load(pair_slot_ptr + p).to(tl.int64)
-                tok = (p // TOPK).to(tl.int64)
-                val = tl.load(y_ptr + e.to(tl.int64) * y_stride_e + slot * y_stride_m + n_offs, mask=mask, other=0.0).to(tl.float32)
-                tl.atomic_add(out_ptr + tok * out_stride_t + n_offs, val, mask=mask)
+    base_p = tok.to(tl.int64) * TOPK
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k in tl.static_range(TOPK):
+        e = tl.load(pair_e_ptr + base_p + k)
+        if e >= 0:
+            slot = tl.load(pair_slot_ptr + base_p + k).to(tl.int64)
+            val = tl.load(
+                y_ptr + e.to(tl.int64) * y_stride_e + slot * y_stride_m + n_offs,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            acc += val
+    tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, acc, mask=mask)
 
 
-def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs):
+def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T):
     """Single grow-only contiguous scratch per (dev, E_loc, latent, inter) — satisfies DeepGEMM stride(0)==M*K."""
     key = (dev, E_loc, latent, inter)
     b = _DG_MASKED_SCRATCH.get(key)
-    if b is None or b["cap_m"] < max_m or b["cap_p"] < n_pairs:
+    if b is None or b["cap_m"] < max_m or b["cap_p"] < n_pairs or b["cap_t"] < T:
         cap_m = max(max_m, b["cap_m"] if b is not None else 0)
         cap_p = max(n_pairs, b["cap_p"] if b is not None else 0)
+        cap_t = max(T, b["cap_t"] if b is not None else 0)
         b = dict(
             cap_m=cap_m,
             cap_p=cap_p,
+            cap_t=cap_t,
             masked_m=torch.empty((E_loc,), dtype=torch.int32, device=dev),
             pair_e=torch.empty((cap_p,), dtype=torch.int32, device=dev),
             pair_slot=torch.empty((cap_p,), dtype=torch.int32, device=dev),
+            xq_flat=torch.empty((cap_t * latent,), dtype=torch.float8_e4m3fn, device=dev),
+            sx_flat=torch.empty(((latent // 128) * cap_t,), dtype=torch.float32, device=dev),
             a1_flat=torch.empty((E_loc * cap_m * latent,), dtype=torch.float8_e4m3fn, device=dev),
             sa1_flat=torch.empty((E_loc * (latent // 128) * cap_m,), dtype=torch.float32, device=dev),
             h1_flat=torch.empty((E_loc * cap_m * inter,), dtype=torch.bfloat16, device=dev),
@@ -230,6 +283,8 @@ def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs):
         masked_m=b["masked_m"],
         pair_e=b["pair_e"][:n_pairs],
         pair_slot=b["pair_slot"][:n_pairs],
+        xq=b["xq_flat"][: T * latent].view(T, latent),
+        sx=b["sx_flat"][: (latent // 128) * T].view(latent // 128, T),
         a1=b["a1_flat"][: E_loc * max_m * latent].view(E_loc, max_m, latent),
         sa1_cm=b["sa1_flat"][: E_loc * (latent // 128) * max_m].view(E_loc, latent // 128, max_m),
         h1=b["h1_flat"][: E_loc * max_m * inter].view(E_loc, max_m, inter),
@@ -251,7 +306,7 @@ def deepgemm_moe_masked_sm90(
     clamp: float,
     num_experts: int | None = None,
 ) -> torch.Tensor:
-    """100% CUDA-graph-safe masked DeepGEMM MoE (uses exact total num_experts for exp_m & BLOCK_P=8 coalescing!)."""
+    """100% CUDA-graph-safe masked DeepGEMM MoE (single-pass x quant, zero-atomic gather-sum)."""
     from tensorrt_llm import deep_gemm
 
     T, latent = x.shape
@@ -262,11 +317,9 @@ def deepgemm_moe_masked_sm90(
     ep_start = ep_rank * E_loc
     dev = x.device
 
-    # True expected tokens per local expert divides by total experts E_tot (NOT E_loc -> fixes 8x DEP8 / 4x DEP4 over-padding!)
     exp_m = max(1, (n_pairs + E_tot - 1) // E_tot)
-    # 6x skew headroom, >= 64 and multiple of 64 for Hopper SM90 WGMMA masked TMA layout
     max_m = max(64, ((exp_m * 6 + 63) // 64) * 64)
-    b = _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs)
+    b = _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T)
     masked_m = b["masked_m"]
     masked_m.zero_()
     pair_e, pair_slot = b["pair_e"], b["pair_slot"]
@@ -274,11 +327,16 @@ def deepgemm_moe_masked_sm90(
     _masked_assign_slots_kernel[(triton.cdiv(n_pairs, 256),)](
         expert_ids, masked_m, pair_e, pair_slot, n_pairs, ep_start, E_loc, max_m, BLOCK=256, num_warps=4
     )
+    xq, sx = b["xq"], b["sx"]
+    bt = 8 if T >= 64 else 4
+    _quant_x_1x128_kernel[(triton.cdiv(T, bt), latent // 128)](
+        x, xq, sx, T, x.stride(0), xq.stride(0), sx.stride(0), BLOCK_T=bt, num_warps=4
+    )
     bp = 8
     a1, sa1_cm, h1 = b["a1"], b["sa1_cm"], b["h1"]
-    _masked_gather_quant_1x128_kernel[(triton.cdiv(n_pairs, bp), latent // 128)](
-        x, pair_e, pair_slot, a1, sa1_cm, n_pairs,
-        x.stride(0), a1.stride(0), a1.stride(1), sa1_cm.stride(0), sa1_cm.stride(1),
+    _masked_scatter_fp8_kernel[(triton.cdiv(n_pairs, bp), latent // 128)](
+        xq, sx, pair_e, pair_slot, a1, sa1_cm, n_pairs,
+        xq.stride(0), sx.stride(0), a1.stride(0), a1.stride(1), sa1_cm.stride(0), sa1_cm.stride(1),
         TOPK=topk, BLOCK_P=bp, num_warps=4,
     )
     sa1 = sa1_cm.transpose(1, 2)
@@ -297,16 +355,16 @@ def deepgemm_moe_masked_sm90(
         (a2, sa2), (dn_w_128, dn_s_128), y2, masked_m, exp_m, disable_ue8m0_cast=True
     )
 
-    out = torch.zeros((T, latent), dtype=torch.float32, device=dev)
-    _masked_unpermute_sum_kernel[(triton.cdiv(n_pairs, bp), triton.cdiv(latent, 256))](
-        y2, pair_e, pair_slot, out, n_pairs, latent, y2.stride(0), y2.stride(1), out.stride(0),
-        TOPK=topk, BLOCK_N=256, BLOCK_P=bp, num_warps=4,
+    out = torch.empty((T, latent), dtype=torch.float32, device=dev)
+    _masked_gather_sum_kernel[(T, triton.cdiv(latent, 256))](
+        y2, pair_e, pair_slot, out, T, latent, y2.stride(0), y2.stride(1), out.stride(0),
+        TOPK=topk, BLOCK_N=256, num_warps=4,
     )
     return out
 
 
 # ---------------------------------------------------------------------------
-# 2. Contiguous DeepGEMM MoE (Prefill T >= 1024, zero argsort!)
+# 2. Contiguous DeepGEMM MoE (Prefill T > 512: zero-sync when supported, linear act_quant, zero-atomic!)
 # ---------------------------------------------------------------------------
 @triton.jit
 def _contig_count_kernel(expert_ids_ptr, counts_ptr, n_pairs, ep_start, num_local, BLOCK: tl.constexpr):
@@ -343,7 +401,7 @@ def _contig_fill_mind_kernel(counts_ptr, offsets_ptr, m_ind_ptr, num_local):
 
 @triton.jit
 def _contig_scatter_slots_kernel(
-    expert_ids_ptr, offsets_ptr, cursor_ptr, pair_dst_ptr,
+    expert_ids_ptr, scores_ptr, offsets_ptr, cursor_ptr, pair_dst_ptr, slot_score_ptr,
     n_pairs, ep_start, num_local, BLOCK: tl.constexpr,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -353,78 +411,133 @@ def _contig_scatter_slots_kernel(
     e_safe = tl.where(valid, e, 0)
     local_pos = tl.atomic_add(cursor_ptr + e_safe, 1, mask=valid)
     base = tl.load(offsets_ptr + e_safe, mask=valid, other=0)
-    tl.store(pair_dst_ptr + offs, tl.where(valid, base + local_pos, -1), mask=mask)
+    dst = base + local_pos
+    tl.store(pair_dst_ptr + offs, tl.where(valid, dst, -1), mask=mask)
+    sc = tl.load(scores_ptr + offs, mask=valid, other=0.0).to(tl.float32)
+    tl.store(slot_score_ptr + tl.where(valid, dst, 0), sc, mask=valid)
 
 
 @triton.jit
-def _contig_gather_quant_1x128_kernel(
-    x_ptr, pair_dst_ptr, a_out_ptr, sa_out_ptr,
-    n_pairs, x_stride_t, a_stride_m, sa_stride_k,
+def _contig_scatter_fp8_kernel(
+    xq_ptr, sx_ptr, pair_dst_ptr, a_out_ptr, sa_out_ptr,
+    n_pairs, xq_stride_t, sx_stride_k, a_stride_m, sa_stride_k,
     TOPK: tl.constexpr, BLOCK_P: tl.constexpr,
 ):
+    """Copy pre-quantized FP8 x[tok] and scale into contiguous DeepGEMM slots (zero quant math)."""
     p0 = tl.program_id(0) * BLOCK_P
     kb = tl.program_id(1)
     k_offs = kb * 128 + tl.arange(0, 128)
-    kb64 = kb.to(tl.int64) * sa_stride_k
-    for i in range(BLOCK_P):
+    kb64 = kb.to(tl.int64)
+    sx_base = sx_ptr + kb64 * sx_stride_k
+    sa_base = sa_out_ptr + kb64 * sa_stride_k
+    for i in tl.static_range(BLOCK_P):
         p = p0 + i
         if p < n_pairs:
             dst = tl.load(pair_dst_ptr + p)
             if dst >= 0:
                 tok = (p // TOPK).to(tl.int64)
-                x = tl.load(x_ptr + tok * x_stride_t + k_offs).to(tl.float32)
-                amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-12)
-                scale = amax * (1.0 / 448.0)
-                q = (x * (448.0 / amax)).to(tl.float8e4nv)
                 dst64 = dst.to(tl.int64)
+                q = tl.load(xq_ptr + tok * xq_stride_t + k_offs)
+                s = tl.load(sx_base + tok)
                 tl.store(a_out_ptr + dst64 * a_stride_m + k_offs, q)
-                tl.store(sa_out_ptr + kb64 + dst64, scale)
+                tl.store(sa_base + dst64, s)
 
 
 @triton.jit
-def _contig_act_quant_1x128_kernel(
-    h_ptr, scores_ptr, pair_dst_ptr, a2_out_ptr, sa2_out_ptr,
-    n_pairs, h_stride_m, a2_stride_m, sa2_stride_k,
-    CLAMP: tl.constexpr, INV_CLAMP: tl.constexpr, BLOCK_P: tl.constexpr,
+def _contig_act_quant_linear_1x128_kernel(
+    h_ptr, slot_score_ptr, m_ind_ptr, a2_out_ptr, sa2_out_ptr,
+    M_alloc, h_stride_m, a2_stride_m, sa2_stride_k,
+    CLAMP: tl.constexpr, INV_CLAMP: tl.constexpr, BLOCK_M: tl.constexpr,
 ):
-    p0 = tl.program_id(0) * BLOCK_P
+    """Linear coalesced clamped-ReLU^2 * score + 1x128 FP8 quant over contiguous DeepGEMM rows."""
+    m0 = tl.program_id(0) * BLOCK_M
     kb = tl.program_id(1)
+    # 128-row DeepGEMM blocks share uniform m_ind; BLOCK_M divides 128 so one check skips empty tail.
+    if tl.load(m_ind_ptr + m0) < 0:
+        return
+    m_offs = m0 + tl.arange(0, BLOCK_M)
+    m_mask = m_offs < M_alloc
     k_offs = kb * 128 + tl.arange(0, 128)
-    kb64 = kb.to(tl.int64) * sa2_stride_k
-    for i in range(BLOCK_P):
-        p = p0 + i
-        if p < n_pairs:
-            dst = tl.load(pair_dst_ptr + p)
-            if dst >= 0:
-                sc = tl.load(scores_ptr + p).to(tl.float32)
-                dst64 = dst.to(tl.int64)
-                v = tl.load(h_ptr + dst64 * h_stride_m + k_offs).to(tl.float32)
-                lim = (CLAMP * libdevice.tanh(v * INV_CLAMP)).to(tl.bfloat16)
-                pos = tl.maximum(lim.to(tl.float32), 0.0)
-                sq = (pos * pos).to(tl.bfloat16).to(tl.float32) * sc
-                amax = tl.maximum(tl.max(tl.abs(sq), axis=0), 1e-12)
-                scale = amax * (1.0 / 448.0)
-                q = (sq * (448.0 / amax)).to(tl.float8e4nv)
-                tl.store(a2_out_ptr + dst64 * a2_stride_m + k_offs, q)
-                tl.store(sa2_out_ptr + kb64 + dst64, scale)
+    sc = tl.load(slot_score_ptr + m_offs, mask=m_mask, other=0.0).to(tl.float32)
+    v = tl.load(
+        h_ptr + m_offs[:, None].to(tl.int64) * h_stride_m + k_offs[None, :],
+        mask=m_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    pos_v = tl.maximum(v, 0.0)
+    lim = tl.where(
+        v > 0.0,
+        (CLAMP * libdevice.tanh(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32),
+        0.0,
+    )
+    sq = (lim * lim).to(tl.bfloat16).to(tl.float32) * sc[:, None]
+    amax = tl.maximum(tl.max(tl.abs(sq), axis=1), 1e-12)
+    scale = amax * (1.0 / 448.0)
+    q = (sq * (448.0 / amax)[:, None]).to(tl.float8e4nv)
+    tl.store(
+        a2_out_ptr + m_offs[:, None].to(tl.int64) * a2_stride_m + k_offs[None, :],
+        q,
+        mask=m_mask[:, None],
+    )
+    tl.store(
+        sa2_out_ptr + kb.to(tl.int64) * sa2_stride_k + m_offs.to(tl.int64),
+        scale,
+        mask=m_mask,
+    )
 
 
 @triton.jit
-def _contig_unpermute_sum_kernel(
-    y_ptr, pair_dst_ptr, out_ptr, n_pairs, N, y_stride_m, out_stride_t,
-    TOPK: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_P: tl.constexpr,
+def _contig_gather_sum_kernel(
+    y_ptr, pair_dst_ptr, out_ptr, T, N, y_stride_m, out_stride_t,
+    TOPK: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
-    p0 = tl.program_id(0) * BLOCK_P
+    """Zero-atomic, zero-memset token-centric gather + sum across TOPK routed experts."""
+    tok = tl.program_id(0)
+    if tok >= T:
+        return
     n_offs = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = n_offs < N
-    for i in range(BLOCK_P):
-        p = p0 + i
-        if p < n_pairs:
-            dst = tl.load(pair_dst_ptr + p)
-            if dst >= 0:
-                tok = (p // TOPK).to(tl.int64)
-                val = tl.load(y_ptr + dst.to(tl.int64) * y_stride_m + n_offs, mask=mask, other=0.0).to(tl.float32)
-                tl.atomic_add(out_ptr + tok * out_stride_t + n_offs, val, mask=mask)
+    base_p = tok.to(tl.int64) * TOPK
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k in tl.static_range(TOPK):
+        dst = tl.load(pair_dst_ptr + base_p + k)
+        if dst >= 0:
+            val = tl.load(y_ptr + dst.to(tl.int64) * y_stride_m + n_offs, mask=mask, other=0.0).to(tl.float32)
+            acc += val
+    tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, acc, mask=mask)
+
+
+def _supports_contig_neg1(dev: torch.device) -> bool:
+    """Probe once per device whether DeepGEMM contiguous grouped GEMM skips m_indices == -1."""
+    if not _USE_CONTIG_ZERO_SYNC:
+        return False
+    idx = dev.index or 0
+    cached = _CONTIG_NEG1_SUPPORT.get(idx)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_current_stream_capturing():
+        return False
+    try:
+        from tensorrt_llm import deep_gemm
+
+        a = torch.ones((256, 128), dtype=torch.bfloat16, device=dev).to(torch.float8_e4m3fn)
+        sa = torch.ones((1, 256), dtype=torch.float32, device=dev).t()
+        b = torch.ones((2, 128, 128), dtype=torch.bfloat16, device=dev).to(torch.float8_e4m3fn)
+        sb = torch.ones((2, 1, 1), dtype=torch.float32, device=dev)
+        out = torch.zeros((256, 128), dtype=torch.bfloat16, device=dev)
+        m_ind = torch.full((256,), -1, dtype=torch.int32, device=dev)
+        m_ind[:128] = 0
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+            (a, sa), (b, sb), out, m_ind, disable_ue8m0_cast=True
+        )
+        torch.cuda.synchronize(dev)
+        ok = bool(torch.allclose(out[:128].float(), torch.full((128, 128), 128.0, device=dev))) and bool(
+            (out[128:] == 0).all().item()
+        )
+    except Exception:
+        ok = False
+    _CONTIG_NEG1_SUPPORT[idx] = ok
+    return ok
 
 
 def _deepgemm_moe_contiguous_chunk(
@@ -459,47 +572,78 @@ def _deepgemm_moe_contiguous_chunk(
     _contig_prefix_128_kernel[(1,)](
         counts, offsets, total_pad, E_loc, E_PAD=triton.next_power_of_2(max(E_loc, 16)), num_warps=4
     )
-    _contig_scatter_slots_kernel[(triton.cdiv(n_pairs, 256),)](
-        expert_ids, offsets, cursor, pair_dst, n_pairs, ep_start, E_loc, BLOCK=256, num_warps=4
-    )
-    M_pad = int(total_pad.item())
-    if M_pad == 0:
-        return torch.zeros((T, latent), dtype=torch.float32, device=dev)
 
-    m_ind = torch.empty((M_pad,), dtype=torch.int32, device=dev)
-    _contig_fill_mind_kernel[(E_loc,)](counts, offsets, m_ind, E_loc, num_warps=4)
+    # Zero-sync path when DeepGEMM skips m_ind == -1: eliminates all 70+ total_pad.item() stalls/step.
+    # For very large EP splits where M_cap would exceed 2.5x expected local tokens, use exact M_pad.
+    e_tot = 512 if (512 % E_loc == 0 and E_loc <= 512) else E_loc
+    ep_size = max(1, e_tot // E_loc)
+    m_cap = ((n_pairs + min(n_pairs, E_loc) * 127 + 127) // 128) * 128
+    zero_sync = _supports_contig_neg1(dev) and ep_size <= 2 and m_cap <= 220_000
+    if zero_sync:
+        M_alloc = m_cap
+        m_ind = torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)
+        slot_score = torch.zeros((M_alloc,), dtype=torch.float32, device=dev)
+        _contig_scatter_slots_kernel[(triton.cdiv(n_pairs, 256),)](
+            expert_ids, scores, offsets, cursor, pair_dst, slot_score,
+            n_pairs, ep_start, E_loc, BLOCK=256, num_warps=4,
+        )
+        _contig_fill_mind_kernel[(E_loc,)](counts, offsets, m_ind, E_loc, num_warps=4)
+    else:
+        M_alloc = int(total_pad.item())
+        if M_alloc == 0:
+            return torch.zeros((T, latent), dtype=torch.float32, device=dev)
+        m_ind = torch.empty((M_alloc,), dtype=torch.int32, device=dev)
+        slot_score = torch.zeros((M_alloc,), dtype=torch.float32, device=dev)
+        _contig_scatter_slots_kernel[(triton.cdiv(n_pairs, 256),)](
+            expert_ids, scores, offsets, cursor, pair_dst, slot_score,
+            n_pairs, ep_start, E_loc, BLOCK=256, num_warps=4,
+        )
+        _contig_fill_mind_kernel[(E_loc,)](counts, offsets, m_ind, E_loc, num_warps=4)
+
+    # 1. Pre-quantize x once (T rows instead of 10*T rows), then scatter FP8 bytes
+    xq = torch.empty((T, latent), dtype=torch.float8_e4m3fn, device=dev)
+    sx = torch.empty((latent // 128, T), dtype=torch.float32, device=dev)
+    bt = 8 if T >= 64 else 4
+    _quant_x_1x128_kernel[(triton.cdiv(T, bt), latent // 128)](
+        x, xq, sx, T, x.stride(0), xq.stride(0), sx.stride(0), BLOCK_T=bt, num_warps=4
+    )
 
     bp = 8
-    a1 = torch.empty((M_pad, latent), dtype=torch.float8_e4m3fn, device=dev)
-    sa1_cm = torch.empty((latent // 128, M_pad), dtype=torch.float32, device=dev)
-    _contig_gather_quant_1x128_kernel[(triton.cdiv(n_pairs, bp), latent // 128)](
-        x, pair_dst, a1, sa1_cm, n_pairs, x.stride(0), a1.stride(0), sa1_cm.stride(0),
+    a1 = torch.empty((M_alloc, latent), dtype=torch.float8_e4m3fn, device=dev)
+    sa1_cm = torch.empty((latent // 128, M_alloc), dtype=torch.float32, device=dev)
+    _contig_scatter_fp8_kernel[(triton.cdiv(n_pairs, bp), latent // 128)](
+        xq, sx, pair_dst, a1, sa1_cm, n_pairs,
+        xq.stride(0), sx.stride(0), a1.stride(0), sa1_cm.stride(0),
         TOPK=topk, BLOCK_P=bp, num_warps=4,
     )
-    h1 = torch.empty((M_pad, inter), dtype=torch.bfloat16, device=dev)
+    del xq, sx
+    h1 = torch.empty((M_alloc, inter), dtype=torch.bfloat16, device=dev)
     deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
         (a1, sa1_cm.t()), (up_w_128, up_s_128), h1, m_ind, disable_ue8m0_cast=True
     )
     del a1, sa1_cm
 
-    a2 = torch.empty((M_pad, inter), dtype=torch.float8_e4m3fn, device=dev)
-    sa2_cm = torch.empty((inter // 128, M_pad), dtype=torch.float32, device=dev)
-    _contig_act_quant_1x128_kernel[(triton.cdiv(n_pairs, bp), inter // 128)](
-        h1, scores, pair_dst, a2, sa2_cm, n_pairs,
+    # 2. Linear coalesced clamped-ReLU^2 * score + 1x128 quant (skips m_ind < 0 blocks & negative tanh)
+    a2 = torch.empty((M_alloc, inter), dtype=torch.float8_e4m3fn, device=dev)
+    sa2_cm = torch.empty((inter // 128, M_alloc), dtype=torch.float32, device=dev)
+    bm = 16
+    _contig_act_quant_linear_1x128_kernel[(triton.cdiv(M_alloc, bm), inter // 128)](
+        h1, slot_score, m_ind, a2, sa2_cm, M_alloc,
         h1.stride(0), a2.stride(0), sa2_cm.stride(0),
-        CLAMP=float(clamp), INV_CLAMP=float(1.0 / clamp), BLOCK_P=bp, num_warps=4,
+        CLAMP=float(clamp), INV_CLAMP=float(1.0 / clamp), BLOCK_M=bm, num_warps=4,
     )
-    del h1
-    y2 = torch.empty((M_pad, latent), dtype=torch.bfloat16, device=dev)
+    del h1, slot_score
+    y2 = torch.empty((M_alloc, latent), dtype=torch.bfloat16, device=dev)
     deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
         (a2, sa2_cm.t()), (dn_w_128, dn_s_128), y2, m_ind, disable_ue8m0_cast=True
     )
-    del a2, sa2_cm
+    del a2, sa2_cm, m_ind
 
-    out = torch.zeros((T, latent), dtype=torch.float32, device=dev)
-    _contig_unpermute_sum_kernel[(triton.cdiv(n_pairs, bp), triton.cdiv(latent, 256))](
-        y2, pair_dst, out, n_pairs, latent, y2.stride(0), out.stride(0),
-        TOPK=topk, BLOCK_N=256, BLOCK_P=bp, num_warps=4,
+    # 3. Zero-atomic, zero-memset token-centric gather + sum
+    out = torch.empty((T, latent), dtype=torch.float32, device=dev)
+    _contig_gather_sum_kernel[(T, triton.cdiv(latent, 256))](
+        y2, pair_dst, out, T, latent, y2.stride(0), out.stride(0),
+        TOPK=topk, BLOCK_N=256, num_warps=4,
     )
     return out
 
@@ -515,15 +659,16 @@ def deepgemm_moe_contiguous_sm90(
     ep_rank: int,
     clamp: float,
 ) -> torch.Tensor:
-    """Zero-argsort contiguous DeepGEMM MoE for prefill; sub-chunks huge T > 8192 (DEP allgather) to bound peak HBM."""
+    """Zero-argsort contiguous DeepGEMM MoE for prefill; sub-chunks huge T > 16384 to bound peak HBM."""
     T = x.shape[0]
-    if T <= 8192:
+    chunk = 16384
+    if T <= chunk:
         return _deepgemm_moe_contiguous_chunk(
             x, expert_ids, scores, up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp
         )
     out = torch.empty((T, x.shape[1]), dtype=torch.float32, device=x.device)
-    for t0 in range(0, T, 8192):
-        t1 = min(t0 + 8192, T)
+    for t0 in range(0, T, chunk):
+        t1 = min(t0 + chunk, T)
         out[t0:t1] = _deepgemm_moe_contiguous_chunk(
             x[t0:t1], expert_ids[t0:t1], scores[t0:t1],
             up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp,

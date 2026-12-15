@@ -814,6 +814,7 @@ class Bf16KSplitGemvSm90Kernel:
     """In-CTA K-split CuTe LDG.E.128 BF16 GEMV (zero splitKreduce, 1.04-1.25x vs cuBLAS on M=1..3)."""
 
     def __init__(self, m_static: int, k_dim: int, split_k: int = 4):
+        assert 1 <= m_static <= 3
         assert split_k in (2, 4, 8)
         self.m_static = m_static
         self.k_dim = k_dim
@@ -921,6 +922,7 @@ class Bf16DenseGemvSm90Kernel:
     """High-occupancy 2-row-per-warp LDG.E.128 BF16 GEMV (4.07 TB/s on LMHead, 1.07-1.18x vs cuBLAS on M=1)."""
 
     def __init__(self, m_static: int, k_dim: int, warps_per_cta: int = 1):
+        assert 1 <= m_static <= 3
         self.m_static = m_static
         self.k_dim = k_dim
         self.warps_per_cta = warps_per_cta
@@ -1185,6 +1187,7 @@ def bf16_cute_dense_gemv_sm90(
     """High-occupancy LDG.E.128 BF16 GEMV (in-CTA K-split for QKV/O/Latent, 4.07 TB/s for LMHead)."""
     M, K = x.shape
     N = weight_nk.shape[0]
+    assert 1 <= M <= 3 and K % 128 == 0 and x.dtype == torch.bfloat16
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
     if N >= 16384:
         fn = _compile_bf16_dense(M, K, 1 if M == 1 else 2)

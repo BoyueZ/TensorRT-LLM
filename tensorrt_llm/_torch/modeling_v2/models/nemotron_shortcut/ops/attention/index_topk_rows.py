@@ -9,6 +9,17 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 
+_ZERO_STARTS: dict[torch.device, torch.Tensor] = {}
+
+
+def _zero_row_starts(n: int, device: torch.device) -> torch.Tensor:
+    buf = _ZERO_STARTS.get(device)
+    if buf is None or buf.numel() < n:
+        buf = torch.zeros(max(n, 2048), dtype=torch.int32, device=device)
+        _ZERO_STARTS[device] = buf
+    return buf[:n]
+
+
 class IndexTopkRows(OpWrapper):
     """Keep the best causal positions, sorted by position; cutoff ties prefer earlier keys."""
 
@@ -36,7 +47,7 @@ class IndexTopkRows(OpWrapper):
 
         selfsampling_topk_run_prefill(
             logits,
-            torch.zeros_like(lengths),
+            _zero_row_starts(lengths.numel(), lengths.device),
             lengths,
             indices,
             deterministic=True,

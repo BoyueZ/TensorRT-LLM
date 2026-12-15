@@ -10,6 +10,7 @@ word-count tracking in state[3..6], making variable-size interleaved calls mathe
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -53,6 +54,9 @@ class DepLamportSm90:
 
     def fits_rows(self, rows: int) -> bool:
         return 0 < rows <= self.max_rows
+
+    def fits_ragged(self, sizes: Sequence[int]) -> bool:
+        return len(sizes) == self.world and 0 < max(sizes) <= self.max_rows
 
 
 @dataclass(frozen=True)
@@ -207,8 +211,8 @@ def _dep_lamport_ag_kernel(
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
-    share64 = share.to(tl.int64)
-    own0 = rank.to(tl.int64) * share64
+    rank_stride = (slot_words // WORLD).to(tl.int64)
+    own0 = rank.to(tl.int64) * rank_stride
     n_lat64 = n_lat.to(tl.int64)
     n_kw64 = n_kw.to(tl.int64)
     n_lat_kw = n_lat + n_kw
@@ -236,7 +240,7 @@ def _dep_lamport_ag_kernel(
     # 2. Poll peers and unpack into dst_lat / dst_ids / dst_w
     for q in tl.static_range(WORLD):
         if q != rank:
-            q_base = local + slot_off + q * share64
+            q_base = local + slot_off + q * rank_stride
             for start in range(pid * BLOCK, share, nprog * BLOCK):
                 w = start + offs
                 mw = w < share
@@ -252,11 +256,11 @@ def _dep_lamport_ag_kernel(
                 tl.store(dst_ids + q * n_kw64 + (w - n_lat), v, mask=is_id)
                 tl.store(dst_w + q * n_kw64 + (w - n_lat_kw), v, mask=is_wt)
 
-    # 3. Post-poll clear of clear_slot = (slot + 2) % 4 (2 full calls away in both directions)
+    # 3. Post-poll clear of clear_slot = (slot + 2) % 4 (fixed rank_stride -> race-free with ragged!)
     prev_off = clear_slot.to(tl.int64) * slot_words
     for q in tl.static_range(WORLD):
         if q != rank:
-            q0 = q * prev_share.to(tl.int64)
+            q0 = q * rank_stride
             for start in range(pid * BLOCK, prev_share, nprog * BLOCK):
                 w = start + offs
                 tl.store(
@@ -271,6 +275,196 @@ def _dep_lamport_ag_kernel(
         tl.store(state + 3 + clear_slot, 0)
         tl.store(state, (slot + 1) % 4)
         tl.store(state + 2, 0)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+        "o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7",
+        "my_m", "my_o", "max_share", "rank", "slot_words",
+    ]
+)
+def _dep_lamport_ag_ragged_kernel(
+    src_lat,
+    src_ids,
+    src_w,
+    dst_lat,
+    dst_ids,
+    dst_w,
+    args,
+    state,
+    s0, s1, s2, s3, s4, s5, s6, s7,
+    o0, o1, o2, o3, o4, o5, o6, o7,
+    my_m,
+    my_o,
+    max_share,
+    rank,
+    slot_words,
+    L_WORDS: tl.constexpr,
+    TOPK: tl.constexpr,
+    WORLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Ragged DEP packed AllGather sharing the same 4-slot fixed-stride ring as uniform AG."""
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    slot = tl.load(state)
+    clear_slot = (slot + 2) % 4
+    prev_share = tl.load(state + 3 + clear_slot)
+    offs = tl.arange(0, BLOCK)
+    local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
+    slot_off = slot.to(tl.int64) * slot_words
+    rank_stride = (slot_words // WORLD).to(tl.int64)
+    own0 = rank.to(tl.int64) * rank_stride
+
+    row_words: tl.constexpr = L_WORDS + 2 * TOPK
+    my_n_lat = my_m * L_WORDS
+    my_n_kw = my_m * TOPK
+    my_lat_kw = my_n_lat + my_n_kw
+    my_share = my_m * row_words
+    my_o64 = my_o.to(tl.int64)
+
+    # 1. Copy own share into dst and push to all peers
+    for start in range(pid * BLOCK, my_share, nprog * BLOCK):
+        w = start + offs
+        mw = w < my_share
+        is_lat = w < my_n_lat
+        is_id = (~is_lat) & (w < my_lat_kw)
+        is_wt = (~is_lat) & (~is_id) & mw
+        v_lat = tl.load(src_lat + w, mask=is_lat, other=0)
+        v_id = tl.load(src_ids + (w - my_n_lat), mask=is_id, other=0)
+        v_wt = tl.load(src_w + (w - my_lat_kw), mask=is_wt, other=0)
+        v = tl.where(is_lat, v_lat, tl.where(is_id, v_id, v_wt))
+        tl.store(dst_lat + my_o64 * L_WORDS + w, v, mask=is_lat)
+        tl.store(dst_ids + my_o64 * TOPK + (w - my_n_lat), v, mask=is_id)
+        tl.store(dst_w + my_o64 * TOPK + (w - my_lat_kw), v, mask=is_wt)
+        vp = tl.where(v == _SENTINEL_C, _FALLBACK_C, v)
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+                tl.store(peer + slot_off + own0 + w, vp, mask=mw)
+
+    # 2. Poll every peer with m_q > 0 and unpack into dst at row offset o_q
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            m_q = (
+                s0 if q == 0 else (
+                    s1 if q == 1 else (
+                        s2 if q == 2 else (
+                            s3 if q == 3 else (
+                                s4 if q == 4 else (
+                                    s5 if q == 5 else (s6 if q == 6 else s7)
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            o_q = (
+                o0 if q == 0 else (
+                    o1 if q == 1 else (
+                        o2 if q == 2 else (
+                            o3 if q == 3 else (
+                                o4 if q == 4 else (
+                                    o5 if q == 5 else (o6 if q == 6 else o7)
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            q_share = m_q * row_words
+            q_n_lat = m_q * L_WORDS
+            q_lat_kw = q_n_lat + m_q * TOPK
+            o_q64 = o_q.to(tl.int64)
+            q_base = local + slot_off + q * rank_stride
+            for start in range(pid * BLOCK, q_share, nprog * BLOCK):
+                w = start + offs
+                mw = w < q_share
+                v = tl.load(q_base + w, mask=mw, other=0, volatile=True)
+                pending = tl.sum(((v == _SENTINEL_C) & mw).to(tl.int32), axis=0)
+                while pending > 0:
+                    v = tl.load(q_base + w, mask=mw, other=0, volatile=True)
+                    pending = tl.sum(((v == _SENTINEL_C) & mw).to(tl.int32), axis=0)
+                is_lat = w < q_n_lat
+                is_id = (~is_lat) & (w < q_lat_kw)
+                is_wt = (~is_lat) & (~is_id) & mw
+                tl.store(dst_lat + o_q64 * L_WORDS + w, v, mask=is_lat)
+                tl.store(dst_ids + o_q64 * TOPK + (w - q_n_lat), v, mask=is_id)
+                tl.store(dst_w + o_q64 * TOPK + (w - q_lat_kw), v, mask=is_wt)
+
+    # 3. Post-poll clear of clear_slot = (slot + 2) % 4
+    prev_off = clear_slot.to(tl.int64) * slot_words
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            q0 = q * rank_stride
+            for start in range(pid * BLOCK, prev_share, nprog * BLOCK):
+                w = start + offs
+                tl.store(
+                    local + prev_off + q0 + w,
+                    tl.full([BLOCK], _SENTINEL_C, tl.int32),
+                    mask=w < prev_share,
+                )
+
+    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    if ticket == nprog - 1:
+        tl.store(state + 3 + slot, max_share)
+        tl.store(state + 3 + clear_slot, 0)
+        tl.store(state, (slot + 1) % 4)
+        tl.store(state + 2, 0)
+
+
+def dep_lamport_allgather_ragged_sm90(
+    latent: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    sizes: Sequence[int],
+    lam: DepLamportSm90,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    w = lam.world
+    dev = latent.device
+    sz = [int(x) for x in sizes] + [0] * (8 - w)
+    offs = []
+    cur = 0
+    for q in range(w):
+        offs.append(cur)
+        cur += sz[q]
+    total_m = cur
+    offs_pad = offs + [0] * (8 - w)
+    dst_lat = torch.empty((total_m, lam.latent), dtype=latent.dtype, device=dev)
+    dst_ids = torch.empty((total_m, lam.topk), dtype=ids.dtype, device=dev)
+    dst_w = torch.empty((total_m, lam.topk), dtype=weights.dtype, device=dev)
+    l_words = lam.latent // 2
+    max_share = max(sz[:w]) * (l_words + 2 * lam.topk)
+    my_m = sz[lam.rank]
+    my_o = offs_pad[lam.rank]
+    src_lat = latent.contiguous().view(torch.int32).reshape(-1) if my_m > 0 else dst_lat.view(torch.int32).reshape(-1)
+    src_ids = ids.contiguous().view(torch.int32).reshape(-1) if my_m > 0 else dst_ids.view(torch.int32).reshape(-1)
+    src_w = weights.contiguous().view(torch.int32).reshape(-1) if my_m > 0 else dst_w.view(torch.int32).reshape(-1)
+    _dep_lamport_ag_ragged_kernel[(_PROGRAMS,)](
+        src_lat,
+        src_ids,
+        src_w,
+        dst_lat.view(torch.int32).reshape(-1),
+        dst_ids.view(torch.int32).reshape(-1),
+        dst_w.view(torch.int32).reshape(-1),
+        lam.ag.args,
+        lam.ag.state,
+        sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7],
+        offs_pad[0], offs_pad[1], offs_pad[2], offs_pad[3],
+        offs_pad[4], offs_pad[5], offs_pad[6], offs_pad[7],
+        my_m,
+        my_o,
+        max_share,
+        lam.rank,
+        lam.ag.max_words,
+        L_WORDS=l_words,
+        TOPK=lam.topk,
+        WORLD=w,
+        BLOCK=_BLOCK,
+        num_warps=4,
+    )
+    return dst_lat, dst_ids, dst_w
 
 
 def dep_lamport_allgather_sm90(
@@ -336,7 +530,8 @@ def _dep_lamport_rs_rmsnorm_kernel(
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
     share64 = share.to(tl.int64)
-    own_off = rank.to(tl.int64) * share64
+    rank_stride = (slot_words // WORLD).to(tl.int64)
+    own_off = rank.to(tl.int64) * rank_stride
 
     # 1. Push each peer's rows
     for r in range(pid, rows, nprog):
@@ -357,7 +552,7 @@ def _dep_lamport_rs_rmsnorm_kernel(
             if q == rank:
                 vq = tl.load(src_f32 + rank.to(tl.int64) * share64 + row_off, mask=col_ok, other=0)
             else:
-                q_ptr = local + slot_off + q * share64 + row_off
+                q_ptr = local + slot_off + q * rank_stride + row_off
                 vq = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
                 pending = tl.sum(((vq == _SENTINEL_C) & col_ok).to(tl.int32), axis=0)
                 while pending > 0:
@@ -369,7 +564,7 @@ def _dep_lamport_rs_rmsnorm_kernel(
         out_bf = ((x_f * inv) * nw).to(tl.bfloat16)
         tl.store(dst_bf16 + row_off, out_bf, mask=col_ok)
 
-    # 3. Post-poll clear of clear_slot = (slot + 2) % 4
+    # 3. Post-poll clear of clear_slot = (slot + 2) % 4 (fixed rank_stride -> race-free with ragged!)
     prev_off = clear_slot.to(tl.int64) * slot_words
     prev_rows = prev_share // L
     for r in range(pid, prev_rows, nprog):
@@ -377,7 +572,7 @@ def _dep_lamport_rs_rmsnorm_kernel(
         for q in tl.static_range(WORLD):
             if q != rank:
                 tl.store(
-                    local + prev_off + q * prev_share.to(tl.int64) + row_off,
+                    local + prev_off + q * rank_stride + row_off,
                     tl.full([L_PAD], _SENTINEL_C, tl.int32),
                     mask=col_ok,
                 )
@@ -388,6 +583,168 @@ def _dep_lamport_rs_rmsnorm_kernel(
         tl.store(state + 3 + clear_slot, 0)
         tl.store(state, (slot + 1) % 4)
         tl.store(state + 2, 0)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+        "o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7",
+        "my_rows", "my_off", "rank", "slot_words", "eps",
+    ]
+)
+def _dep_lamport_rs_rmsnorm_ragged_kernel(
+    src_f32,
+    norm_w,
+    dst_bf16,
+    args,
+    state,
+    s0, s1, s2, s3, s4, s5, s6, s7,
+    o0, o1, o2, o3, o4, o5, o6, o7,
+    my_rows,
+    my_off,
+    rank,
+    slot_words,
+    eps,
+    L: tl.constexpr,
+    L_PAD: tl.constexpr,
+    WORLD: tl.constexpr,
+):
+    """Ragged DEP FP32 ReduceScatter + fused fc2_norm RMSNorm sharing the 4-slot RS ring."""
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    slot = tl.load(state)
+    clear_slot = (slot + 2) % 4
+    prev_share = tl.load(state + 3 + clear_slot)
+
+    cols = tl.arange(0, L_PAD)
+    col_ok = cols < L
+    local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
+    slot_off = slot.to(tl.int64) * slot_words
+    rank_stride = (slot_words // WORLD).to(tl.int64)
+    own_off = rank.to(tl.int64) * rank_stride
+
+    # 1. Push each peer q's slice src_f32[o_q : o_q + m_q]
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            m_q = (
+                s0 if q == 0 else (
+                    s1 if q == 1 else (
+                        s2 if q == 2 else (
+                            s3 if q == 3 else (
+                                s4 if q == 4 else (
+                                    s5 if q == 5 else (s6 if q == 6 else s7)
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            o_q = (
+                o0 if q == 0 else (
+                    o1 if q == 1 else (
+                        o2 if q == 2 else (
+                            o3 if q == 3 else (
+                                o4 if q == 4 else (
+                                    o5 if q == 5 else (o6 if q == 6 else o7)
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            if m_q > 0:
+                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+                o_q64 = o_q.to(tl.int64)
+                for r in range(pid, m_q, nprog):
+                    src_off = (o_q64 + r) * L + cols
+                    dst_off = r.to(tl.int64) * L + cols
+                    v = tl.load(src_f32 + src_off, mask=col_ok, other=0)
+                    vp = tl.where(v == _SENTINEL_C, _FALLBACK_C, v)
+                    tl.store(peer + slot_off + own_off + dst_off, vp, mask=col_ok)
+
+    # 2. Poll peers for own my_rows rows, sum in rank order, apply RMSNorm -> BF16
+    if my_rows > 0:
+        nw = tl.load(norm_w + cols, mask=col_ok, other=0.0).to(tl.float32)
+        my_o64 = my_off.to(tl.int64)
+        for r in range(pid, my_rows, nprog):
+            row_off = r.to(tl.int64) * L + cols
+            acc = tl.zeros([L_PAD], dtype=tl.float32)
+            for q in tl.static_range(WORLD):
+                if q == rank:
+                    vq = tl.load(src_f32 + (my_o64 + r) * L + cols, mask=col_ok, other=0)
+                else:
+                    q_ptr = local + slot_off + q * rank_stride + row_off
+                    vq = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
+                    pending = tl.sum(((vq == _SENTINEL_C) & col_ok).to(tl.int32), axis=0)
+                    while pending > 0:
+                        vq = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
+                        pending = tl.sum(((vq == _SENTINEL_C) & col_ok).to(tl.int32), axis=0)
+                acc += vq.to(tl.float32, bitcast=True)
+            x_f = tl.where(col_ok, acc.to(tl.bfloat16).to(tl.float32), 0.0)
+            inv = tl.math.rsqrt(tl.sum(x_f * x_f, axis=0) * (1.0 / L) + eps)
+            out_bf = ((x_f * inv) * nw).to(tl.bfloat16)
+            tl.store(dst_bf16 + row_off, out_bf, mask=col_ok)
+
+    # 3. Post-poll clear of clear_slot = (slot + 2) % 4
+    prev_off = clear_slot.to(tl.int64) * slot_words
+    prev_rows = prev_share // L
+    for r in range(pid, prev_rows, nprog):
+        row_off = r.to(tl.int64) * L + cols
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                tl.store(
+                    local + prev_off + q * rank_stride + row_off,
+                    tl.full([L_PAD], _SENTINEL_C, tl.int32),
+                    mask=col_ok,
+                )
+
+    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    if ticket == nprog - 1:
+        tl.store(state + 3 + slot, my_rows * L)
+        tl.store(state + 3 + clear_slot, 0)
+        tl.store(state, (slot + 1) % 4)
+        tl.store(state + 2, 0)
+
+
+def dep_lamport_reducescatter_rmsnorm_ragged_sm90(
+    mixed: torch.Tensor,
+    norm_w: torch.Tensor,
+    eps: float,
+    sizes: Sequence[int],
+    lam: DepLamportSm90,
+) -> torch.Tensor:
+    w = lam.world
+    sz = [int(x) for x in sizes] + [0] * (8 - w)
+    offs = []
+    cur = 0
+    for q in range(w):
+        offs.append(cur)
+        cur += sz[q]
+    offs_pad = offs + [0] * (8 - w)
+    my_rows = sz[lam.rank]
+    my_off = offs_pad[lam.rank]
+    L = lam.latent
+    dst = torch.empty((max(1, my_rows), L), dtype=norm_w.dtype, device=mixed.device)
+    _dep_lamport_rs_rmsnorm_ragged_kernel[(_PROGRAMS,)](
+        mixed.contiguous().view(torch.int32).reshape(-1),
+        norm_w,
+        dst,
+        lam.rs.args,
+        lam.rs.state,
+        sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7],
+        offs_pad[0], offs_pad[1], offs_pad[2], offs_pad[3],
+        offs_pad[4], offs_pad[5], offs_pad[6], offs_pad[7],
+        my_rows,
+        my_off,
+        lam.rank,
+        lam.rs.max_words,
+        float(eps),
+        L=L,
+        L_PAD=triton.next_power_of_2(L),
+        WORLD=w,
+        num_warps=8,
+    )
+    return dst[:my_rows]
 
 
 def dep_lamport_reducescatter_rmsnorm_sm90(

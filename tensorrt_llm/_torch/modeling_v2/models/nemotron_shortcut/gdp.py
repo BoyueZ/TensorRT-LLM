@@ -100,9 +100,10 @@ class GdpStep:
     long_bounds: torch.Tensor | None
     intermediate_rows: torch.Tensor | None
     longest_context: int = 0
+    virt_bounds: torch.Tensor | None = None
 
 
-def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
+def prepare_gdp_step(md: Any, n_rows: int, m: int = 1) -> GdpStep:
     """Read host-side batch geometry once, before a Target's captured forward."""
     contexts = md.num_contexts
     ctx_tokens = md.num_ctx_tokens if contexts else 0
@@ -111,6 +112,8 @@ def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
     decodes = slots.shape[0] - contexts
     width = generation_width(n_rows - ctx_tokens, decodes)
     longest = int(md.seq_lens[:contexts].max()) if contexts else 0
+    long_bounds = meta.query_start_loc_long[: contexts + 1] if contexts else None
+    virt_bounds = (long_bounds * m) if (long_bounds is not None and m > 1) else long_bounds
     return GdpStep(
         contexts,
         ctx_tokens,
@@ -119,9 +122,10 @@ def prepare_gdp_step(md: Any, n_rows: int) -> GdpStep:
         slots,
         meta.has_initial_states[:contexts] if contexts else None,
         meta.query_start_loc[: contexts + 1] if contexts else None,
-        meta.query_start_loc_long[: contexts + 1] if contexts else None,
+        long_bounds,
         md.kv_cache_manager.intermediate_state_indices[:decodes] if decodes and width > 1 else None,
         longest,
+        virt_bounds,
     )
 
 
@@ -140,7 +144,7 @@ def gdp_mixer(
     gate, raw, beta, time = projection.split(
         (core.gdp_v, core.gdp_conv, core.m * core.gdp_heads, core.gdp_heads), dim=-1
     )
-    step = prepare_gdp_step(md, x.shape[0]) if step is None else step
+    step = prepare_gdp_step(md, x.shape[0], m=core.m) if step is None else step
     contexts, ctx_tokens, decodes = step.contexts, step.ctx_tokens, step.decodes
     tokens_per_decode, slots = step.width, step.slots
     cache = md.kv_cache_manager.mamba_layer_cache(layer_idx)
@@ -225,6 +229,7 @@ def gdp_mixer(
                 resumed,
                 step.long_bounds,
                 step.longest_context,
+                virt_bounds=step.virt_bounds,
             )
         if prefilled is None:
             ctx_args = (qc, kc, vc, log_decay[:ctx_tokens], beta[:ctx_tokens], cache.temporal)

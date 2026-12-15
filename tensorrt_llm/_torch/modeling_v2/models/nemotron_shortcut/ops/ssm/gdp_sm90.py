@@ -369,19 +369,71 @@ def gdp_decode_strided(
 
 
 # ---------------------------------------------------------------------------
-# 4. Hopper SM90 Chunked GDP Prefill via FLA chunk_gated_delta_rule (~200x vs recurrent!)
+# 4. Hopper SM90 Chunked GDP Prefill via vendored FLA chunk_gated_delta_rule
 # ---------------------------------------------------------------------------
+_FLA_STATE: dict[str, object] = {"disabled": False, "warmed": set()}
+
+
 @functools.cache
 def _fla_chunk_gdr():
     if os.environ.get("TRTLLM_NEMOTRON_SHORTCUT_GDP_CHUNKED_PREFILL", "1") == "0":
         return None
     try:
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+        from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule
 
         return chunk_gated_delta_rule
-    except ImportError as err:
-        logger.info(f"FLA chunk_gated_delta_rule unavailable: {err}")
-        return None
+    except ImportError:
+        try:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+            return chunk_gated_delta_rule
+        except ImportError as err:
+            logger.info(f"FLA chunk_gated_delta_rule unavailable: {err}")
+            return None
+
+
+@triton.jit
+def _zero_fresh_states_kernel(
+    pool_ptr,
+    slots_ptr,
+    resumed_ptr,
+    pool_stride0,
+    pool_stride1,
+    ELEMS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(0)
+    if tl.load(resumed_ptr + req) != 0:
+        return
+    h = tl.program_id(1)
+    slot = tl.load(slots_ptr + req).to(tl.int64)
+    base = pool_ptr + slot * pool_stride0 + h * pool_stride1
+    zero = tl.zeros((BLOCK,), dtype=tl.float32)
+    for off in tl.static_range(0, ELEMS, BLOCK):
+        tl.store(base + off + tl.arange(0, BLOCK), zero)
+
+
+def _zero_fresh_states(pool: torch.Tensor, slots: torch.Tensor, resumed: torch.Tensor) -> None:
+    """Zero only non-resumed state slots in place without touching resumed states."""
+    n = slots.numel()
+    if n == 0:
+        return
+    h, v, k = pool.shape[1], pool.shape[2], pool.shape[3]
+    elems = v * k
+    if pool.is_cuda and pool.stride(2) == k and pool.stride(3) == 1 and elems % 1024 == 0:
+        _zero_fresh_states_kernel[(n, h)](
+            pool,
+            slots,
+            resumed,
+            pool.stride(0),
+            pool.stride(1),
+            ELEMS=elems,
+            BLOCK=1024,
+            num_warps=8,
+        )
+        return
+    rows = slots.long()
+    pool[rows] = torch.where(resumed[:, None, None, None].bool(), pool[rows], 0.0)
 
 
 @triton.jit
@@ -407,30 +459,81 @@ def _pack_gdp_for_fla_kernel(
     DK: tl.constexpr,
     DV: tl.constexpr,
 ):
-    """Pack token t into M contiguous virtual tokens [t*M .. t*M + M - 1] in 1 launch."""
+    """Pack token t into M virtual tokens [t*M .. t*M + M - 1] with fused Q/K L2-norm."""
     t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1)
     k_offs = tl.arange(0, DK)
     v_offs = tl.arange(0, DV)
     zero_k = tl.zeros((DK,), dtype=tl.bfloat16)
 
-    q_val = tl.load(q_in_ptr + t * q_stride_t + h * DK + k_offs)
+    q_val = tl.load(q_in_ptr + t * q_stride_t + h * DK + k_offs).to(tl.float32)
+    q_norm = (q_val * tl.rsqrt(tl.sum(q_val * q_val, axis=0) + 1e-6)).to(tl.bfloat16)
     ld_val = tl.load(ld_in_ptr + t * ld_stride_t + h).to(tl.float32)
 
     for j in tl.static_range(0, M):
         vt = t * M + j
         vh = vt * H + h
-        # Query only on last Householder step (j == M - 1), zero otherwise
-        tl.store(q_out_ptr + vh * DK + k_offs, q_val if j == M - 1 else zero_k)
-        # Log-decay only on first Householder step (j == 0), zero otherwise
+        tl.store(q_out_ptr + vh * DK + k_offs, q_norm if j == M - 1 else zero_k)
         tl.store(g_out_ptr + vh, ld_val if j == 0 else 0.0)
-        # K, V, beta
-        k_val = tl.load(k_in_ptr + t * k_stride_t + (j * H + h) * DK + k_offs)
+        k_val = tl.load(k_in_ptr + t * k_stride_t + (j * H + h) * DK + k_offs).to(tl.float32)
+        k_norm = (k_val * tl.rsqrt(tl.sum(k_val * k_val, axis=0) + 1e-6)).to(tl.bfloat16)
         v_val = tl.load(v_in_ptr + t * v_stride_t + (j * H + h) * DV + v_offs)
         b_val = tl.load(beta_in_ptr + t * b_stride_t + j * H + h).to(tl.float32)
-        tl.store(k_out_ptr + vh * DK + k_offs, k_val)
+        tl.store(k_out_ptr + vh * DK + k_offs, k_norm)
         tl.store(v_out_ptr + vh * DV + v_offs, v_val)
         tl.store(b_out_ptr + vh, b_val)
+
+
+def warm_chunked_gdp_sm90(
+    h: int,
+    m: int,
+    dk: int,
+    dv: int,
+    pool_dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    """Pre-compile and autotune vendored FLA chunked GDP kernels before serving."""
+    if _FLA_STATE["disabled"]:
+        return
+    fn = _fla_chunk_gdr()
+    if fn is None or dk != 128 or dv != 64:
+        return
+    key = (device.index, h, m, dk, dv, pool_dtype)
+    warmed: set = _FLA_STATE["warmed"]  # type: ignore[assignment]
+    if key in warmed:
+        return
+    warmed.add(key)
+    try:
+        vt = 64 * m
+        q = torch.zeros((1, vt, h, dk), dtype=torch.bfloat16, device=device)
+        k = torch.zeros((1, vt, h, dk), dtype=torch.bfloat16, device=device)
+        v = torch.zeros((1, vt, h, dv), dtype=torch.bfloat16, device=device)
+        g = torch.zeros((1, vt, h), dtype=torch.float32, device=device)
+        b = torch.zeros((1, vt, h), dtype=torch.float32, device=device)
+        pool = torch.zeros((2, h, dv, dk), dtype=pool_dtype, device=device)
+        slots = torch.zeros((1,), dtype=torch.int32, device=device)
+        cu = torch.tensor([0, vt], dtype=torch.long, device=device)
+        fn(
+            q,
+            k,
+            v,
+            g,
+            b,
+            scale=dk**-0.5,
+            initial_state=pool,
+            initial_state_indices=slots,
+            inplace_indexed_state_update=True,
+            output_final_state=False,
+            cu_seqlens=cu,
+            use_qk_l2norm_in_kernel=False,
+        )
+        torch.cuda.synchronize(device)
+        logger.info(
+            f"Nemotron Shortcut SM90 FLA chunked GDP prefill warmed (H={h}, M={m}, pool={pool_dtype})"
+        )
+    except Exception as err:
+        _FLA_STATE["disabled"] = True
+        logger.warning(f"Nemotron Shortcut SM90 FLA chunked GDP prefill disabled: {err}")
 
 
 def chunked_gdp_prefill_sm90(
@@ -444,15 +547,25 @@ def chunked_gdp_prefill_sm90(
     resumed: torch.Tensor,
     long_bounds: torch.Tensor,
     longest_context: int,
+    virt_bounds: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Run Hopper SM90 Tensor-Core chunked GDP prefill via FLA chunk_gated_delta_rule."""
+    """Run Hopper SM90 Tensor-Core chunked GDP prefill via vendored FLA chunk_gated_delta_rule."""
+    if _FLA_STATE["disabled"]:
+        return None
     fn = _fla_chunk_gdr()
     if fn is None or longest_context < _CHUNKED_MIN_TOKENS:
         return None
     T, H, DK = q.shape
     M = k.shape[1]
     DV = v.shape[-1]
-    if DK != 128 or DV != 64 or q.dtype != torch.bfloat16:
+    if (
+        DK != 128
+        or DV != 64
+        or q.dtype != torch.bfloat16
+        or pool.stride(1) != DV * DK
+        or pool.stride(2) != DK
+        or pool.stride(3) != 1
+    ):
         return None
 
     dev = q.device
@@ -487,22 +600,25 @@ def chunked_gdp_prefill_sm90(
         num_warps=4,
     )
 
-    # pool is [slots, H, V, K]; FLA chunk_gated_delta_rule uses [N, H, K, V]
-    slots_long = slots.long()
-    init_vk = torch.where(resumed[:, None, None, None].bool(), pool[slots_long].float(), 0.0)
-    init_kv = init_vk.transpose(-1, -2).contiguous()
-
-    o_pack, final_kv = fn(
-        q_pack,
-        k_pack,
-        v_pack,
-        g_pack,
-        b_pack,
-        scale=DK**-0.5,
-        initial_state=init_kv,
-        output_final_state=True,
-        cu_seqlens=long_bounds * M,
-        use_qk_l2norm_in_kernel=True,
-    )
-    pool[slots_long] = final_kv.transpose(-1, -2).to(pool.dtype)
+    _zero_fresh_states(pool, slots, resumed)
+    cu = virt_bounds if virt_bounds is not None else (long_bounds * M)
+    try:
+        o_pack, _ = fn(
+            q_pack,
+            k_pack,
+            v_pack,
+            g_pack,
+            b_pack,
+            scale=DK**-0.5,
+            initial_state=pool,
+            initial_state_indices=slots,
+            inplace_indexed_state_update=True,
+            output_final_state=False,
+            cu_seqlens=cu,
+            use_qk_l2norm_in_kernel=False,
+        )
+    except Exception as err:
+        _FLA_STATE["disabled"] = True
+        logger.warning(f"Nemotron Shortcut SM90 FLA chunked GDP prefill disabled: {err}")
+        return None
     return o_pack.squeeze(0).view(T, M, H, DV)[:, -1].contiguous()

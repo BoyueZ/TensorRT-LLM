@@ -40,7 +40,9 @@ from .ops.moe.dep_lamport_sm90 import (
     build_dep_lamport_sm90,
     build_dep_lmhead_lamport_sm90,
     build_tp_lamport_ar_sm90,
+    dep_lamport_allgather_ragged_sm90,
     dep_lamport_allgather_sm90,
+    dep_lamport_reducescatter_rmsnorm_ragged_sm90,
     dep_lamport_reducescatter_rmsnorm_sm90,
     dep_lmhead_allgather_bf16_sm90,
     dep_lmhead_alltoall_transpose_sm90,
@@ -151,6 +153,29 @@ def _apply_candidate_rows(
     candidates = x[num_ctx:].unflatten(0, (-1, width)).unbind(1)
     rows = torch.stack([op(group, *args) for group in candidates], dim=1).flatten(0, 1)
     return torch.cat((op(x[:num_ctx], *args), rows)) if num_ctx else rows
+
+
+def _project_bf16_sm90(
+    x: torch.Tensor,
+    *,
+    weight: torch.Tensor,
+    weight_nk: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    if x.shape[0] == 0:
+        return x.new_empty((0, weight.shape[1]), dtype=out_dtype or x.dtype)
+    if (
+        _USE_SM90_CUTE_BF16_GEMV
+        and out_dtype is None
+        and 1 <= x.shape[0] <= 3
+        and x.shape[1] >= 2048
+        and x.dtype == torch.bfloat16
+        and x.is_cuda
+    ):
+        from .ops.gemm.mxfp8_cute_sm90 import bf16_cute_dense_gemv_sm90
+
+        return bf16_cute_dense_gemv_sm90(x.contiguous(), weight_nk)
+    return cublas_mm(x, weight, out_dtype=out_dtype)
 
 
 def _quantized_projection(
@@ -334,6 +359,9 @@ class ShortcutDecoder(DecoderModel):
                 bf16_triton_kv=self.bf16_triton_kv,
                 nvfp4_kv_store=self.nvfp4_kv_store,
                 nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+                q_group_size=self.q_heads // self.kv_heads,
+                num_kv_heads=self.kv_heads,
+                head_dim=self.head_dim,
             )
             if (self.index_topk is not None and attention_layers)
             else None
@@ -428,7 +456,19 @@ class ShortcutDecoder(DecoderModel):
 
     def _matrix_view(self, name: str) -> Any:
         weight = self.w[name]
-        return bind_projection(weight.t()) if weight.ndim == 2 else weight
+        if weight.ndim == 2:
+            if (
+                _USE_SM90_CUTE_BF16_GEMV
+                and not self.batch_invariant
+                and weight.dtype == torch.bfloat16
+                and weight.shape[0] >= 1024
+                and weight.shape[1] >= 1024
+                and weight.shape[1] % 128 == 0
+                and weight.is_contiguous()
+            ):
+                return partial(_project_bf16_sm90, weight=weight.t(), weight_nk=weight)
+            return bind_projection(weight.t())
+        return weight
 
     def _declare_attention(
         self, w: nn.ParameterDict, prefix: str, P: Callable[..., nn.Parameter]
@@ -501,7 +541,11 @@ class ShortcutDecoder(DecoderModel):
             if dev.type == "cuda":
                 if _USE_SM90_LAMPORT and self.attn_dp and self._dep_lam is None and self.dp_size in (2, 4, 8):
                     self._dep_lam = build_dep_lamport_sm90(
-                        self._mapping, self.latent, self.topk, max_rows=192, device=dev
+                        self._mapping,
+                        self.latent,
+                        self.topk,
+                        max_rows=512 if self.dp_size <= 4 else 256,
+                        device=dev,
                     )
                 if (
                     _USE_SM90_LAMPORT
@@ -530,8 +574,11 @@ class ShortcutDecoder(DecoderModel):
                     k_dims = {self.hidden}
                     bf16_shapes: set[tuple[int, int]] = set()
                     has_128_dense = False
-                    for p in self._layers:
-                        for kname in ("shared_up", "shared_down", "gdp_in", "gdp_out", "mlp_up", "mlp_down"):
+                    layer_dicts = list(self._layers)
+                    if hasattr(self, "mtp") and isinstance(self.mtp, dict):
+                        layer_dicts.append(self.mtp)
+                    for p in layer_dicts:
+                        for kname in ("shared_up", "shared_down", "gdp_in", "gdp_out", "up", "down"):
                             v = p.get(kname)
                             obj = getattr(v, "__self__", None)
                             wt = getattr(obj, "weight", None)
@@ -540,10 +587,11 @@ class ShortcutDecoder(DecoderModel):
                                 has_128_dense = True
                             if wt is not None and wt.ndim == 2 and wt.shape[1] >= 1024 and wt.shape[1] % 128 == 0:
                                 k_dims.add(int(wt.shape[1]))
-                        for kname in ("qkv", "o", "fc1_latent", "fc2_latent"):
+                        for kname in ("eh", "qkv", "o", "fc1_latent", "fc2_latent"):
                             v = p.get(kname)
-                            if isinstance(v, torch.Tensor) and v.ndim == 2 and v.shape[0] >= 512 and v.shape[0] % 128 == 0 and v.shape[1] >= 512:
-                                bf16_shapes.add((int(v.shape[1]), int(v.shape[0])))
+                            wnk = v.keywords.get("weight_nk") if isinstance(v, partial) else None
+                            if isinstance(wnk, torch.Tensor) and wnk.ndim == 2 and wnk.shape[1] >= 512 and wnk.shape[1] % 128 == 0 and wnk.shape[0] >= 512:
+                                bf16_shapes.add((int(wnk.shape[0]), int(wnk.shape[1])))
                     # Also pre-warm LMHead CuTe BF16 GEMV (N >= 16384, K = hidden)
                     bf16_shapes.add((32784, self.hidden))
                     warmup_cute_dense_gemv_sm90(
@@ -614,6 +662,20 @@ class ShortcutDecoder(DecoderModel):
         self._kv_layer = kv_layer
         if self.index is not None:
             self.index.bind(md, next(iter(self.w.values())).device)
+        if self.has_gdp and not self.batch_invariant and not torch.cuda.is_current_stream_capturing():
+            gdp_layers = [i for i in self.local_layer_ids if self.kinds[i] == _GDP_MOE]
+            if gdp_layers:
+                from .ops.ssm.gdp_sm90 import warm_chunked_gdp_sm90
+
+                pool = manager.mamba_layer_cache(gdp_layers[0]).temporal
+                warm_chunked_gdp_sm90(
+                    self.gdp_heads,
+                    self.m,
+                    self.gdp_dk,
+                    self.gdp_dv,
+                    pool.dtype,
+                    pool.device,
+                )
         self._cache_bound = True
 
     @staticmethod
@@ -650,25 +712,6 @@ class ShortcutDecoder(DecoderModel):
     def mm(
         self, x: torch.Tensor, weight: Any, *, out_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
-        if (
-            _USE_SM90_CUTE_BF16_GEMV
-            and out_dtype is None
-            and not self.batch_invariant
-            and isinstance(weight, torch.Tensor)
-            and x.ndim == 2
-            and 1 <= x.shape[0] <= 3
-            and x.dtype == torch.bfloat16
-            and weight.dtype == torch.bfloat16
-            and weight.ndim == 2
-            and weight.shape[0] >= 1024
-            and weight.shape[0] % 128 == 0
-            and weight.shape[1] >= 1024
-            and weight.stride(0) == 1
-            and x.is_cuda
-        ):
-            from .ops.gemm.mxfp8_cute_sm90 import bf16_cute_dense_gemv_sm90
-
-            return bf16_cute_dense_gemv_sm90(x.contiguous(), weight.t())
         return self._apply_rows(weight, x, out_dtype=out_dtype)
 
     def _norm(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -857,11 +900,22 @@ class ShortcutDecoder(DecoderModel):
         return latent, ids, weights
 
     def _moe_routed_dep_lamport(
-        self, p: Mapping[str, Any], routed_in: torch.Tensor
+        self, p: Mapping[str, Any], routed_in: torch.Tensor, sizes: Sequence[int] | None = None
     ) -> torch.Tensor:
-        """Full routed branch on uniform DEP decode using NVLink P2P Lamport AG + fused RS+RMSNorm."""
-        latent, ids, weights = self._route_and_latent(p, routed_in)
-        latent, ids, weights = dep_lamport_allgather_sm90(latent, ids, weights, self._dep_lam)
+        """Full routed branch on uniform or ragged DEP using NVLink P2P Lamport AG + fused RS+RMSNorm."""
+        if routed_in.shape[0] > 0:
+            latent, ids, weights = self._route_and_latent(p, routed_in)
+        else:
+            dev = routed_in.device
+            latent = routed_in.new_empty((0, self.latent))
+            ids = torch.empty((0, self.topk), dtype=torch.int32, device=dev)
+            weights = torch.empty((0, self.topk), dtype=torch.float32, device=dev)
+        if sizes is None:
+            latent, ids, weights = dep_lamport_allgather_sm90(latent, ids, weights, self._dep_lam)
+        else:
+            latent, ids, weights = dep_lamport_allgather_ragged_sm90(
+                latent, ids, weights, sizes, self._dep_lam
+            )
         with eplb_call(p.get("placement"), ids) as (slot_ids, _):
             mixed = p["expert_op"](
                 latent,
@@ -872,7 +926,14 @@ class ShortcutDecoder(DecoderModel):
                 self.moe_ep_rank,
                 self.clamp,
             )
-        normed = dep_lamport_reducescatter_rmsnorm_sm90(mixed, p["fc2_norm"], self.eps, self._dep_lam)
+        if sizes is None:
+            normed = dep_lamport_reducescatter_rmsnorm_sm90(
+                mixed, p["fc2_norm"], self.eps, self._dep_lam
+            )
+        else:
+            normed = dep_lamport_reducescatter_rmsnorm_ragged_sm90(
+                mixed, p["fc2_norm"], self.eps, sizes, self._dep_lam
+            )
         return self.mm(normed, p["fc2_latent"])
 
     def _moe_routed_tp_local(self, p: Mapping[str, Any], routed_in: torch.Tensor) -> torch.Tensor:
@@ -897,13 +958,11 @@ class ShortcutDecoder(DecoderModel):
         sizes: list[int] | None,
         tp_reduce: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
-        if (
-            self.attn_dp
-            and self._dep_lam is not None
-            and sizes is None
-            and self._dep_lam.fits_rows(routed_in.shape[0])
+        if self.attn_dp and self._dep_lam is not None and (
+            (sizes is None and self._dep_lam.fits_rows(routed_in.shape[0]))
+            or (sizes is not None and self._dep_lam.fits_ragged(sizes))
         ):
-            routed = self._moe_routed_dep_lamport(p, routed_in)
+            routed = self._moe_routed_dep_lamport(p, routed_in, sizes=sizes)
             return routed + self._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
         latent, ids, weights = self._route_and_latent(p, routed_in)
         if self.attn_dp:
@@ -1046,7 +1105,7 @@ class _DecoderTarget:
             metadata,
             step,
             plan,
-            prepare_gdp_step(metadata, rows) if rows and core.has_gdp else None,
+            prepare_gdp_step(metadata, rows, m=core.m) if rows and core.has_gdp else None,
             read_streams,
             tp_reduce,
             core.attn_dp and any(metadata.all_rank_num_tokens),
@@ -1098,8 +1157,10 @@ class _DecoderTarget:
             core._moe_stream is not None
             and core.attn_dp
             and core._dep_lam is not None
-            and prepared.dp_sizes is None
-            and core._dep_lam.fits_rows(n_rows)
+            and (
+                (prepared.dp_sizes is None and core._dep_lam.fits_rows(n_rows))
+                or (prepared.dp_sizes is not None and core._dep_lam.fits_ragged(prepared.dp_sizes))
+            )
         )
         tp_ovl = core._moe_stream is not None and not core.attn_dp and n_rows > 0
         main_stream = torch.cuda.current_stream(streams.device) if (dep_ovl or tp_ovl) else None
@@ -1134,7 +1195,7 @@ class _DecoderTarget:
                     fork_evs[li].record(main_stream)
                     moe_stream.wait_event(fork_evs[li])
                     with torch.cuda.stream(moe_stream):
-                        routed = core._moe_routed_dep_lamport(p, routed_in)
+                        routed = core._moe_routed_dep_lamport(p, routed_in, sizes=prepared.dp_sizes)
                         join_evs[li].record(moe_stream)
                     if kind == _ATTN_MOE:
                         u = core.attention(
@@ -1174,6 +1235,7 @@ class _DecoderTarget:
                         ((p["moe_read"], p["pre_moe_norm"]),),
                         read_streams,
                     )
+                    shared = core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
                     main_stream.wait_event(join_evs[li])
                     mixed_local.record_stream(main_stream)
                     if (
@@ -1189,7 +1251,7 @@ class _DecoderTarget:
                     else:
                         normed = core._norm(tp_reduce(mixed_local), p["fc2_norm"])
                     routed = core.mm(normed, p["fc2_latent"])
-                    u = routed + core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
+                    u = routed + shared
                 else:
                     if kind == _ATTN_MOE:
                         u = core.attention(

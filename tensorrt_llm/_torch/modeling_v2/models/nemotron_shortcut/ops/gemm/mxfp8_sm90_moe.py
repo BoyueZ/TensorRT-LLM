@@ -932,26 +932,14 @@ def mxfp8_sm90_fused_experts(
     use_atomic = not deterministic and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
     use_128 = up_scale.dtype == torch.float32
 
-    # Wave 7/8d/14 DeepGEMM SM90 grouped FP8 MoE fast path when weights are 128x128 aligned.
-    # Always route to sync-free masked DeepGEMM while CUDA-graph capturing (e.g. DEP8 MBS=64 -> T=1536).
-    if use_128 and use_atomic and force_mode is None and inter_dim % 128 == 0 and latent % 128 == 0:
-        if 64 <= T <= 512 or (T > 512 and torch.cuda.is_current_stream_capturing()):
-            from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_masked_sm90
+    # Infer total experts and EP degree from standard 512-expert EP sharding when E_loc divides 512
+    e_tot = 512 if (512 % num_local == 0 and num_local <= 512) else num_local
+    ep_size = max(1, e_tot // num_local)
+    exp_local_pairs = n_pairs / ep_size
 
-            # Infer E_tot from standard 512-expert EP sharding when E_loc divides 512
-            e_tot = 512 if (512 % num_local == 0 and num_local <= 512) else num_local
-            return deepgemm_moe_masked_sm90(
-                x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp, num_experts=e_tot
-            )
-        if T > 512:
-            from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_contiguous_sm90
-
-            return deepgemm_moe_contiguous_sm90(
-                x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp
-            )
-
-    # Pair-grid zero-binning GEMV fast path for ultra-low-M decode (T <= 6, n_pairs <= 64)
-    if force_mode is None and T <= 6 and n_pairs <= 64:
+    # Pair-grid zero-binning CuTe DSL fast path when expected local expert pairs <= 64
+    # (covers T<=6 on TP, T<=24 on DEP4, T<=48 on DEP8 — 3x faster than Triton binned!)
+    if force_mode is None and exp_local_pairs <= 64 and T <= 48:
         bufs = _get_moe_scratch(dev, n_pairs, num_local, 1, inter_dim, x.dtype, scores.dtype, use_w8a8=False)
         inter = bufs["inter"]
         if (
@@ -967,60 +955,77 @@ def mxfp8_sm90_fused_experts(
             return mxfp8_cute_moe_pair128_sm90(
                 x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp, inter
             )
-        bn1, bn2 = 16, 16
-        bk = 512 if (T <= 1 and latent >= 512 and inter_dim >= 512) else (256 if (latent >= 256 and inter_dim >= 256) else 128)
-        _mxfp8_moe_fc1_pair_gemv_kernel[(n_pairs, triton.cdiv(inter_dim, bn1))](
-            x,
-            expert_ids,
-            scores,
-            up_weight,
-            up_scale,
-            inter,
-            ep_start,
-            num_local,
-            inter_dim,
-            latent,
-            x.stride(0),
-            up_weight.stride(0),
-            up_weight.stride(1),
-            up_scale.stride(0),
-            up_scale.stride(1),
-            inter.stride(0),
-            TOPK=topk,
-            CLAMP=float(clamp),
-            INV_CLAMP=float(1.0 / clamp),
-            USE_128=use_128,
-            BLOCK_N=bn1,
-            BLOCK_K=bk,
-            num_warps=4,
-            num_stages=2,
-        )
-        out_buf = torch.zeros((T if use_atomic else n_pairs, latent), dtype=torch.float32, device=dev)
-        _mxfp8_moe_fc2_pair_gemv_kernel[(n_pairs, triton.cdiv(latent, bn2))](
-            inter,
-            expert_ids,
-            down_weight,
-            down_scale,
-            out_buf,
-            ep_start,
-            num_local,
-            latent,
-            inter_dim,
-            inter.stride(0),
-            down_weight.stride(0),
-            down_weight.stride(1),
-            down_scale.stride(0),
-            down_scale.stride(1),
-            out_buf.stride(0),
-            TOPK=topk,
-            ATOMIC_FINALIZE=use_atomic,
-            USE_128=use_128,
-            BLOCK_N=bn2,
-            BLOCK_K=bk,
-            num_warps=4,
-            num_stages=2,
-        )
-        return out_buf if use_atomic else out_buf.view(T, topk, latent).sum(1)
+        if T <= 6 and n_pairs <= 64:
+            bn1, bn2 = 16, 16
+            bk = 512 if (T <= 1 and latent >= 512 and inter_dim >= 512) else (256 if (latent >= 256 and inter_dim >= 256) else 128)
+            _mxfp8_moe_fc1_pair_gemv_kernel[(n_pairs, triton.cdiv(inter_dim, bn1))](
+                x,
+                expert_ids,
+                scores,
+                up_weight,
+                up_scale,
+                inter,
+                ep_start,
+                num_local,
+                inter_dim,
+                latent,
+                x.stride(0),
+                up_weight.stride(0),
+                up_weight.stride(1),
+                up_scale.stride(0),
+                up_scale.stride(1),
+                inter.stride(0),
+                TOPK=topk,
+                CLAMP=float(clamp),
+                INV_CLAMP=float(1.0 / clamp),
+                USE_128=use_128,
+                BLOCK_N=bn1,
+                BLOCK_K=bk,
+                num_warps=4,
+                num_stages=2,
+            )
+            out_buf = torch.zeros((T if use_atomic else n_pairs, latent), dtype=torch.float32, device=dev)
+            _mxfp8_moe_fc2_pair_gemv_kernel[(n_pairs, triton.cdiv(latent, bn2))](
+                inter,
+                expert_ids,
+                down_weight,
+                down_scale,
+                out_buf,
+                ep_start,
+                num_local,
+                latent,
+                inter_dim,
+                inter.stride(0),
+                down_weight.stride(0),
+                down_weight.stride(1),
+                down_scale.stride(0),
+                down_scale.stride(1),
+                out_buf.stride(0),
+                TOPK=topk,
+                ATOMIC_FINALIZE=use_atomic,
+                USE_128=use_128,
+                BLOCK_N=bn2,
+                BLOCK_K=bk,
+                num_warps=4,
+                num_stages=2,
+            )
+            return out_buf if use_atomic else out_buf.view(T, topk, latent).sum(1)
+
+    # Wave 7/8d/14/15c DeepGEMM SM90 grouped FP8 MoE fast path when weights are 128x128 aligned.
+    # Always route to sync-free masked DeepGEMM while CUDA-graph capturing (e.g. DEP8 MBS=64 -> T=1536).
+    if use_128 and use_atomic and force_mode is None and inter_dim % 128 == 0 and latent % 128 == 0:
+        if 32 <= T <= 512 or (T > 512 and torch.cuda.is_current_stream_capturing()):
+            from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_masked_sm90
+
+            return deepgemm_moe_masked_sm90(
+                x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp, num_experts=e_tot
+            )
+        if T > 512:
+            from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_contiguous_sm90
+
+            return deepgemm_moe_contiguous_sm90(
+                x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp
+            )
 
     avg_per_e = n_pairs / max(num_local, 1)
     use_w8a8 = (
