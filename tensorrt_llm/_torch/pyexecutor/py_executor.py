@@ -11641,6 +11641,8 @@ class PyExecutor:
         ])
 
         if self.attention_dp_enable_balance:
+            if getattr(self, "_adp_prefill_cadence", 0) > 1:
+                return context_requests
             # wait for all ranks have context requests
             if all_ranks_have_free_ctx_slots and all_ranks_have_ctx_requests:
                 self.adp_ctx_waiting_iters_count = 0
@@ -12024,10 +12026,103 @@ class PyExecutor:
         batcher = self.ctx_decoder_batcher
         if batcher is not None:
             batcher.before_schedule(scheduling_requests, self.inflight_req_ids)
+        dp_bal_mode = getattr(self, "_adp_prefill_balance_mode", None)
+        if dp_bal_mode is None:
+            dp_bal_mode = os.environ.get("TLLM_ADP_PREFILL_BALANCE", "").strip().lower()
+            self._adp_prefill_balance_mode = dp_bal_mode
+            self._adp_prefill_min_tokens = int(
+                os.environ.get("TLLM_ADP_PREFILL_MIN_TOKENS", "2048")
+            )
+            self._adp_prefill_cap_min_gen = int(
+                os.environ.get("TLLM_ADP_PREFILL_CAP_MIN_GEN", "8")
+            )
+            self._adp_prefill_cadence = int(os.environ.get("TLLM_ADP_PREFILL_CADENCE", "0"))
+            self._adp_cadence_min_gen = int(
+                os.environ.get("TLLM_ADP_PREFILL_CADENCE_MIN_GEN", "16")
+            )
+            self._adp_cadence_step = 0
+        inner_sched = getattr(self.scheduler, "scheduler", self.scheduler)
+        saved_max_num_tokens = None
+        use_dp_sync = (
+            (dp_bal_mode in ("mean", "median") or self._adp_prefill_cadence > 1)
+            and self.enable_attention_dp
+            and self.attention_dp_enable_balance
+            and getattr(inner_sched, "max_num_tokens", None) is not None
+            and getattr(inner_sched, "chunking_enabled", False)
+        )
+        if use_dp_sync:
+            step_toks = 1 + max(self.max_total_draft_tokens, 0)
+            pending_prefill = 0
+            gen_tokens_est = 0
+            real_gen_count = 0
+            for req in scheduling_requests:
+                if req.py_request_id in self.inflight_req_ids:
+                    continue
+                st = req.state
+                if st == LlmRequestState.CONTEXT_INIT:
+                    rem = int(req.context_remaining_length)
+                    est = getattr(req, "py_uncached_prefill_tokens", None)
+                    if req.is_first_context_chunk and isinstance(est, int) and est > 0:
+                        rem = min(rem, est)
+                    elif req.is_first_context_chunk:
+                        reus = int(getattr(req, "estimated_reusable_tokens", 0) or 0)
+                        if reus > req.context_current_position:
+                            rem = max(1, rem - (reus - req.context_current_position))
+                    pending_prefill += rem
+                elif st in (
+                    LlmRequestState.GENERATION_IN_PROGRESS,
+                    LlmRequestState.GENERATION_TO_COMPLETE,
+                ):
+                    gen_tokens_est += step_toks
+                    if not req.is_attention_dp_dummy:
+                        real_gen_count += 1
+            dp_stats = self.dist.tp_allgather_int64([pending_prefill, real_gen_count]).tolist()
+            all_pending = [row[0] for row in dp_stats]
+            min_gen = min(row[1] for row in dp_stats)
+            any_pending = any(p > 0 for p in all_pending)
+            cadence_hold = False
+            if self._adp_prefill_cadence > 1:
+                self._adp_cadence_step += 1
+                if (
+                    any_pending
+                    and min_gen >= self._adp_cadence_min_gen
+                    and (self._adp_cadence_step % self._adp_prefill_cadence) != 0
+                ):
+                    cadence_hold = True
+                    scheduling_requests = [
+                        req for req in scheduling_requests
+                        if req.state != LlmRequestState.CONTEXT_INIT
+                    ]
+            if (
+                not cadence_hold
+                and dp_bal_mode in ("mean", "median")
+                and pending_prefill > 0
+                and min_gen >= self._adp_prefill_cap_min_gen
+            ):
+                if dp_bal_mode == "median":
+                    sp = sorted(all_pending)
+                    mid = len(sp) // 2
+                    target = (sp[mid - 1] + sp[mid]) // 2 if len(sp) % 2 == 0 else sp[mid]
+                else:
+                    target = sum(all_pending) // len(all_pending)
+                unit = max(
+                    int(getattr(inner_sched, "chunk_unit_size", 0) or 0),
+                    int(getattr(inner_sched, "tokens_per_block", 32) or 32),
+                    32,
+                )
+                prefill_cap = max(self._adp_prefill_min_tokens, target)
+                prefill_cap = ((prefill_cap + unit - 1) // unit) * unit
+                base_mnt = int(inner_sched.max_num_tokens)
+                dyn_mnt = min(base_mnt, max(gen_tokens_est + unit, gen_tokens_est + prefill_cap))
+                if dyn_mnt < base_mnt:
+                    saved_max_num_tokens = inner_sched.max_num_tokens
+                    inner_sched.max_num_tokens = dyn_mnt
         try:
             scheduler_output = self.scheduler.schedule_request(
                 scheduling_requests, self.inflight_req_ids)
         finally:
+            if saved_max_num_tokens is not None:
+                inner_sched.max_num_tokens = saved_max_num_tokens
             if batcher is not None:
                 batcher.after_schedule()
         # Requests whose KV pages a failed remote cache level took with it, unable to recompute them here; a

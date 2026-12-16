@@ -305,6 +305,30 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         if compute_capability == (9, 0):
             if layout not in _SM90_QUANTIZED_LAYOUTS:
                 raise NoTarget(f"Unsupported MXFP8 text decoder mapping: {layout}.")
+            use_hopper_target = (
+                not getattr(llm_args, "enable_batch_invariant", False)
+                and not getattr(model_config, "batch_invariant", False)
+                and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
+                and model_config.lora_config is None
+                and os.getenv("TLLM_SHORTCUT_SM90_DEFAULT", "0") != "1"
+            )
+            if use_hopper_target:
+                from .mxfp8__sm_90__hopper.weights import plan_weights as plan_hopper_weights
+
+                try:
+                    plan_hopper_weights(model_config)
+                except ValueError as error:
+                    raise NoTarget(str(error)) from error
+                if media:
+                    from .mxfp8__sm_90__hopper.multimodal import (
+                        ShortcutMxfp8Sm90HopperForConditionalGeneration,
+                    )
+
+                    return ShortcutMxfp8Sm90HopperForConditionalGeneration
+                from .mxfp8__sm_90__hopper.modeling import ShortcutMxfp8Sm90HopperForCausalLM
+
+                return ShortcutMxfp8Sm90HopperForCausalLM
+
             from .mxfp8__sm_90__default.weights import plan_weights
 
             try:

@@ -214,6 +214,20 @@ def _st_bf16(addr: Int64, val: Float32, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _st_f32(addr: Int64, val: Float32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        res=None,
+        operands_=[Int64(addr).ir_value(loc=loc, ip=ip), Float32(val).ir_value(loc=loc, ip=ip)],
+        asm_string="st.global.f32 [$0], $1;",
+        constraints="l,f",
+        has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _f32_round_bf16(val: Float32, *, loc=None, ip=None) -> Float32:
     return Float32(
         llvm.inline_asm(
@@ -813,12 +827,13 @@ class Mxfp8MoePair128Fc2Sm90Kernel:
 class Bf16KSplitGemvSm90Kernel:
     """In-CTA K-split CuTe LDG.E.128 BF16 GEMV (zero splitKreduce, 1.04-1.25x vs cuBLAS on M=1..3)."""
 
-    def __init__(self, m_static: int, k_dim: int, split_k: int = 4):
+    def __init__(self, m_static: int, k_dim: int, split_k: int = 4, out_f32: bool = False):
         assert 1 <= m_static <= 3
         assert split_k in (2, 4, 8)
         self.m_static = m_static
         self.k_dim = k_dim
         self.split_k = split_k
+        self.out_f32 = out_f32
         self.threads = split_k * 32
 
     @cute.jit
@@ -905,17 +920,30 @@ class Bf16KSplitGemvSm90Kernel:
                     if cutlass.const_expr(self.m_static >= 3):
                         t02 = t02 + s_red[w, 4]
                         t12 = t12 + s_red[w, 5]
-                _st_bf16(out_addr + n0_64 * Int64(2), t00)
-                if has_n1:
-                    _st_bf16(out_addr + n1_64 * Int64(2), t10)
-                if cutlass.const_expr(self.m_static >= 2):
-                    _st_bf16(out_addr + out_sb + n0_64 * Int64(2), t01)
+                if cutlass.const_expr(self.out_f32):
+                    _st_f32(out_addr + n0_64 * Int64(4), t00)
                     if has_n1:
-                        _st_bf16(out_addr + out_sb + n1_64 * Int64(2), t11)
-                if cutlass.const_expr(self.m_static >= 3):
-                    _st_bf16(out_addr + out_sb * Int64(2) + n0_64 * Int64(2), t02)
+                        _st_f32(out_addr + n1_64 * Int64(4), t10)
+                    if cutlass.const_expr(self.m_static >= 2):
+                        _st_f32(out_addr + out_sb + n0_64 * Int64(4), t01)
+                        if has_n1:
+                            _st_f32(out_addr + out_sb + n1_64 * Int64(4), t11)
+                    if cutlass.const_expr(self.m_static >= 3):
+                        _st_f32(out_addr + out_sb * Int64(2) + n0_64 * Int64(4), t02)
+                        if has_n1:
+                            _st_f32(out_addr + out_sb * Int64(2) + n1_64 * Int64(4), t12)
+                else:
+                    _st_bf16(out_addr + n0_64 * Int64(2), t00)
                     if has_n1:
-                        _st_bf16(out_addr + out_sb * Int64(2) + n1_64 * Int64(2), t12)
+                        _st_bf16(out_addr + n1_64 * Int64(2), t10)
+                    if cutlass.const_expr(self.m_static >= 2):
+                        _st_bf16(out_addr + out_sb + n0_64 * Int64(2), t01)
+                        if has_n1:
+                            _st_bf16(out_addr + out_sb + n1_64 * Int64(2), t11)
+                    if cutlass.const_expr(self.m_static >= 3):
+                        _st_bf16(out_addr + out_sb * Int64(2) + n0_64 * Int64(2), t02)
+                        if has_n1:
+                            _st_bf16(out_addr + out_sb * Int64(2) + n1_64 * Int64(2), t12)
 
 
 class Bf16DenseGemvSm90Kernel:
@@ -1047,8 +1075,8 @@ def _compile_bf16_dense(m_static: int, k_dim: int, warps_per_cta: int = 1):
 
 
 @functools.lru_cache(maxsize=64)
-def _compile_bf16_ksplit(m_static: int, k_dim: int, split_k: int = 4):
-    ker = Bf16KSplitGemvSm90Kernel(m_static, k_dim, split_k)
+def _compile_bf16_ksplit(m_static: int, k_dim: int, split_k: int = 4, out_f32: bool = False):
+    ker = Bf16KSplitGemvSm90Kernel(m_static, k_dim, split_k, out_f32=out_f32)
     _set_prefix(ker, Bf16KSplitGemvSm90Kernel)
     from cuda.bindings import driver as _drv
     return cute.compile(
@@ -1105,6 +1133,7 @@ def warmup_cute_dense_gemv_sm90(
     moe_clamp: float = 7.0,
     bf16_shapes: tuple[tuple[int, int], ...] = (),
     use_128_dense: bool = False,
+    router_f32_shapes: tuple[tuple[int, int], ...] = (),
 ) -> None:
     """Pre-compile CuTe DSL LDG.E.128 Dense, K-Split BF16 & 4-Row Pair-Grid MoE kernels during startup."""
     for k in k_dims:
@@ -1121,6 +1150,10 @@ def warmup_cute_dense_gemv_sm90(
                     _compile_bf16_dense(m, k, 1 if m == 1 else 2)
                 else:
                     _compile_bf16_ksplit(m, k, _pick_bf16_split_k(m, n, k))
+    for n, k in router_f32_shapes:
+        if k >= 2048 and k % 128 == 0:
+            for m in (1, 2, 3):
+                _compile_bf16_ksplit(m, k, _pick_bf16_split_k(m, n, k), out_f32=True)
     if moe_latent % 512 == 0 and moe_inter % 512 == 0:
         _compile_moe_fc1_128(moe_latent, moe_topk, float(moe_clamp), 4)
         _compile_moe_fc2_128(moe_inter, moe_topk, 4)
@@ -1176,6 +1209,30 @@ def mxfp8_cute_dense_gemv_sm90(
         Int64(weight.stride(0)),
         Int64(weight_scale.stride(0)),
         Int64(out.stride(0) * 2),
+        stream,
+    )
+    return out
+
+
+def bf16_cute_dense_gemv_f32_sm90(
+    x: torch.Tensor, weight_nk: torch.Tensor
+) -> torch.Tensor:
+    """In-CTA K-split CuTe LDG.E.128 BF16 GEMV writing exact FP32 logits (for MoE router M=1..3)."""
+    M, K = x.shape
+    N = weight_nk.shape[0]
+    assert 1 <= M <= 3 and K % 128 == 0 and x.dtype == torch.bfloat16
+    out = torch.empty((M, N), dtype=torch.float32, device=x.device)
+    fn = _compile_bf16_ksplit(M, K, _pick_bf16_split_k(M, N, K), out_f32=True)
+    from cuda.bindings import driver as _drv
+    stream = _drv.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
+    fn(
+        Int64(x.data_ptr()),
+        Int64(weight_nk.data_ptr()),
+        Int64(out.data_ptr()),
+        Int32(N),
+        Int64(x.stride(0) * 2),
+        Int64(weight_nk.stride(0) * 2),
+        Int64(out.stride(0) * 4),
         stream,
     )
     return out

@@ -11,8 +11,12 @@ import torch
 from torch.nn import functional as F
 
 from .attention_metadata import attention_step_args
-from .decoder import rms_norm
+from .decoder import _USE_SM90_FUSE_TP_WR, rms_norm
 from .ops.clamped_relu2_triton import mtp_embed_eh_norm_sm90
+from .ops.moe.dep_lamport_sm90 import (
+    tp_lamport_ar_add_rmsnorm_sm90,
+    tp_lamport_ar_rmsnorm_sm90,
+)
 
 
 class DraftLayer:
@@ -85,18 +89,121 @@ class DraftLayer:
             )
 
         layer = core.num_layers
-        x = x + core.attention(
-            local_layer,
-            weights,
-            core._norm(x, weights["norm_in"]),
-            step,
-            md,
-            core.tp_reduce,
-            plan,
-            layer,
+        n_rows = x.shape[0]
+        fuse_tp = (
+            _USE_SM90_FUSE_TP_WR
+            and core._tp_lam is not None
+            and not core.attn_dp
+            and core.tp_size > 1
+            and not core.batch_invariant
+            and not core.deterministic_allreduce
+            and 0 < n_rows <= 96
+            and core._tp_lam.fits(n_rows * (core.hidden // 2))
         )
-        # Both expert paths consume the post-attention state of this ordinary residual block.
-        moe_input = core._norm(x, weights["pre_moe_norm"])
+        if fuse_tp:
+            attn_loc = core.attention(
+                local_layer,
+                weights,
+                core._norm(x, weights["norm_in"]),
+                step,
+                md,
+                core._identity_reduce,
+                plan,
+                layer,
+            )
+            fused_a = tp_lamport_ar_add_rmsnorm_sm90(
+                attn_loc, x, weights["pre_moe_norm"], core.eps, core._tp_lam, store_x=True
+            )
+            if fused_a is not None:
+                x, moe_input = fused_a
+            else:
+                x = x + core.tp_reduce(attn_loc)
+                moe_input = core._norm(x, weights["pre_moe_norm"])
+        else:
+            x = x + core.attention(
+                local_layer,
+                weights,
+                core._norm(x, weights["norm_in"]),
+                step,
+                md,
+                core.tp_reduce,
+                plan,
+                layer,
+            )
+            # Both expert paths consume the post-attention state of this ordinary residual block.
+            moe_input = core._norm(x, weights["pre_moe_norm"])
+
+        moe_stream = getattr(core, "_moe_stream", None)
+        ev_fork = getattr(core, "_mtp_fork_ev", None)
+        ev_join = getattr(core, "_mtp_join_ev", None)
+        dep_ovl = (
+            moe_stream is not None
+            and ev_fork is not None
+            and core.attn_dp
+            and core._dep_lam is not None
+            and (
+                (sizes is None and core._dep_lam.fits_rows(n_rows))
+                or (sizes is not None and core._dep_lam.fits_ragged(sizes))
+            )
+        )
+        tp_ovl = moe_stream is not None and ev_fork is not None and not core.attn_dp
+        if dep_ovl:
+            main_stream = torch.cuda.current_stream(x.device)
+            ev_fork.record(main_stream)
+            moe_stream.wait_event(ev_fork)
+            with torch.cuda.stream(moe_stream):
+                routed = core._moe_routed_dep_lamport(
+                    weights, moe_input, sizes=sizes, overlapped=True
+                )
+                ev_join.record(moe_stream)
+            shared = core._mlp(moe_input, weights["shared_up"], weights["shared_down"], core.tp_reduce)
+            main_stream.wait_event(ev_join)
+            routed.record_stream(main_stream)
+            x = x + (routed + shared)
+            return core._norm(x, weights["final_norm"])
+        if tp_ovl:
+            main_stream = torch.cuda.current_stream(x.device)
+            ev_fork.record(main_stream)
+            moe_stream.wait_event(ev_fork)
+            with torch.cuda.stream(moe_stream):
+                mixed_local = core._moe_routed_tp_local(weights, moe_input)
+                ev_join.record(moe_stream)
+            shared_loc = core._mlp(
+                moe_input,
+                weights["shared_up"],
+                weights["shared_down"],
+                core._identity_reduce if fuse_tp else core.tp_reduce,
+            )
+            main_stream.wait_event(ev_join)
+            mixed_local.record_stream(main_stream)
+            if (
+                core._tp_lam is not None
+                and not core.batch_invariant
+                and mixed_local.dtype == torch.float32
+                and 0 < mixed_local.shape[0] <= 64
+                and core._tp_lam.fits(mixed_local.numel())
+            ):
+                normed = tp_lamport_ar_rmsnorm_sm90(
+                    mixed_local, weights["fc2_norm"], core.eps, core._tp_lam
+                )
+            else:
+                normed = core._norm(core.tp_reduce(mixed_local), weights["fc2_norm"])
+            routed = core.mm(normed, weights["fc2_latent"])
+            if fuse_tp:
+                fused_m = tp_lamport_ar_add_rmsnorm_sm90(
+                    shared_loc,
+                    x,
+                    weights["final_norm"],
+                    core.eps,
+                    core._tp_lam,
+                    add_replicated=routed,
+                    store_x=False,
+                )
+                if fused_m is not None:
+                    return fused_m[1]
+                shared_loc = core.tp_reduce(shared_loc)
+            x = x + (routed + shared_loc)
+            return core._norm(x, weights["final_norm"])
         x = x + core.moe(weights, moe_input, moe_input, sizes, core.tp_reduce)
         return core._norm(x, weights["final_norm"])
 

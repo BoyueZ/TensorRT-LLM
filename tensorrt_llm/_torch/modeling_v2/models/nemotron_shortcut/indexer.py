@@ -28,6 +28,7 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.qsa_
 from tensorrt_llm._utils import maybe_pin_memory
 
 from .attention_metadata import generation_width
+from .ops.attention.index_fp8_sm90 import index_key_store_fp8_sm90, index_scores_fp8_sm90
 from .ops.attention.index_key_store import index_key_store
 from .ops.attention.index_pool_rows import index_pool_rows
 from .ops.attention.index_scores import index_scores
@@ -42,9 +43,10 @@ _PREFILL_ROWS = 64
 _DECODE_ROWS = 16
 _SCORE_COLS = 64
 _PREFILL_SCORE_BYTES = 1 << 30
-_DECODE_SCORE_BYTES = 1 << 30
+_DECODE_SCORE_BYTES = 1400 * (1 << 20)
 _SM90_BF16_UNION_PREFILL = os.environ.get("TLLM_SHORTCUT_SM90_BF16_UNION_PREFILL", "1") != "0"
 _SM90_BF16_UNION_MTP_DECODE = os.environ.get("TLLM_SHORTCUT_SM90_BF16_UNION_MTP_DECODE", "0") == "1"
+_SM90_FP8_INDEX_KEY = os.environ.get("TLLM_SHORTCUT_SM90_FP8_INDEX_KEY", "0") == "1"
 
 
 def _union_splits(num_tiles: int, num_sms: int, max_splits: int = 8) -> int:
@@ -207,6 +209,16 @@ class IndexPlan:
 
     def store(self, layer: int, keys: torch.Tensor) -> None:
         """Store this layer's [tokens, index_dim] keys, including those from dense steps."""
+        if _SM90_FP8_INDEX_KEY and not self.batch_invariant:
+            index_key_store_fp8_sm90(
+                keys,
+                self.layout.views[layer],
+                self.offsets[:, 0],
+                self.layout.slot_scale,
+                self.requests,
+                self.positions,
+            )
+            return
         index_key_store(
             keys,
             self.layout.views[layer],
@@ -259,19 +271,40 @@ class IndexPlan:
                 logits = self._step_logits[: work.end - work.start, : work.width]
             else:
                 logits = self.buffers.logits[: work.end - work.start]
-            index_scores(
-                q[rows],
-                self.layout.views[layer],
-                self.offsets[:, 0],
-                self.layout.slot_scale,
-                self.requests[rows],
-                self.lengths[rows],
-                work.tile_starts,
-                work.tile_sizes,
-                logits,
-                work.splits,
-                work.block_m,
-            )
+            if _SM90_FP8_INDEX_KEY and not self.batch_invariant:
+                dec_r = (
+                    self.verify_width
+                    if (self.buffers is not None and 1 <= self.verify_width <= 4)
+                    else 0
+                )
+                index_scores_fp8_sm90(
+                    q[rows],
+                    self.layout.views[layer],
+                    self.offsets[:, 0],
+                    self.layout.slot_scale,
+                    self.requests[rows],
+                    self.lengths[rows],
+                    work.tile_starts,
+                    work.tile_sizes,
+                    logits,
+                    work.splits,
+                    work.block_m,
+                    decode_max_rows=dec_r,
+                )
+            else:
+                index_scores(
+                    q[rows],
+                    self.layout.views[layer],
+                    self.offsets[:, 0],
+                    self.layout.slot_scale,
+                    self.requests[rows],
+                    self.lengths[rows],
+                    work.tile_starts,
+                    work.tile_sizes,
+                    logits,
+                    work.splits,
+                    work.block_m,
+                )
             index_topk_rows(logits, self.lengths[rows], indices[rows], sort=need_sort)
             if out is not None:
                 index_pool_rows(
@@ -375,19 +408,34 @@ class IndexPlan:
             nt = work.attn_starts.numel()
             words = triton.cdiv(work.width, 32)
             logits = self._step_logits[:nr, : work.width]
-            index_scores(
-                index_q[rows],
-                self.layout.views[layer],
-                self.offsets[:, 0],
-                self.layout.slot_scale,
-                self.requests[rows],
-                self.lengths[rows],
-                work.tile_starts,
-                work.tile_sizes,
-                logits,
-                work.splits,
-                work.block_m,
-            )
+            if _SM90_FP8_INDEX_KEY and not self.batch_invariant:
+                index_scores_fp8_sm90(
+                    index_q[rows],
+                    self.layout.views[layer],
+                    self.offsets[:, 0],
+                    self.layout.slot_scale,
+                    self.requests[rows],
+                    self.lengths[rows],
+                    work.tile_starts,
+                    work.tile_sizes,
+                    logits,
+                    work.splits,
+                    work.block_m,
+                )
+            else:
+                index_scores(
+                    index_q[rows],
+                    self.layout.views[layer],
+                    self.offsets[:, 0],
+                    self.layout.slot_scale,
+                    self.requests[rows],
+                    self.lengths[rows],
+                    work.tile_starts,
+                    work.tile_sizes,
+                    logits,
+                    work.splits,
+                    work.block_m,
+                )
             index_topk_rows(logits, self.lengths[rows], indices[rows], sort=False)
             bits = self._step_bits[:nr, :words]
             scratch = self._step_scratch[:nt, : 2 * words]
@@ -718,7 +766,11 @@ class IndexState:
         """Partition contiguous rows of each request without exceeding the score-buffer budget."""
         # Use the decode block_m under batch_invariant so mixed steps and pure decode steps
         # compile and run the exact same index_scores MMA tile shape.
-        tile_rows = _DECODE_ROWS if self.batch_invariant else _PREFILL_ROWS
+        tile_rows = (
+            _DECODE_ROWS
+            if self.batch_invariant
+            else (128 if _SM90_FP8_INDEX_KEY else _PREFILL_ROWS)
+        )
         tiles = []
         offset = 0
         for length in seq_lens:
@@ -742,7 +794,8 @@ class IndexState:
                     dtype=torch.int32,
                 )
             ).to(device, non_blocking=True)
-            splits = min(triton.cdiv(2 * self.num_sms, len(group)), triton.cdiv(width, _SCORE_COLS))
+            target_mult = 26 if width >= 65536 else 2
+            splits = min(triton.cdiv(target_mult * self.num_sms, len(group)), triton.cdiv(width, _SCORE_COLS))
             attn_starts = attn_sizes = None
             attn_splits = 1
             if use_union:

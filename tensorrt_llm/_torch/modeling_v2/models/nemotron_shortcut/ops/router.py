@@ -221,6 +221,19 @@ def fused_router(x, router, bias, topk: int, scale: float):
     ):
         return None
     x = x.contiguous()
+    if (
+        1 <= rows <= 3
+        and hidden >= 2048
+        and hidden % 128 == 0
+        and torch.cuda.get_device_capability(x.device)[0] == 9
+    ):
+        try:
+            from .gemm.mxfp8_cute_sm90 import bf16_cute_dense_gemv_f32_sm90
+
+            logits = bf16_cute_dense_gemv_f32_sm90(x.contiguous(), w).unsqueeze(0)
+            return select_experts(logits, bias, topk, scale)
+        except Exception:
+            pass
     if rows <= MAX_GEMV_ROWS:
         part = router_partials(x, w)
     else:

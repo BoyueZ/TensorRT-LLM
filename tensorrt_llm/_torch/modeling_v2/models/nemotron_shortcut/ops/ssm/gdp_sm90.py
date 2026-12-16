@@ -339,7 +339,7 @@ def gdp_decode_strided(
     decodes = slots.numel()
     _, m, h, dk = k.shape
     dv = v.shape[-1]
-    block_v = 8
+    block_v = 16 if decodes * h >= 64 else 8
     _decode_update_strided_kernel[(decodes, h, triton.cdiv(dv, block_v))](
         q,
         k,
@@ -458,30 +458,59 @@ def _pack_gdp_for_fla_kernel(
     M: tl.constexpr,
     DK: tl.constexpr,
     DV: tl.constexpr,
+    BLOCK_T: tl.constexpr,
 ):
-    """Pack token t into M virtual tokens [t*M .. t*M + M - 1] with fused Q/K L2-norm."""
-    t = tl.program_id(0).to(tl.int64)
+    """Pack BLOCK_T tokens per CTA into M virtual tokens [t*M .. t*M + M - 1] with fused Q/K L2-norm."""
+    t0 = tl.program_id(0).to(tl.int64) * BLOCK_T
     h = tl.program_id(1)
     k_offs = tl.arange(0, DK)
     v_offs = tl.arange(0, DV)
     zero_k = tl.zeros((DK,), dtype=tl.bfloat16)
 
-    q_val = tl.load(q_in_ptr + t * q_stride_t + h * DK + k_offs).to(tl.float32)
-    q_norm = (q_val * tl.rsqrt(tl.sum(q_val * q_val, axis=0) + 1e-6)).to(tl.bfloat16)
-    ld_val = tl.load(ld_in_ptr + t * ld_stride_t + h).to(tl.float32)
+    for dt in tl.static_range(0, BLOCK_T):
+        t = t0 + dt
+        if t < T:
+            q_val = tl.load(q_in_ptr + t * q_stride_t + h * DK + k_offs).to(tl.float32)
+            q_norm = (q_val * tl.rsqrt(tl.sum(q_val * q_val, axis=0) + 1e-6)).to(tl.bfloat16)
+            ld_val = tl.load(ld_in_ptr + t * ld_stride_t + h).to(tl.float32)
 
-    for j in tl.static_range(0, M):
-        vt = t * M + j
-        vh = vt * H + h
-        tl.store(q_out_ptr + vh * DK + k_offs, q_norm if j == M - 1 else zero_k)
-        tl.store(g_out_ptr + vh, ld_val if j == 0 else 0.0)
-        k_val = tl.load(k_in_ptr + t * k_stride_t + (j * H + h) * DK + k_offs).to(tl.float32)
-        k_norm = (k_val * tl.rsqrt(tl.sum(k_val * k_val, axis=0) + 1e-6)).to(tl.bfloat16)
-        v_val = tl.load(v_in_ptr + t * v_stride_t + (j * H + h) * DV + v_offs)
-        b_val = tl.load(beta_in_ptr + t * b_stride_t + j * H + h).to(tl.float32)
-        tl.store(k_out_ptr + vh * DK + k_offs, k_norm)
-        tl.store(v_out_ptr + vh * DV + v_offs, v_val)
-        tl.store(b_out_ptr + vh, b_val)
+            for j in tl.static_range(0, M):
+                vt = t * M + j
+                vh = vt * H + h
+                tl.store(q_out_ptr + vh * DK + k_offs, q_norm if j == M - 1 else zero_k)
+                tl.store(g_out_ptr + vh, ld_val if j == 0 else 0.0)
+                k_val = tl.load(
+                    k_in_ptr + t * k_stride_t + (j * H + h) * DK + k_offs
+                ).to(tl.float32)
+                k_norm = (k_val * tl.rsqrt(tl.sum(k_val * k_val, axis=0) + 1e-6)).to(tl.bfloat16)
+                v_val = tl.load(v_in_ptr + t * v_stride_t + (j * H + h) * DV + v_offs)
+                b_val = tl.load(beta_in_ptr + t * b_stride_t + j * H + h).to(tl.float32)
+                tl.store(k_out_ptr + vh * DK + k_offs, k_norm)
+                tl.store(v_out_ptr + vh * DV + v_offs, v_val)
+                tl.store(b_out_ptr + vh, b_val)
+
+
+@triton.jit
+def _extract_last_m_kernel(
+    src_ptr,
+    dst_ptr,
+    T,
+    H: tl.constexpr,
+    M: tl.constexpr,
+    DV: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """Extract virtual token j = M - 1 for each token t directly into destination [T, H, DV]."""
+    t0 = tl.program_id(0).to(tl.int64) * BLOCK_T
+    h = tl.program_id(1)
+    v_offs = tl.arange(0, DV)
+    for dt in tl.static_range(0, BLOCK_T):
+        t = t0 + dt
+        if t < T:
+            src_vh = (t * M + (M - 1)) * H + h
+            dst_th = t * H + h
+            val = tl.load(src_ptr + src_vh * DV + v_offs)
+            tl.store(dst_ptr + dst_th * DV + v_offs, val)
 
 
 def warm_chunked_gdp_sm90(
@@ -548,6 +577,7 @@ def chunked_gdp_prefill_sm90(
     long_bounds: torch.Tensor,
     longest_context: int,
     virt_bounds: torch.Tensor | None = None,
+    out_buf: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Run Hopper SM90 Tensor-Core chunked GDP prefill via vendored FLA chunk_gated_delta_rule."""
     if _FLA_STATE["disabled"]:
@@ -576,7 +606,8 @@ def chunked_gdp_prefill_sm90(
     g_pack = torch.empty((1, VT, H), dtype=torch.float32, device=dev)
     b_pack = torch.empty((1, VT, H), dtype=torch.float32, device=dev)
 
-    _pack_gdp_for_fla_kernel[(T, H)](
+    block_t = 4 if T >= 256 else 1
+    _pack_gdp_for_fla_kernel[(triton.cdiv(T, block_t), H)](
         q,
         k,
         v,
@@ -597,6 +628,7 @@ def chunked_gdp_prefill_sm90(
         M=M,
         DK=DK,
         DV=DV,
+        BLOCK_T=block_t,
         num_warps=4,
     )
 
@@ -621,4 +653,16 @@ def chunked_gdp_prefill_sm90(
         _FLA_STATE["disabled"] = True
         logger.warning(f"Nemotron Shortcut SM90 FLA chunked GDP prefill disabled: {err}")
         return None
+    if out_buf is not None and out_buf.is_contiguous() and out_buf.dtype == o_pack.dtype:
+        _extract_last_m_kernel[(triton.cdiv(T, block_t), H)](
+            o_pack,
+            out_buf,
+            T,
+            H=H,
+            M=M,
+            DV=DV,
+            BLOCK_T=block_t,
+            num_warps=4,
+        )
+        return out_buf
     return o_pack.squeeze(0).view(T, M, H, DV)[:, -1].contiguous()

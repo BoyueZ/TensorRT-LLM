@@ -16,6 +16,7 @@ from .ops.gdp_norm import gated_rmsnorm, supports_gated_rmsnorm
 from .ops.gdp_recurrent import ordered_prefill, supports_ordered_prefill
 from .ops.ssm.causal_conv import causal_conv_prefill, causal_conv_update
 from .ops.ssm.gdp import gdp_decode, gdp_recurrent
+from .ops.ssm.gdp_conv_prefill_sm90 import fast_causal_conv1d_fwd_sm90
 from .ops.ssm.gdp_sm90 import (
     chunked_gdp_prefill_sm90,
     fused_decay_beta,
@@ -153,16 +154,37 @@ def gdp_mixer(
     if contexts:
         offsets = step.bounds
         resumed = step.resumed
-        convolved = torch.empty_like(raw[:ctx_tokens], memory_format=torch.contiguous_format)
-        causal_conv_prefill(
-            raw[:ctx_tokens].T,
+        raw_ctx = raw[:ctx_tokens]
+        conv_buf = getattr(core, "_gdp_conv_scratch", None)
+        if (
+            conv_buf is None
+            or conv_buf.device != raw_ctx.device
+            or conv_buf.dtype != raw_ctx.dtype
+            or conv_buf.shape[1] != raw_ctx.shape[1]
+            or conv_buf.shape[0] < ctx_tokens
+        ):
+            conv_buf = torch.empty_like(raw_ctx, memory_format=torch.contiguous_format)
+            core._gdp_conv_scratch = conv_buf
+        convolved = conv_buf[:ctx_tokens]
+        if core.batch_invariant or not fast_causal_conv1d_fwd_sm90(
+            raw_ctx,
             layer["gdp_conv"],
             cache.conv,
             offsets,
             slots[:contexts],
             resumed,
-            convolved.T,
-        )
+            convolved,
+            step.longest_context,
+        ):
+            causal_conv_prefill(
+                raw_ctx.T,
+                layer["gdp_conv"],
+                cache.conv,
+                offsets,
+                slots[:contexts],
+                resumed,
+                convolved.T,
+            )
     if decodes:
         tail = raw[ctx_tokens:]
         if tokens_per_decode > 1:
@@ -230,6 +252,7 @@ def gdp_mixer(
                 step.long_bounds,
                 step.longest_context,
                 virt_bounds=step.virt_bounds,
+                out_buf=out[:ctx_tokens] if out is not None else None,
             )
         if prefilled is None:
             ctx_args = (qc, kc, vc, log_decay[:ctx_tokens], beta[:ctx_tokens], cache.temporal)
@@ -243,7 +266,7 @@ def gdp_mixer(
                 )
         if out is None:
             out = prefilled
-        else:
+        elif prefilled.data_ptr() != out[:ctx_tokens].data_ptr():
             out[:ctx_tokens] = prefilled
 
     if decodes:

@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Hopper (SM90) dedicated MXFP8 projection and routed-expert operators."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+from ..ops.gemm.mxfp8_sm90 import mxfp8_sm90_mm
+from ..ops.gemm.mxfp8_sm90_moe import mxfp8_sm90_fused_experts
+
+__all__ = ["Mxfp8HopperProjection", "grouped_mxfp8_hopper_experts"]
+
+
+@dataclass
+class Mxfp8HopperProjection:
+    """Hopper-native 128x128-aligned E4M3 weights + FP32 scales executed via CuTe/DeepGEMM SM90."""
+
+    weight: torch.Tensor
+    block_scales: torch.Tensor
+    out_features: int
+
+    def apply(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x.new_empty((0, self.out_features))
+        return mxfp8_sm90_mm(x, self.weight, self.block_scales, out_features=self.out_features)
+
+
+def grouped_mxfp8_hopper_experts(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    up: Mxfp8HopperProjection,
+    down: Mxfp8HopperProjection,
+    ep_rank: int,
+    clamp: float,
+) -> torch.Tensor:
+    """Run Hopper-native CuTe Pair128 / DeepGEMM zero-sync routed experts."""
+    return mxfp8_sm90_fused_experts(
+        x,
+        expert_ids,
+        scores,
+        up.weight,
+        up.block_scales,
+        down.weight,
+        down.block_scales,
+        ep_rank,
+        clamp,
+    )
