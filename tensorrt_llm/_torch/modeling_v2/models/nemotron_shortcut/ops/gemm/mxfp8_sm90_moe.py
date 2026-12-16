@@ -899,6 +899,21 @@ def _mxfp8_moe_fc2_w8a8_kernel(
         )
 
 
+_USE_SM90_CUTE_MOE = os.environ.get("TLLM_SHORTCUT_SM90_CUTE_MOE", "1") != "0"
+_PAIR128_INTER_SCRATCH: dict[tuple, torch.Tensor] = {}
+_CUTE_MOE_PAIR128_FN = None
+
+
+def _get_pair128_inter(dev: torch.device, n_pairs: int, inter_dim: int, dtype: torch.dtype) -> torch.Tensor:
+    key = (dev, inter_dim, dtype)
+    buf = _PAIR128_INTER_SCRATCH.get(key)
+    if buf is None or buf.shape[0] < n_pairs:
+        cap = max(n_pairs, 640)
+        buf = torch.empty((cap, inter_dim), dtype=dtype, device=dev)
+        _PAIR128_INTER_SCRATCH[key] = buf
+    return buf[:n_pairs]
+
+
 def mxfp8_sm90_fused_experts(
     x: torch.Tensor,
     expert_ids: torch.Tensor,
@@ -937,25 +952,28 @@ def mxfp8_sm90_fused_experts(
     ep_size = max(1, e_tot // num_local)
     exp_local_pairs = n_pairs / ep_size
 
-    # Pair-grid zero-binning CuTe DSL fast path when expected local expert pairs <= 64
-    # (covers T<=6 on TP, T<=24 on DEP4, T<=48 on DEP8 — 3x faster than Triton binned!)
-    if force_mode is None and exp_local_pairs <= 64 and T <= 48:
-        bufs = _get_moe_scratch(dev, n_pairs, num_local, 1, inter_dim, x.dtype, scores.dtype, use_w8a8=False)
-        inter = bufs["inter"]
+    # Pair-grid zero-binning CuTe DSL fast path: H200 Pareto winner across T=1..64 for TP4, DEP4, and DEP8.
+    if force_mode is None and T <= 64:
         if (
-            use_128
+            _USE_SM90_CUTE_MOE
+            and use_128
             and use_atomic
             and latent % 512 == 0
             and inter_dim % 512 == 0
             and x.dtype == torch.bfloat16
-            and os.environ.get("TLLM_SHORTCUT_SM90_CUTE_MOE", "1") != "0"
         ):
-            from .mxfp8_cute_sm90 import mxfp8_cute_moe_pair128_sm90
+            global _CUTE_MOE_PAIR128_FN
+            if _CUTE_MOE_PAIR128_FN is None:
+                from .mxfp8_cute_sm90 import mxfp8_cute_moe_pair128_sm90
 
-            return mxfp8_cute_moe_pair128_sm90(
+                _CUTE_MOE_PAIR128_FN = mxfp8_cute_moe_pair128_sm90
+            inter = _get_pair128_inter(dev, n_pairs, inter_dim, x.dtype)
+            return _CUTE_MOE_PAIR128_FN(
                 x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp, inter
             )
         if T <= 6 and n_pairs <= 64:
+            bufs = _get_moe_scratch(dev, n_pairs, num_local, 1, inter_dim, x.dtype, scores.dtype, use_w8a8=False)
+            inter = bufs["inter"]
             bn1, bn2 = 16, 16
             bk = 512 if (T <= 1 and latent >= 512 and inter_dim >= 512) else (256 if (latent >= 256 and inter_dim >= 256) else 128)
             _mxfp8_moe_fc1_pair_gemv_kernel[(n_pairs, triton.cdiv(inter_dim, bn1))](
@@ -1011,21 +1029,29 @@ def mxfp8_sm90_fused_experts(
             )
             return out_buf if use_atomic else out_buf.view(T, topk, latent).sum(1)
 
-    # Wave 7/8d/14/15c DeepGEMM SM90 grouped FP8 MoE fast path when weights are 128x128 aligned.
-    # Always route to sync-free masked DeepGEMM while CUDA-graph capturing (e.g. DEP8 MBS=64 -> T=1536).
+    # DeepGEMM SM90 grouped FP8 MoE fast path when weights are 128x128 aligned.
+    # Measured H200 Pareto (TP4/DEP4/DEP8):
+    #   T <= 64: Pair128; mid-T: Triton; masked window <= 512: overflow-free DG_Masked (max_m=align64(T));
+    #   512 < T <= 2048: Triton (100% CG-safe & 1.3-1.6x faster than DG_Contig); T > 2048: zero-sync DG_Contig.
     if use_128 and use_atomic and force_mode is None and inter_dim % 128 == 0 and latent % 128 == 0:
-        if 32 <= T <= 512 or (T > 512 and torch.cuda.is_current_stream_capturing()):
-            from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_masked_sm90
-
-            return deepgemm_moe_masked_sm90(
-                x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp, num_experts=e_tot
+        if T > 2048:
+            from .mxfp8_deepgemm_moe_sm90 import (
+                _supports_contig_neg1,
+                deepgemm_moe_contiguous_sm90,
             )
-        if T > 512:
-            from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_contiguous_sm90
 
-            return deepgemm_moe_contiguous_sm90(
-                x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp
-            )
+            if not torch.cuda.is_current_stream_capturing() or _supports_contig_neg1(dev):
+                return deepgemm_moe_contiguous_sm90(
+                    x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp
+                )
+        else:
+            masked_min_t = (160 if num_local >= 128 else 224) if inter_dim >= 2048 else 384
+            if masked_min_t <= T <= 512:
+                from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_masked_sm90
+
+                return deepgemm_moe_masked_sm90(
+                    x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp, num_experts=e_tot
+                )
 
     avg_per_e = n_pairs / max(num_local, 1)
     use_w8a8 = (

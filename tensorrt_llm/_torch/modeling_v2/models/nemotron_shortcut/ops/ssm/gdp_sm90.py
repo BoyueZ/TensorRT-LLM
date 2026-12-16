@@ -375,21 +375,130 @@ _FLA_STATE: dict[str, object] = {"disabled": False, "warmed": set()}
 
 
 @functools.cache
-def _fla_chunk_gdr():
+def _fla_chunk_ops():
     if os.environ.get("TRTLLM_NEMOTRON_SHORTCUT_GDP_CHUNKED_PREFILL", "1") == "0":
         return None
     try:
-        from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule
+        from tensorrt_llm._torch.modules.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+        from tensorrt_llm._torch.modules.fla.chunk_o import chunk_fwd_o
+        from tensorrt_llm._torch.modules.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
+        from tensorrt_llm._torch.modules.fla.index import prepare_chunk_indices
+        from tensorrt_llm._torch.modules.fla.solve_tril import solve_tril
+        from tensorrt_llm._torch.modules.fla.wy_fast import recompute_w_u_fwd
 
-        return chunk_gated_delta_rule
-    except ImportError:
-        try:
-            from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+        return (
+            prepare_chunk_indices,
+            chunk_scaled_dot_kkt_fwd,
+            solve_tril,
+            recompute_w_u_fwd,
+            chunk_gated_delta_rule_fwd_h,
+            chunk_fwd_o,
+        )
+    except ImportError as err:
+        logger.info(f"FLA chunked GDR stages unavailable: {err}")
+        return None
 
-            return chunk_gated_delta_rule
-        except ImportError as err:
-            logger.info(f"FLA chunk_gated_delta_rule unavailable: {err}")
-            return None
+
+@triton.jit
+def _monotonic_chunk_cumsum_sm90_kernel(
+    g_in_ptr,
+    g_out_ptr,
+    cu_seqlens_ptr,
+    chunk_indices_ptr,
+    H: tl.constexpr,
+    H_PAD: tl.constexpr,
+    BT: tl.constexpr,
+):
+    """Exact sequential per-chunk cumsum over non-positive gates, coalesced across H."""
+    pid = tl.program_id(0)
+    i_n = tl.load(chunk_indices_ptr + pid * 2).to(tl.int32)
+    i_t = tl.load(chunk_indices_ptr + pid * 2 + 1).to(tl.int32)
+    bos = tl.load(cu_seqlens_ptr + i_n).to(tl.int64)
+    eos = tl.load(cu_seqlens_ptr + i_n + 1).to(tl.int64)
+    t_start = bos + i_t.to(tl.int64) * BT
+    t_len = tl.minimum(BT, eos - t_start)
+    h_offs = tl.arange(0, H_PAD)
+    h_mask = h_offs < H
+    acc = tl.zeros((H_PAD,), dtype=tl.float32)
+    for k in range(0, t_len):
+        row = (t_start + k) * H + h_offs
+        val = tl.load(g_in_ptr + row, mask=h_mask, other=0.0).to(tl.float32)
+        acc = acc + tl.minimum(val, 0.0)
+        tl.store(g_out_ptr + row, acc, mask=h_mask)
+
+
+def _run_fla_chunked_gdr_monotonic(
+    ops,
+    q_pack: torch.Tensor,
+    k_pack: torch.Tensor,
+    v_pack: torch.Tensor,
+    g_pack: torch.Tensor,
+    b_pack: torch.Tensor,
+    scale: float,
+    pool: torch.Tensor,
+    slots: torch.Tensor,
+    cu: torch.Tensor,
+) -> torch.Tensor:
+    (
+        prepare_chunk_indices,
+        chunk_scaled_dot_kkt_fwd,
+        solve_tril,
+        recompute_w_u_fwd,
+        chunk_gated_delta_rule_fwd_h,
+        chunk_fwd_o,
+    ) = ops
+    bt = 64
+    h = g_pack.shape[-1]
+    h_pad = triton.next_power_of_2(max(h, 16))
+    chunk_indices = prepare_chunk_indices(cu, bt)
+    g_cumsum = torch.empty_like(g_pack)
+    _monotonic_chunk_cumsum_sm90_kernel[(len(chunk_indices),)](
+        g_pack,
+        g_cumsum,
+        cu,
+        chunk_indices,
+        H=h,
+        H_PAD=h_pad,
+        BT=bt,
+        num_warps=1,
+    )
+    a_mat = chunk_scaled_dot_kkt_fwd(
+        k=k_pack,
+        beta=b_pack,
+        g_cumsum=g_cumsum,
+        cu_seqlens=cu,
+        output_dtype=torch.float32,
+    )
+    a_inv = solve_tril(A=a_mat, cu_seqlens=cu, output_dtype=k_pack.dtype)
+    w_mat, u_mat = recompute_w_u_fwd(
+        k=k_pack,
+        v=v_pack,
+        beta=b_pack,
+        A=a_inv,
+        g_cumsum=g_cumsum,
+        cu_seqlens=cu,
+    )
+    h_chunks, v_new, _ = chunk_gated_delta_rule_fwd_h(
+        k=k_pack,
+        w=w_mat,
+        u=u_mat,
+        g=g_cumsum,
+        initial_state=pool,
+        initial_state_indices=slots,
+        output_final_state=False,
+        inplace_indexed_state_update=True,
+        cu_seqlens=cu,
+    )
+    o_pack = chunk_fwd_o(
+        q=q_pack,
+        k=k_pack,
+        v=v_new,
+        h=h_chunks,
+        g=g_cumsum,
+        scale=scale,
+        cu_seqlens=cu,
+    )
+    return o_pack.to(q_pack.dtype)
 
 
 @triton.jit
@@ -524,8 +633,8 @@ def warm_chunked_gdp_sm90(
     """Pre-compile and autotune vendored FLA chunked GDP kernels before serving."""
     if _FLA_STATE["disabled"]:
         return
-    fn = _fla_chunk_gdr()
-    if fn is None or dk != 128 or dv != 64:
+    ops = _fla_chunk_ops()
+    if ops is None or dk != 128 or dv != 64:
         return
     key = (device.index, h, m, dk, dv, pool_dtype)
     warmed: set = _FLA_STATE["warmed"]  # type: ignore[assignment]
@@ -542,20 +651,7 @@ def warm_chunked_gdp_sm90(
         pool = torch.zeros((2, h, dv, dk), dtype=pool_dtype, device=device)
         slots = torch.zeros((1,), dtype=torch.int32, device=device)
         cu = torch.tensor([0, vt], dtype=torch.long, device=device)
-        fn(
-            q,
-            k,
-            v,
-            g,
-            b,
-            scale=dk**-0.5,
-            initial_state=pool,
-            initial_state_indices=slots,
-            inplace_indexed_state_update=True,
-            output_final_state=False,
-            cu_seqlens=cu,
-            use_qk_l2norm_in_kernel=False,
-        )
+        _run_fla_chunked_gdr_monotonic(ops, q, k, v, g, b, dk**-0.5, pool, slots, cu)
         torch.cuda.synchronize(device)
         logger.info(
             f"Nemotron Shortcut SM90 FLA chunked GDP prefill warmed (H={h}, M={m}, pool={pool_dtype})"
@@ -579,11 +675,11 @@ def chunked_gdp_prefill_sm90(
     virt_bounds: torch.Tensor | None = None,
     out_buf: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Run Hopper SM90 Tensor-Core chunked GDP prefill via vendored FLA chunk_gated_delta_rule."""
+    """Run Hopper SM90 Tensor-Core chunked GDP prefill via vendored FLA stages with monotonic cumsum."""
     if _FLA_STATE["disabled"]:
         return None
-    fn = _fla_chunk_gdr()
-    if fn is None or longest_context < _CHUNKED_MIN_TOKENS:
+    ops = _fla_chunk_ops()
+    if ops is None or longest_context < _CHUNKED_MIN_TOKENS:
         return None
     T, H, DK = q.shape
     M = k.shape[1]
@@ -635,19 +731,8 @@ def chunked_gdp_prefill_sm90(
     _zero_fresh_states(pool, slots, resumed)
     cu = virt_bounds if virt_bounds is not None else (long_bounds * M)
     try:
-        o_pack, _ = fn(
-            q_pack,
-            k_pack,
-            v_pack,
-            g_pack,
-            b_pack,
-            scale=DK**-0.5,
-            initial_state=pool,
-            initial_state_indices=slots,
-            inplace_indexed_state_update=True,
-            output_final_state=False,
-            cu_seqlens=cu,
-            use_qk_l2norm_in_kernel=False,
+        o_pack = _run_fla_chunked_gdr_monotonic(
+            ops, q_pack, k_pack, v_pack, g_pack, b_pack, DK**-0.5, pool, slots, cu
         )
     except Exception as err:
         _FLA_STATE["disabled"] = True

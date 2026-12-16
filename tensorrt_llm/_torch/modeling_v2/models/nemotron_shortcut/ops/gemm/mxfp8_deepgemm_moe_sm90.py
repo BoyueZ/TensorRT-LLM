@@ -119,6 +119,14 @@ def _quant_x_1x128_kernel(
 # 1. Masked DeepGEMM MoE (T = 32..512 / graph capture, 100% CUDA-graph safe, zero atomic!)
 # ---------------------------------------------------------------------------
 @triton.jit
+def _masked_clamp_m_kernel(masked_m_ptr, num_local, max_m, E_PAD: tl.constexpr):
+    e = tl.arange(0, E_PAD)
+    mask = e < num_local
+    c = tl.load(masked_m_ptr + e, mask=mask, other=0)
+    tl.store(masked_m_ptr + e, tl.minimum(c, max_m), mask=mask)
+
+
+@triton.jit
 def _masked_assign_slots_kernel(
     expert_ids_ptr,
     masked_m_ptr,
@@ -318,7 +326,9 @@ def deepgemm_moe_masked_sm90(
     dev = x.device
 
     exp_m = max(1, (n_pairs + E_tot - 1) // E_tot)
-    max_m = max(64, ((exp_m * 6 + 63) // 64) * 64)
+    # Top-k experts per token are distinct, so no local expert can ever receive more than T tokens.
+    # Sizing max_m = align64(T) for T <= 512 makes slot overflow and adjacent-expert corruption impossible.
+    max_m = max(64, ((min(T, 512) + 63) // 64) * 64)
     b = _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T)
     masked_m = b["masked_m"]
     masked_m.zero_()
@@ -327,6 +337,10 @@ def deepgemm_moe_masked_sm90(
     _masked_assign_slots_kernel[(triton.cdiv(n_pairs, 256),)](
         expert_ids, masked_m, pair_e, pair_slot, n_pairs, ep_start, E_loc, max_m, BLOCK=256, num_warps=4
     )
+    if T > max_m:
+        _masked_clamp_m_kernel[(1,)](
+            masked_m, E_loc, max_m, E_PAD=triton.next_power_of_2(max(E_loc, 16)), num_warps=4
+        )
     xq, sx = b["xq"], b["sx"]
     bt = 8 if T >= 64 else 4
     _quant_x_1x128_kernel[(triton.cdiv(T, bt), latent // 128)](
@@ -470,7 +484,7 @@ def _contig_act_quant_linear_1x128_kernel(
         (CLAMP * libdevice.tanh(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32),
         0.0,
     )
-    sq = (lim * lim).to(tl.bfloat16).to(tl.float32) * sc[:, None]
+    sq = tl.where(sc[:, None] > 0.0, (lim * lim).to(tl.bfloat16).to(tl.float32) * sc[:, None], 0.0)
     amax = tl.maximum(tl.max(tl.abs(sq), axis=1), 1e-12)
     scale = amax * (1.0 / 448.0)
     q = (sq * (448.0 / amax)[:, None]).to(tl.float8e4nv)
@@ -573,12 +587,13 @@ def _deepgemm_moe_contiguous_chunk(
         counts, offsets, total_pad, E_loc, E_PAD=triton.next_power_of_2(max(E_loc, 16)), num_warps=4
     )
 
-    # Zero-sync path when DeepGEMM skips m_ind == -1: eliminates all 70+ total_pad.item() stalls/step.
-    # For very large EP splits where M_cap would exceed 2.5x expected local tokens, use exact M_pad.
+    # Zero-sync path when DeepGEMM skips m_ind == -1: eliminates all 70+ total_pad.item() stalls/step
+    # and is 100% CUDA-graph-safe with zero overflow risk for any routing skew (even 100% to 1 expert).
     e_tot = 512 if (512 % E_loc == 0 and E_loc <= 512) else E_loc
     ep_size = max(1, e_tot // E_loc)
     m_cap = ((n_pairs + min(n_pairs, E_loc) * 127 + 127) // 128) * 128
-    zero_sync = _supports_contig_neg1(dev) and ep_size <= 2 and m_cap <= 220_000
+    capturing = torch.cuda.is_current_stream_capturing()
+    zero_sync = _supports_contig_neg1(dev) and m_cap <= 220_000 and (ep_size <= 2 or capturing)
     if zero_sync:
         M_alloc = m_cap
         m_ind = torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)

@@ -603,13 +603,8 @@ class ShortcutDecoder(DecoderModel):
                             wnk = v.keywords.get("weight_nk") if isinstance(v, partial) else None
                             if isinstance(wnk, torch.Tensor) and wnk.ndim == 2 and wnk.shape[1] >= 512 and wnk.shape[1] % 128 == 0 and wnk.shape[0] >= 512:
                                 bf16_shapes.add((int(wnk.shape[0]), int(wnk.shape[1])))
-                    # Also pre-warm LMHead CuTe BF16 GEMV (N >= 16384, K = hidden) and router FP32 GEMV
+                    # Also pre-warm LMHead CuTe BF16 GEMV (N >= 16384, K = hidden)
                     bf16_shapes.add((32784, self.hidden))
-                    router_shapes = (
-                        ((int(self.num_experts), self.hidden),)
-                        if getattr(self, "num_experts", 0) > 0
-                        else ()
-                    )
                     warmup_cute_dense_gemv_sm90(
                         tuple(sorted(k_dims)),
                         moe_latent=self.latent,
@@ -618,8 +613,10 @@ class ShortcutDecoder(DecoderModel):
                         moe_clamp=self.clamp,
                         bf16_shapes=tuple(sorted(bf16_shapes)) if _USE_SM90_CUTE_BF16_GEMV else (),
                         use_128_dense=has_128_dense,
-                        router_f32_shapes=router_shapes,
                     )
+                    from .ops.gemm.mxfp8_deepgemm_moe_sm90 import _supports_contig_neg1
+
+                    _supports_contig_neg1(dev)
                 except Exception:
                     pass
 
@@ -1195,7 +1192,7 @@ class _DecoderTarget:
             and not core.batch_invariant
             and not core.deterministic_allreduce
             and core.streams == 3
-            and 0 < n_rows <= 96
+            and 48 <= n_rows <= 96
             and core._tp_lam.fits(n_rows * (core.hidden // 2))
         )
         main_stream = torch.cuda.current_stream(streams.device) if (dep_ovl or tp_ovl) else None
