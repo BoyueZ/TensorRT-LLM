@@ -952,8 +952,9 @@ def mxfp8_sm90_fused_experts(
     ep_size = max(1, e_tot // num_local)
     exp_local_pairs = n_pairs / ep_size
 
-    # Pair-grid zero-binning CuTe DSL fast path: H200 Pareto winner across T=1..64 for TP4, DEP4, and DEP8.
-    if force_mode is None and T <= 64:
+    # Pair-grid zero-binning CuTe DSL fast path bounded by local weight bytes
+    # (covers T<=48 on TP4/I=512, T<=24 on DEP4/I=2048, T<=48 on DEP8/I=2048).
+    if force_mode is None and exp_local_pairs * inter_dim <= 131_072 and T <= 48:
         if (
             _USE_SM90_CUTE_MOE
             and use_128
@@ -1030,11 +1031,11 @@ def mxfp8_sm90_fused_experts(
             return out_buf if use_atomic else out_buf.view(T, topk, latent).sum(1)
 
     # DeepGEMM SM90 grouped FP8 MoE fast path when weights are 128x128 aligned.
-    # Measured H200 Pareto (TP4/DEP4/DEP8):
-    #   T <= 64: Pair128; mid-T: Triton; masked window <= 512: overflow-free DG_Masked (max_m=align64(T));
-    #   512 < T <= 2048: Triton (100% CG-safe & 1.3-1.6x faster than DG_Contig); T > 2048: zero-sync DG_Contig.
+    # Verified 4x H200 E2E Pareto (TP4/DEP4/DEP8):
+    #   small-T: Pair128; DEP4/DEP8 32..512 (and TP4 384..512): overflow-free DG_Masked (max_m=align64(T));
+    #   TP4 mid-T (49..383): Triton; prefill T > 512: DG_Contig (zero-sync when capturing via m_ind=-1).
     if use_128 and use_atomic and force_mode is None and inter_dim % 128 == 0 and latent % 128 == 0:
-        if T > 2048:
+        if T > 512:
             from .mxfp8_deepgemm_moe_sm90 import (
                 _supports_contig_neg1,
                 deepgemm_moe_contiguous_sm90,
@@ -1045,7 +1046,7 @@ def mxfp8_sm90_fused_experts(
                     x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp
                 )
         else:
-            masked_min_t = (160 if num_local >= 128 else 224) if inter_dim >= 2048 else 384
+            masked_min_t = 32 if inter_dim >= 2048 else 384
             if masked_min_t <= T <= 512:
                 from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_masked_sm90
 

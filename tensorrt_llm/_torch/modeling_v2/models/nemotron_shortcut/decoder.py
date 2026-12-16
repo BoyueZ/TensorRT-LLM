@@ -1086,7 +1086,7 @@ class ShortcutDecoder(DecoderModel):
                 out.zero_()
             return
         p = self._layers[li]
-        gdp_mixer(
+        out_live = gdp_mixer(
             self,
             p,
             None,
@@ -1096,6 +1096,8 @@ class ShortcutDecoder(DecoderModel):
             projection=proj[:live],
             out_buf=out[:live],
         )
+        if out_live.data_ptr() != out[:live].data_ptr():
+            out[:live].copy_(out_live)
         if live < out.shape[0]:
             out[live:].zero_()
 
@@ -2130,7 +2132,8 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             core._bind_cache_layout(md)
         core._bcg_md = md
         core._bcg_live = live
-        core._bcg_step = attention_step_args(md, n_rows=live, decode=False) if live else None
+        is_dec = md.num_contexts == 0
+        core._bcg_step = attention_step_args(md, n_rows=live, decode=is_dec) if live else None
         core._bcg_plan = core.index.plan(md, live) if live and core.index is not None else None
         core._bcg_gdp_step = prepare_gdp_step(md, live, m=core.m) if live and core.has_gdp else None
         core._bcg_prepped = True

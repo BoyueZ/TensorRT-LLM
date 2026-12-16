@@ -516,6 +516,8 @@ def _zero_fresh_states_kernel(
         return
     h = tl.program_id(1)
     slot = tl.load(slots_ptr + req).to(tl.int64)
+    if slot < 0:
+        return
     base = pool_ptr + slot * pool_stride0 + h * pool_stride1
     zero = tl.zeros((BLOCK,), dtype=tl.float32)
     for off in tl.static_range(0, ELEMS, BLOCK):
