@@ -58,6 +58,7 @@ class Mxfp8Sm90HopperDecoder(Sm90ShortcutDecoder):
             dev = next(iter(self.w.values())).device
             if dev.type == "cuda":
                 _supports_contig_neg1(dev)
+                torch.cuda.empty_cache()
 
     def _declare_matrix(
         self,

@@ -676,9 +676,17 @@ def deepgemm_moe_contiguous_sm90(
     ep_rank: int,
     clamp: float,
 ) -> torch.Tensor:
-    """Zero-argsort contiguous DeepGEMM MoE for prefill; sub-chunks huge T > 16384 to bound peak HBM."""
+    """Zero-argsort contiguous DeepGEMM MoE for prefill; sub-chunks large T to bound peak HBM."""
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+
     T = x.shape[0]
-    chunk = 16384
+    E_loc = up_w_128.shape[0]
+    e_tot = 512 if (512 % E_loc == 0 and E_loc <= 512) else E_loc
+    ep_size = max(1, e_tot // E_loc)
+    in_graph = torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph()
+    # Inside CUDA/breakable graphs, M_alloc uses worst-case m_cap in the private graph pool.
+    # Capping chunk to 4096 for ep_size>=4 bounds private-pool peak while keeping 128-row tile fill high.
+    chunk = 4096 if (in_graph and ep_size >= 4) else 16384
     if T <= chunk:
         return _deepgemm_moe_contiguous_chunk(
             x, expert_ids, scores, up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp

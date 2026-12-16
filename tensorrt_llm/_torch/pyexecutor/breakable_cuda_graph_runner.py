@@ -355,6 +355,7 @@ class BreakableCUDAGraphRunner:
                     torch.cuda.synchronize()
                 if can_capture is not None and not can_capture():
                     return False
+                torch.cuda.empty_cache()
 
                 with timing_metric(self.CUDA_GRAPH_CAPTURE_METRIC, self._metrics):
                     # Every segment in the first BCG bucket must receive the same
