@@ -453,6 +453,55 @@ class ShortcutDecoder(DecoderModel):
         self._bcg_plan: IndexPlan | None = None
         self._bcg_gdp_step: GdpStep | None = None
         self._bcg_prepped: bool = False
+
+        @eager_on_graph
+        def _bcg_gdp_break(li: int, proj: torch.Tensor, out: torch.Tensor) -> None:
+            live = self._bcg_live
+            if live == 0:
+                if out.shape[0]:
+                    out.zero_()
+                return
+            p = self._layers[li]
+            out_live = gdp_mixer(
+                self,
+                p,
+                None,
+                self._bcg_md,
+                p["layer_idx"],
+                step=self._bcg_gdp_step,
+                projection=proj[:live],
+                out_buf=out[:live],
+            )
+            if out_live.data_ptr() != out[:live].data_ptr():
+                out[:live].copy_(out_live)
+            if live < out.shape[0]:
+                out[live:].zero_()
+
+        @eager_on_graph
+        def _bcg_attn_break(
+            li: int, qkv: torch.Tensor, iq_ik: torch.Tensor | None, out: torch.Tensor
+        ) -> None:
+            live = self._bcg_live
+            if live == 0:
+                if out.shape[0]:
+                    out.zero_()
+                return
+            p = self._layers[li]
+            i = p["layer_idx"]
+            plan = self._bcg_plan
+            iq = None
+            if plan is not None and iq_ik is not None:
+                iq, ik = iq_ik[:live].split(self.index_dim, dim=-1)
+                plan.store(i, ik)
+            res = self._attend(
+                self._kv_layer[i], p, qkv[:live], iq, self._bcg_step, self._bcg_md, plan, i
+            )
+            out[:live].copy_(res)
+            if live < out.shape[0]:
+                out[live:].zero_()
+
+        self._bcg_gdp_break = _bcg_gdp_break
+        self._bcg_attn_break = _bcg_attn_break
         self.prefill_target = PrefillTarget(self)
         self.decode_target = DecodeTarget(self)
 
@@ -1078,52 +1127,6 @@ class ShortcutDecoder(DecoderModel):
             )
         return streams, [read_streams(streams, factors, weight) for factors, weight in reads]
 
-    @eager_on_graph
-    def _bcg_gdp_break(self, li: int, proj: torch.Tensor, out: torch.Tensor) -> None:
-        live = self._bcg_live
-        if live == 0:
-            if out.shape[0]:
-                out.zero_()
-            return
-        p = self._layers[li]
-        out_live = gdp_mixer(
-            self,
-            p,
-            None,
-            self._bcg_md,
-            p["layer_idx"],
-            step=self._bcg_gdp_step,
-            projection=proj[:live],
-            out_buf=out[:live],
-        )
-        if out_live.data_ptr() != out[:live].data_ptr():
-            out[:live].copy_(out_live)
-        if live < out.shape[0]:
-            out[live:].zero_()
-
-    @eager_on_graph
-    def _bcg_attn_break(
-        self, li: int, qkv: torch.Tensor, iq_ik: torch.Tensor | None, out: torch.Tensor
-    ) -> None:
-        live = self._bcg_live
-        if live == 0:
-            if out.shape[0]:
-                out.zero_()
-            return
-        p = self._layers[li]
-        i = p["layer_idx"]
-        plan = self._bcg_plan
-        iq = None
-        if plan is not None and iq_ik is not None:
-            iq, ik = iq_ik[:live].split(self.index_dim, dim=-1)
-            plan.store(i, ik)
-        res = self._attend(
-            self._kv_layer[i], p, qkv[:live], iq, self._bcg_step, self._bcg_md, plan, i
-        )
-        out[:live].copy_(res)
-        if live < out.shape[0]:
-            out[live:].zero_()
-
     def forward(
         self,
         attn_metadata: Any,
@@ -1403,6 +1406,7 @@ class _DecoderTarget:
                                 if bcg_dep_lam
                                 else core._moe_routed_dep_nccl(p, routed_in)
                             )
+                            routed.record_stream(main_stream)
                             join_evs[li].record(moe_stream)
                         u = core.mm(mix_buf, mix_out_w)
                         streams, (shared_in,) = core._norm_reads(
@@ -1413,7 +1417,6 @@ class _DecoderTarget:
                         )
                         shared = core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
                         main_stream.wait_event(join_evs[li])
-                        routed.record_stream(main_stream)
                         u = routed + shared
                         pending = (u, p["moe_write"], p["moe_retain"])
                     elif bcg_ovl:
@@ -1422,6 +1425,7 @@ class _DecoderTarget:
                         routed_in.record_stream(moe_stream)
                         with torch.cuda.stream(moe_stream):
                             mixed_local = core._moe_routed_tp_local(p, routed_in)
+                            mixed_local.record_stream(main_stream)
                             join_evs[li].record(moe_stream)
                         u_loc = core.mm(mix_buf, mix_out_w)
                         if fuse_tp_wr:
@@ -1437,7 +1441,6 @@ class _DecoderTarget:
                                 core._identity_reduce,
                             )
                             main_stream.wait_event(join_evs[li])
-                            mixed_local.record_stream(main_stream)
                             if (
                                 mixed_local.dtype == torch.float32
                                 and 0 < mixed_local.shape[0] <= 64
@@ -1462,7 +1465,6 @@ class _DecoderTarget:
                                 shared_in, p["shared_up"], p["shared_down"], tp_reduce
                             )
                             main_stream.wait_event(join_evs[li])
-                            mixed_local.record_stream(main_stream)
                             if (
                                 core._tp_lam is not None
                                 and not core.batch_invariant
@@ -2161,18 +2163,32 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     ) -> Any:
         if is_in_breakable_cuda_graph():
             self._prepare_bcg_step(attn_metadata)
-        if self.spec_worker is None:
-            if getattr(attn_metadata, "padded_num_tokens", None) is None:
-                return super().forward(
-                    attn_metadata,
-                    input_ids,
-                    position_ids,
-                    inputs_embeds,
-                    return_context_logits,
-                    None if not self.model.is_last_pp else spec_metadata,
-                    lora_params,
-                    **kwargs,
+        try:
+            if self.spec_worker is None:
+                if getattr(attn_metadata, "padded_num_tokens", None) is None:
+                    return super().forward(
+                        attn_metadata,
+                        input_ids,
+                        position_ids,
+                        inputs_embeds,
+                        return_context_logits,
+                        None if not self.model.is_last_pp else spec_metadata,
+                        lora_params,
+                        **kwargs,
+                    )
+                hidden = self.model(
+                    attn_metadata=attn_metadata,
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    inputs_embeds=inputs_embeds,
+                    lora_params=lora_params,
                 )
+                hidden = hidden[: int(attn_metadata.num_tokens)]
+                return self.logits_processor(
+                    hidden, self.lm_head, attn_metadata, return_context_logits
+                )
+            if spec_metadata is None:
+                raise ValueError("MTP requires speculative decoding metadata.")
             hidden = self.model(
                 attn_metadata=attn_metadata,
                 input_ids=input_ids,
@@ -2180,17 +2196,8 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 inputs_embeds=inputs_embeds,
                 lora_params=lora_params,
             )
-            hidden = hidden[: int(attn_metadata.num_tokens)]
-            return self.logits_processor(hidden, self.lm_head, attn_metadata, return_context_logits)
-        if spec_metadata is None:
-            raise ValueError("MTP requires speculative decoding metadata.")
-        hidden = self.model(
-            attn_metadata=attn_metadata,
-            input_ids=input_ids,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            lora_params=lora_params,
-        )
+        finally:
+            self.model._bcg_prepped = False
         if getattr(attn_metadata, "padded_num_tokens", None) is not None:
             live = int(attn_metadata.num_tokens)
             hidden = hidden[:live]

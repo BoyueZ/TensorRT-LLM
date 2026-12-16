@@ -589,11 +589,13 @@ def _deepgemm_moe_contiguous_chunk(
 
     # Zero-sync path when DeepGEMM skips m_ind == -1: eliminates all 70+ total_pad.item() stalls/step
     # and is 100% CUDA-graph-safe with zero overflow risk for any routing skew (even 100% to 1 expert).
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+
     e_tot = 512 if (512 % E_loc == 0 and E_loc <= 512) else E_loc
     ep_size = max(1, e_tot // E_loc)
     m_cap = ((n_pairs + min(n_pairs, E_loc) * 127 + 127) // 128) * 128
-    capturing = torch.cuda.is_current_stream_capturing()
-    zero_sync = _supports_contig_neg1(dev) and m_cap <= 220_000 and (ep_size <= 2 or capturing)
+    in_graph = torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph()
+    zero_sync = _supports_contig_neg1(dev) and m_cap <= 220_000 and (ep_size <= 2 or in_graph)
     if zero_sync:
         M_alloc = m_cap
         m_ind = torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)
