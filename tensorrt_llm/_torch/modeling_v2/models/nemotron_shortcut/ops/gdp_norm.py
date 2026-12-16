@@ -63,10 +63,18 @@ def supports_gated_rmsnorm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tenso
     )
 
 
-def gated_rmsnorm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float):
+def gated_rmsnorm(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    out: torch.Tensor | None = None,
+):
     """``[rows, heads * dv]`` BF16 output for ``x`` of ``[rows, heads, dv]`` and gate ``z``."""
     rows, heads, dv = x.shape
-    out = torch.empty((rows, heads * dv), dtype=x.dtype, device=x.device)
+    if out is None:
+        out = torch.empty((rows, heads * dv), dtype=x.dtype, device=x.device)
     if rows:
         _gated_rmsnorm[(rows, heads)](
             x,

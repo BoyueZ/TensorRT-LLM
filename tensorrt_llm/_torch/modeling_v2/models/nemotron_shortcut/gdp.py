@@ -133,19 +133,26 @@ def prepare_gdp_step(md: Any, n_rows: int, m: int = 1) -> GdpStep:
 def gdp_mixer(
     core: Any,
     layer: Mapping[str, Any],
-    x: torch.Tensor,
+    x: torch.Tensor | None,
     md: Any,
     layer_idx: int,
     *,
     step: GdpStep | None = None,
+    projection: torch.Tensor | None = None,
+    out_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if x.shape[0] == 0:
-        return x.new_empty((0, core.gdp_v))
-    projection = core.mm(x, layer["gdp_in"])
+    rows = projection.shape[0] if projection is not None else x.shape[0]
+    if rows == 0:
+        if out_buf is not None:
+            return out_buf[:0]
+        src = projection if projection is not None else x
+        return src.new_empty((0, core.gdp_v))
+    if projection is None:
+        projection = core.mm(x, layer["gdp_in"])
     gate, raw, beta, time = projection.split(
         (core.gdp_v, core.gdp_conv, core.m * core.gdp_heads, core.gdp_heads), dim=-1
     )
-    step = prepare_gdp_step(md, x.shape[0], m=core.m) if step is None else step
+    step = prepare_gdp_step(md, rows, m=core.m) if step is None else step
     contexts, ctx_tokens, decodes = step.contexts, step.ctx_tokens, step.decodes
     tokens_per_decode, slots = step.width, step.slots
     cache = md.kv_cache_manager.mamba_layer_cache(layer_idx)
@@ -233,7 +240,7 @@ def gdp_mixer(
         g_lin = None
         beta = beta.sigmoid().view(-1, m, h)
 
-    out = None if (contexts and not decodes) else x.new_empty((x.shape[0], h, dv))
+    out = None if (contexts and not decodes) else projection.new_empty((rows, h, dv))
     if contexts:
         assert convolved is not None
         vc, kc, qc = convolved.split((m * h * dv, m * h * dk, h * dk), dim=-1)
@@ -306,7 +313,11 @@ def gdp_mixer(
             )
 
     if not core.batch_invariant and supports_gated_rmsnorm(out, gate, layer["gdp_norm"]):
-        return gated_rmsnorm(out, gate, layer["gdp_norm"], core.gdp_eps)
+        return gated_rmsnorm(out, gate, layer["gdp_norm"], core.gdp_eps, out=out_buf)
     gated = out.float() * F.silu(gate.float().reshape_as(out))
     normalized = gated * torch.rsqrt(gated.square().mean(-1, keepdim=True) + core.gdp_eps)
-    return (normalized.flatten(1) * layer["gdp_norm"].float()).to(x.dtype)
+    res = (normalized.flatten(1) * layer["gdp_norm"].float()).to(projection.dtype)
+    if out_buf is not None:
+        out_buf.copy_(res)
+        return out_buf
+    return res

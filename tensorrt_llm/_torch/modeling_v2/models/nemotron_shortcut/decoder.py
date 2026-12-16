@@ -26,7 +26,12 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_call
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer, LoraModuleType
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping as _Mapping
 
@@ -60,6 +65,8 @@ _USE_SM90_MOE_OVERLAP = os.environ.get("TLLM_SHORTCUT_SM90_MOE_OVERLAP", "1") !=
 _USE_SM90_DEP_SHARDED_HEAD = os.environ.get("TLLM_SHORTCUT_SM90_DEP_SHARDED_HEAD", "1") != "0"
 _USE_SM90_CUTE_BF16_GEMV = os.environ.get("TLLM_SHORTCUT_SM90_CUTE_BF16_GEMV", "1") != "0"
 _USE_SM90_FUSE_TP_WR = os.environ.get("TLLM_SHORTCUT_SM90_FUSE_TP_WR", "1") != "0"
+_USE_BREAKABLE_PREFILL = os.environ.get("TLLM_SHORTCUT_BREAKABLE_PREFILL", "1") != "0"
+_USE_BCG_MOE_OVERLAP = os.environ.get("TLLM_SHORTCUT_BCG_MOE_OVERLAP", "1") != "0"
 from .ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
     qsa_paged_kv_store_nvfp4_sm90,
@@ -440,6 +447,12 @@ class ShortcutDecoder(DecoderModel):
         self._layers = None
         self._kv_layer = {}
         self._cache_bound = False
+        self._bcg_md: Any = None
+        self._bcg_live: int = 0
+        self._bcg_step: dict[str, Any] | None = None
+        self._bcg_plan: IndexPlan | None = None
+        self._bcg_gdp_step: GdpStep | None = None
+        self._bcg_prepped: bool = False
         self.prefill_target = PrefillTarget(self)
         self.decode_target = DecodeTarget(self)
 
@@ -957,6 +970,26 @@ class ShortcutDecoder(DecoderModel):
             )
         return self.mm(normed, p["fc2_latent"])
 
+    def _moe_routed_dep_nccl(self, p: Mapping[str, Any], routed_in: torch.Tensor) -> torch.Tensor:
+        """Uniform DEP routed branch via NCCL AG/RS for in-graph overlap above Lamport max_rows."""
+        latent, ids, weights = self._route_and_latent(p, routed_in)
+        latent, ids, weights = [
+            allgather(x, None, self.tp_group, self.process_group) for x in (latent, ids, weights)
+        ]
+        with eplb_call(p.get("placement"), ids) as (slot_ids, _):
+            mixed = p["expert_op"](
+                latent,
+                slot_ids,
+                weights,
+                p["experts_up"],
+                p["experts_down"],
+                self.moe_ep_rank,
+                self.clamp,
+            )
+        mixed = reducescatter(mixed, None, self.tp_group, self.process_group)
+        normed = self._norm(mixed, p["fc2_norm"])
+        return self.mm(normed, p["fc2_latent"])
+
     def _moe_routed_tp_local(self, p: Mapping[str, Any], routed_in: torch.Tensor) -> torch.Tensor:
         """Rank-local TP routed compute (no collectives) safe to overlap beside mixer on _moe_stream."""
         latent, ids, weights = self._route_and_latent(p, routed_in)
@@ -1045,6 +1078,50 @@ class ShortcutDecoder(DecoderModel):
             )
         return streams, [read_streams(streams, factors, weight) for factors, weight in reads]
 
+    @eager_on_graph
+    def _bcg_gdp_break(self, li: int, proj: torch.Tensor, out: torch.Tensor) -> None:
+        live = self._bcg_live
+        if live == 0:
+            if out.shape[0]:
+                out.zero_()
+            return
+        p = self._layers[li]
+        gdp_mixer(
+            self,
+            p,
+            None,
+            self._bcg_md,
+            p["layer_idx"],
+            step=self._bcg_gdp_step,
+            projection=proj[:live],
+            out_buf=out[:live],
+        )
+        if live < out.shape[0]:
+            out[live:].zero_()
+
+    @eager_on_graph
+    def _bcg_attn_break(
+        self, li: int, qkv: torch.Tensor, iq_ik: torch.Tensor | None, out: torch.Tensor
+    ) -> None:
+        live = self._bcg_live
+        if live == 0:
+            if out.shape[0]:
+                out.zero_()
+            return
+        p = self._layers[li]
+        i = p["layer_idx"]
+        plan = self._bcg_plan
+        iq = None
+        if plan is not None and iq_ik is not None:
+            iq, ik = iq_ik[:live].split(self.index_dim, dim=-1)
+            plan.store(i, ik)
+        res = self._attend(
+            self._kv_layer[i], p, qkv[:live], iq, self._bcg_step, self._bcg_md, plan, i
+        )
+        out[:live].copy_(res)
+        if live < out.shape[0]:
+            out[live:].zero_()
+
     def forward(
         self,
         attn_metadata: Any,
@@ -1061,7 +1138,11 @@ class ShortcutDecoder(DecoderModel):
             # MV2-EXCEPTION(modelcore): the runtime creates cache managers after loading;
             # their fixed layer offsets become available only at the first nonempty step.
             self._bind_cache_layout(attn_metadata)
-        target = self.prefill_target if attn_metadata.num_contexts else self.decode_target
+        target = (
+            self.prefill_target
+            if (attn_metadata.num_contexts or is_in_breakable_cuda_graph())
+            else self.decode_target
+        )
         prepared = target.prepare(attn_metadata, rows)
         return target.forward(input_ids, inputs_embeds, prepared, lora_params)
 
@@ -1111,6 +1192,17 @@ class _DecoderTarget:
     def prepare(self, metadata: Any, rows: int) -> _PreparedStep:
         """Read host step geometry and prepare sparse state before the forward."""
         core = self.core
+        if not self.decode and is_in_breakable_cuda_graph():
+            return _PreparedStep(
+                metadata,
+                core._bcg_step,
+                core._bcg_plan,
+                core._bcg_gdp_step,
+                core._read_streams,
+                core.tp_reduce,
+                core.attn_dp,
+                None,
+            )
         step = attention_step_args(metadata, n_rows=rows, decode=self.decode) if rows else None
         plan = core.index.plan(metadata, rows) if rows and core.index is not None else None
         read_streams, tp_reduce = core._read_streams, core.tp_reduce
@@ -1174,8 +1266,10 @@ class _DecoderTarget:
         step, plan = prepared.step, prepared.plan
         read_streams, tp_reduce = prepared.read_streams, prepared.tp_reduce
         n_rows = streams.shape[0]
+        in_bcg = not self.decode and is_in_breakable_cuda_graph()
         dep_ovl = (
-            core._moe_stream is not None
+            not in_bcg
+            and core._moe_stream is not None
             and core.attn_dp
             and core._dep_lam is not None
             and (
@@ -1183,7 +1277,14 @@ class _DecoderTarget:
                 or (prepared.dp_sizes is not None and core._dep_lam.fits_ragged(prepared.dp_sizes))
             )
         )
-        tp_ovl = core._moe_stream is not None and not core.attn_dp and n_rows > 0
+        tp_ovl = not in_bcg and core._moe_stream is not None and not core.attn_dp and n_rows > 0
+        bcg_ovl = in_bcg and _USE_BCG_MOE_OVERLAP and core._moe_stream is not None and n_rows > 0
+        bcg_dep_lam = (
+            bcg_ovl
+            and core.attn_dp
+            and core._dep_lam is not None
+            and core._dep_lam.fits_rows(n_rows)
+        )
         fuse_tp_wr = (
             _USE_SM90_FUSE_TP_WR
             and core._tp_lam is not None
@@ -1195,7 +1296,9 @@ class _DecoderTarget:
             and 48 <= n_rows <= 96
             and core._tp_lam.fits(n_rows * (core.hidden // 2))
         )
-        main_stream = torch.cuda.current_stream(streams.device) if (dep_ovl or tp_ovl) else None
+        main_stream = (
+            torch.cuda.current_stream(streams.device) if (dep_ovl or tp_ovl or bcg_ovl) else None
+        )
         moe_stream = core._moe_stream
         fork_evs = core._fork_evs
         join_evs = core._join_evs
@@ -1239,7 +1342,17 @@ class _DecoderTarget:
                     streams, pending, ((p["res_read"], p["norm_in"]),)
                 )
                 if kind == _GDP:
-                    u_loc = core.mm(gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"])
+                    if in_bcg:
+                        proj = core.mm(x, p["gdp_in"])
+                        g_buf = torch.empty(
+                            (n_rows, core.gdp_v), dtype=core.dtype, device=streams.device
+                        )
+                        core._bcg_gdp_break(li, proj, g_buf)
+                        u_loc = core.mm(g_buf, p["gdp_out"])
+                    else:
+                        u_loc = core.mm(
+                            gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"]
+                        )
                     if fuse_tp_wr:
                         pending = (u_loc, p["res_write"], p["res_retain"], None)
                     else:
@@ -1258,7 +1371,130 @@ class _DecoderTarget:
                     pending,
                     ((p["shortcut_read"], p["shortcut_norm"]), (p["mix_read"], p["norm_in"])),
                 )
-                if dep_ovl:
+                if in_bcg:
+                    if kind == _ATTN_MOE:
+                        qkv = core.mm(x, p["qkv"])
+                        iq_ik = core.mm(x, p["idx"]) if core.index is not None else None
+                        mix_buf = torch.empty(
+                            (n_rows, core.heads_q * core.head_dim),
+                            dtype=core.dtype,
+                            device=streams.device,
+                        )
+                        core._bcg_attn_break(li, qkv, iq_ik, mix_buf)
+                        mix_out_w = p["o"]
+                    else:
+                        proj = core.mm(x, p["gdp_in"])
+                        mix_buf = torch.empty(
+                            (n_rows, core.gdp_v), dtype=core.dtype, device=streams.device
+                        )
+                        core._bcg_gdp_break(li, proj, mix_buf)
+                        mix_out_w = p["gdp_out"]
+                    if bcg_ovl and core.attn_dp:
+                        fork_evs[li].record(main_stream)
+                        moe_stream.wait_event(fork_evs[li])
+                        routed_in.record_stream(moe_stream)
+                        with torch.cuda.stream(moe_stream):
+                            routed = (
+                                core._moe_routed_dep_lamport(
+                                    p, routed_in, sizes=None, overlapped=True
+                                )
+                                if bcg_dep_lam
+                                else core._moe_routed_dep_nccl(p, routed_in)
+                            )
+                            join_evs[li].record(moe_stream)
+                        u = core.mm(mix_buf, mix_out_w)
+                        streams, (shared_in,) = core._norm_reads(
+                            streams,
+                            (u, p["mix_write"], p["mix_retain"]),
+                            ((p["moe_read"], p["pre_moe_norm"]),),
+                            read_streams,
+                        )
+                        shared = core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
+                        main_stream.wait_event(join_evs[li])
+                        routed.record_stream(main_stream)
+                        u = routed + shared
+                        pending = (u, p["moe_write"], p["moe_retain"])
+                    elif bcg_ovl:
+                        fork_evs[li].record(main_stream)
+                        moe_stream.wait_event(fork_evs[li])
+                        routed_in.record_stream(moe_stream)
+                        with torch.cuda.stream(moe_stream):
+                            mixed_local = core._moe_routed_tp_local(p, routed_in)
+                            join_evs[li].record(moe_stream)
+                        u_loc = core.mm(mix_buf, mix_out_w)
+                        if fuse_tp_wr:
+                            streams, (shared_in,) = _apply_reads(
+                                streams,
+                                (u_loc, p["mix_write"], p["mix_retain"], None),
+                                ((p["moe_read"], p["pre_moe_norm"]),),
+                            )
+                            shared_loc = core._mlp(
+                                shared_in,
+                                p["shared_up"],
+                                p["shared_down"],
+                                core._identity_reduce,
+                            )
+                            main_stream.wait_event(join_evs[li])
+                            mixed_local.record_stream(main_stream)
+                            if (
+                                mixed_local.dtype == torch.float32
+                                and 0 < mixed_local.shape[0] <= 64
+                                and core._tp_lam.fits(mixed_local.numel())
+                            ):
+                                normed = tp_lamport_ar_rmsnorm_sm90(
+                                    mixed_local, p["fc2_norm"], core.eps, core._tp_lam
+                                )
+                            else:
+                                normed = core._norm(tp_reduce(mixed_local), p["fc2_norm"])
+                            routed = core.mm(normed, p["fc2_latent"])
+                            pending = (shared_loc, p["moe_write"], p["moe_retain"], routed)
+                        else:
+                            u = tp_reduce(u_loc)
+                            streams, (shared_in,) = core._norm_reads(
+                                streams,
+                                (u, p["mix_write"], p["mix_retain"]),
+                                ((p["moe_read"], p["pre_moe_norm"]),),
+                                read_streams,
+                            )
+                            shared = core._mlp(
+                                shared_in, p["shared_up"], p["shared_down"], tp_reduce
+                            )
+                            main_stream.wait_event(join_evs[li])
+                            mixed_local.record_stream(main_stream)
+                            if (
+                                core._tp_lam is not None
+                                and not core.batch_invariant
+                                and mixed_local.dtype == torch.float32
+                                and 0 < mixed_local.shape[0] <= 64
+                                and core._tp_lam.fits(mixed_local.numel())
+                            ):
+                                normed = tp_lamport_ar_rmsnorm_sm90(
+                                    mixed_local, p["fc2_norm"], core.eps, core._tp_lam
+                                )
+                            else:
+                                normed = core._norm(tp_reduce(mixed_local), p["fc2_norm"])
+                            routed = core.mm(normed, p["fc2_latent"])
+                            u = routed + shared
+                            pending = (u, p["moe_write"], p["moe_retain"])
+                    else:
+                        u_loc = core.mm(mix_buf, mix_out_w)
+                        if fuse_tp_wr:
+                            streams, (shared_in,) = _apply_reads(
+                                streams,
+                                (u_loc, p["mix_write"], p["mix_retain"], None),
+                                ((p["moe_read"], p["pre_moe_norm"]),),
+                            )
+                        else:
+                            u = tp_reduce(u_loc)
+                            streams, (shared_in,) = core._norm_reads(
+                                streams,
+                                (u, p["mix_write"], p["mix_retain"]),
+                                ((p["moe_read"], p["pre_moe_norm"]),),
+                                read_streams,
+                            )
+                        u = core.moe(p, routed_in, shared_in, None, tp_reduce)
+                        pending = (u, p["moe_write"], p["moe_retain"])
+                elif dep_ovl:
                     fork_evs[li].record(main_stream)
                     moe_stream.wait_event(fork_evs[li])
                     with torch.cuda.stream(moe_stream):
@@ -1443,6 +1679,30 @@ class PrefillTarget(_DecoderTarget):
 @PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class DecodeTarget(_DecoderTarget):
     """Generation or MTP verification step on the same loaded weights."""
+
+    decode = True
+
+
+def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
+
+
+def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
+    return not feature.compiles_decode
+
+
+@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")
+@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph, warning_if_not_support=True)
+class HopperPrefillTarget(_DecoderTarget):
+    """Hopper context or mixed context/generation step supporting BreakableCUDAGraph."""
+
+    decode = False
+
+
+@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")
+@PrefillCudaGraph.supported(when=_decode_left_uncompiled, warning_if_not_support=True)
+class HopperDecodeTarget(_DecoderTarget):
+    """Hopper generation or MTP verification step paired with BreakableCUDAGraph."""
 
     decode = True
 
@@ -1863,6 +2123,28 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     def set_guided_decoder(self, guided_decoder: Any) -> bool:
         return self.spec_worker is not None and self.spec_worker.set_guided_decoder(guided_decoder)
 
+    def _prepare_bcg_step(self, md: Any) -> None:
+        core = self.model
+        live = int(md.num_tokens)
+        if live and not core._cache_bound:
+            core._bind_cache_layout(md)
+        core._bcg_md = md
+        core._bcg_live = live
+        core._bcg_step = attention_step_args(md, n_rows=live, decode=False) if live else None
+        core._bcg_plan = core.index.plan(md, live) if live and core.index is not None else None
+        core._bcg_gdp_step = prepare_gdp_step(md, live, m=core.m) if live and core.has_gdp else None
+        core._bcg_prepped = True
+
+    def prepare_breakable_cuda_graph_replay(self, kwargs: Mapping[str, Any]) -> None:
+        core = self.model
+        if core._bcg_prepped:
+            core._bcg_prepped = False
+            return
+        md = kwargs.get("attn_metadata")
+        if md is not None:
+            self._prepare_bcg_step(md)
+            core._bcg_prepped = False
+
     def forward(
         self,
         attn_metadata: Any,
@@ -1874,17 +2156,29 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         lora_params: Any = None,
         **kwargs: Any,
     ) -> Any:
+        if is_in_breakable_cuda_graph():
+            self._prepare_bcg_step(attn_metadata)
         if self.spec_worker is None:
-            return super().forward(
-                attn_metadata,
-                input_ids,
-                position_ids,
-                inputs_embeds,
-                return_context_logits,
-                None if not self.model.is_last_pp else spec_metadata,
-                lora_params,
-                **kwargs,
+            if getattr(attn_metadata, "padded_num_tokens", None) is None:
+                return super().forward(
+                    attn_metadata,
+                    input_ids,
+                    position_ids,
+                    inputs_embeds,
+                    return_context_logits,
+                    None if not self.model.is_last_pp else spec_metadata,
+                    lora_params,
+                    **kwargs,
+                )
+            hidden = self.model(
+                attn_metadata=attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                lora_params=lora_params,
             )
+            hidden = hidden[: int(attn_metadata.num_tokens)]
+            return self.logits_processor(hidden, self.lm_head, attn_metadata, return_context_logits)
         if spec_metadata is None:
             raise ValueError("MTP requires speculative decoding metadata.")
         hidden = self.model(
@@ -1894,6 +2188,13 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             inputs_embeds=inputs_embeds,
             lora_params=lora_params,
         )
+        if getattr(attn_metadata, "padded_num_tokens", None) is not None:
+            live = int(attn_metadata.num_tokens)
+            hidden = hidden[:live]
+            if input_ids is not None:
+                input_ids = input_ids[:live]
+            if position_ids is not None:
+                position_ids = position_ids[..., :live]
         gather_hidden = hidden[spec_metadata.gather_ids]
         use_dep_verify_argmax = (
             self._dep_draft_head is not None

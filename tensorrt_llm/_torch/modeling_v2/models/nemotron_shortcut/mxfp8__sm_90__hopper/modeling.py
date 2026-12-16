@@ -18,8 +18,18 @@ import torch
 
 from tensorrt_llm.logger import logger
 
-from ..decoder import ShortcutForCausalLM, Sm90ShortcutDecoder, bind_projection
-from ..ops.gemm.mxfp8_deepgemm_moe_sm90 import align_experts_1x32_to_128x128_inplace
+from ..decoder import (
+    _USE_BREAKABLE_PREFILL,
+    HopperDecodeTarget,
+    HopperPrefillTarget,
+    ShortcutForCausalLM,
+    Sm90ShortcutDecoder,
+    bind_projection,
+)
+from ..ops.gemm.mxfp8_deepgemm_moe_sm90 import (
+    _supports_contig_neg1,
+    align_experts_1x32_to_128x128_inplace,
+)
 from ..ops.gemm.mxfp8_sm90 import align_dense_1x32_to_128x128
 from .ops import Mxfp8HopperProjection, grouped_mxfp8_hopper_experts
 from .weights import load, plan_weights
@@ -32,12 +42,22 @@ class Mxfp8Sm90HopperDecoder(Sm90ShortcutDecoder):
     """Hopper-native MXFP8 decoder with 128x128 pre-aligned WGMMA/CuTe weights."""
 
     _hopper_target: bool = True
+    supports_prefill_cuda_graph: bool = _USE_BREAKABLE_PREFILL
 
     def __init__(self, model_config: Any) -> None:
         self.quant_config = model_config.quant_config
         self.weight_manifest, self.logical_shapes, self.mxfp8_shapes = plan_weights(model_config)
         super().__init__(model_config)
+        self.prefill_target = HopperPrefillTarget(self)
+        self.decode_target = HopperDecodeTarget(self)
         logger.info("Nemotron Shortcut: active ModelCore = mxfp8__sm_90__hopper (Hopper SM90 fast target)")
+
+    def build_layer_views(self) -> None:
+        super().build_layer_views()
+        if _USE_SM90_DEEPGEMM_MOE and self.w:
+            dev = next(iter(self.w.values())).device
+            if dev.type == "cuda":
+                _supports_contig_neg1(dev)
 
     def _declare_matrix(
         self,
@@ -92,6 +112,7 @@ class Mxfp8Sm90HopperDecoder(Sm90ShortcutDecoder):
 
 
 class ShortcutMxfp8Sm90HopperForCausalLM(ShortcutForCausalLM):
+    step_targets = (HopperPrefillTarget, HopperDecodeTarget)
     decoder_cls = Mxfp8Sm90HopperDecoder
     weight_loader = staticmethod(load)
 
