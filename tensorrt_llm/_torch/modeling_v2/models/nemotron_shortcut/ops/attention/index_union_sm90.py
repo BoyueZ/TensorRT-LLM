@@ -11,9 +11,354 @@ Provides:
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
+
+try:
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64
+    from cutlass.cutlass_dsl import T, dsl_user_op
+    from cutlass._mlir.dialects import llvm
+
+    _SmemAllocator = getattr(getattr(cutlass, "memory", None), "SmemAllocator", None) or cutlass.utils.SmemAllocator
+    _HAS_CUTE_HASH = True
+except Exception:
+    _HAS_CUTE_HASH = False
+
+
+if _HAS_CUTE_HASH:
+
+    @dsl_user_op
+    def _atom_shared_cas_i32(smem_addr: Int32, cmp_val: Int32, new_val: Int32, *, loc=None, ip=None) -> Int32:
+        return Int32(
+            llvm.inline_asm(
+                res=T.i32(),
+                operands_=[
+                    Int32(smem_addr).ir_value(loc=loc, ip=ip),
+                    Int32(cmp_val).ir_value(loc=loc, ip=ip),
+                    Int32(new_val).ir_value(loc=loc, ip=ip),
+                ],
+                asm_string="atom.shared.cas.b32 $0, [$1], $2, $3;",
+                constraints="=r,r,r,r",
+                has_side_effects=True,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _atom_shared_add_i32(smem_addr: Int32, val: Int32, *, loc=None, ip=None) -> Int32:
+        return Int32(
+            llvm.inline_asm(
+                res=T.i32(),
+                operands_=[
+                    Int32(smem_addr).ir_value(loc=loc, ip=ip),
+                    Int32(val).ir_value(loc=loc, ip=ip),
+                ],
+                asm_string="atom.shared.add.u32 $0, [$1], $2;",
+                constraints="=r,r,r",
+                has_side_effects=True,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _atom_shared_or_i32(smem_addr: Int32, val: Int32, *, loc=None, ip=None) -> Int32:
+        return Int32(
+            llvm.inline_asm(
+                res=T.i32(),
+                operands_=[
+                    Int32(smem_addr).ir_value(loc=loc, ip=ip),
+                    Int32(val).ir_value(loc=loc, ip=ip),
+                ],
+                asm_string="atom.shared.or.b32 $0, [$1], $2;",
+                constraints="=r,r,r",
+                has_side_effects=True,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _ld_g_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
+        return Int32(
+            llvm.inline_asm(
+                res=T.i32(),
+                operands_=[Int64(addr).ir_value(loc=loc, ip=ip)],
+                asm_string="ld.global.nc.s32 $0, [$1];",
+                constraints="=r,l",
+                has_side_effects=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _st_g_i32(addr: Int64, val: Int32, *, loc=None, ip=None):
+        llvm.inline_asm(
+            res=None,
+            operands_=[Int64(addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
+            asm_string="st.global.s32 [$0], $1;",
+            constraints="l,r",
+            has_side_effects=True,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _st_g_u8(addr: Int64, val: Int32, *, loc=None, ip=None):
+        llvm.inline_asm(
+            res=None,
+            operands_=[Int64(addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
+            asm_string="st.global.u8 [$0], $1;",
+            constraints="l,r",
+            has_side_effects=True,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _st_s_i32(smem_addr: Int32, val: Int32, *, loc=None, ip=None):
+        llvm.inline_asm(
+            res=None,
+            operands_=[Int32(smem_addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
+            asm_string="st.shared.s32 [$0], $1;",
+            constraints="r,r",
+            has_side_effects=True,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _ld_s_i32(smem_addr: Int32, *, loc=None, ip=None) -> Int32:
+        return Int32(
+            llvm.inline_asm(
+                res=T.i32(),
+                operands_=[Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+                asm_string="ld.shared.s32 $0, [$1];",
+                constraints="=r,r",
+                has_side_effects=True,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _st_s_vol_i32(smem_addr: Int32, val: Int32, *, loc=None, ip=None):
+        llvm.inline_asm(
+            res=None,
+            operands_=[Int32(smem_addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
+            asm_string="st.volatile.shared.s32 [$0], $1;",
+            constraints="r,r",
+            has_side_effects=True,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _ld_s_vol_i32(smem_addr: Int32, *, loc=None, ip=None) -> Int32:
+        return Int32(
+            llvm.inline_asm(
+                res=T.i32(),
+                operands_=[Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+                asm_string="ld.volatile.shared.s32 $0, [$1];",
+                constraints="=r,r",
+                has_side_effects=True,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
+    def _hash_u32(val: Int32, mask: Int32, *, loc=None, ip=None) -> Int32:
+        return Int32(
+            llvm.inline_asm(
+                res=T.i32(),
+                operands_=[Int32(val).ir_value(loc=loc, ip=ip), Int32(mask).ir_value(loc=loc, ip=ip)],
+                asm_string="{ .reg .u32 %t; mul.lo.u32 %t, $1, 2654435761; shr.u32 %t, %t, 18; and.b32 $0, %t, $2; }",
+                constraints="=r,r,r",
+                has_side_effects=False,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    class MtpUnionHashSm90Kernel:
+        """1-pass per-row SMEM open-addressing hash union for W<=4 MTP verify rows."""
+
+        def __init__(self, w: int, topk: int = 2048):
+            self.w = w
+            self.topk = topk
+            self.table_size = 1 << (max(2 * w * topk, 16) - 1).bit_length()
+            self.mask_words = (w * topk + 3) // 4
+            self.threads = 256
+
+        @cute.jit
+        def __call__(
+            self,
+            idx_ptr: Int64,
+            idx_stride: Int64,
+            u_ptr: Int64,
+            u_stride: Int64,
+            m_ptr: Int64,
+            m_stride: Int64,
+            cnt_ptr: Int64,
+            num_tiles: Int32,
+            stream,
+        ):
+            self.kernel(
+                idx_ptr, idx_stride, u_ptr, u_stride, m_ptr, m_stride, cnt_ptr
+            ).launch(grid=[num_tiles, 1, 1], block=[self.threads, 1, 1], stream=stream)
+
+        @cute.kernel
+        def kernel(
+            self,
+            idx_ptr: Int64,
+            idx_stride: Int64,
+            u_ptr: Int64,
+            u_stride: Int64,
+            m_ptr: Int64,
+            m_stride: Int64,
+            cnt_ptr: Int64,
+        ):
+            tid, _, _ = cute.arch.thread_idx()
+            t, _, _ = cute.arch.block_idx()
+
+            smem = _SmemAllocator()
+            ht_key = smem.allocate_tensor(Int32, cute.make_layout((self.table_size,)), byte_alignment=16)
+            ht_slot = smem.allocate_tensor(Int32, cute.make_layout((self.table_size,)), byte_alignment=16)
+            sm_mask = smem.allocate_tensor(Int32, cute.make_layout((self.mask_words,)), byte_alignment=16)
+            sm_cnt = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
+
+            key_base = ht_key.iterator.toint()
+            slot_base = ht_slot.iterator.toint()
+            mask_base = sm_mask.iterator.toint()
+            cnt_base = sm_cnt.iterator.toint()
+
+            tmask = Int32(self.table_size - 1)
+            empty_k = Int32(-1)
+
+            for it in cutlass.range_constexpr(self.table_size // self.threads):
+                i = it * self.threads + tid
+                _st_s_i32(key_base + i * Int32(4), empty_k)
+                _st_s_i32(slot_base + i * Int32(4), empty_k)
+            for it in cutlass.range_constexpr((self.mask_words + self.threads - 1) // self.threads):
+                i = it * self.threads + tid
+                if i < self.mask_words:
+                    _st_s_i32(mask_base + i * Int32(4), Int32(0))
+            if tid == 0:
+                _st_s_i32(cnt_base, Int32(0))
+            cute.arch.sync_threads()
+
+            t64 = Int64(t)
+            u_row = u_ptr + t64 * u_stride * Int64(4)
+            m_row = m_ptr + t64 * m_stride
+            row0 = t64 * Int64(self.w)
+
+            for r in cutlass.range_constexpr(self.w):
+                r_bit = Int32(1 << r)
+                in_row = idx_ptr + (row0 + Int64(r)) * idx_stride * Int64(4)
+                for it in cutlass.range_constexpr(self.topk // self.threads):
+                    k = it * self.threads + tid
+                    pos = _ld_g_i32(in_row + Int64(k) * Int64(4))
+                    if pos >= 0:
+                        h = _hash_u32(pos, tmask)
+                        done = Int32(0)
+                        slot = Int32(0)
+                        while done == 0:
+                            old = _atom_shared_cas_i32(key_base + h * Int32(4), empty_k, pos)
+                            if old == empty_k:
+                                slot = _atom_shared_add_i32(cnt_base, Int32(1))
+                                _st_s_vol_i32(slot_base + h * Int32(4), slot)
+                                _st_g_i32(u_row + Int64(slot) * Int64(4), pos)
+                                done = Int32(1)
+                            elif old == pos:
+                                slot = _ld_s_vol_i32(slot_base + h * Int32(4))
+                                while slot < Int32(0):
+                                    slot = _ld_s_vol_i32(slot_base + h * Int32(4))
+                                done = Int32(1)
+                            else:
+                                h = (h + Int32(1)) & tmask
+                        word_idx = slot >> Int32(2)
+                        byte_sh = (slot & Int32(3)) << Int32(3)
+                        _atom_shared_or_i32(mask_base + word_idx * Int32(4), r_bit << byte_sh)
+                cute.arch.sync_threads()
+
+            tot = _ld_s_i32(cnt_base)
+            if tid == 0:
+                _st_g_i32(cnt_ptr + t64 * Int64(4), tot)
+            n_words = (tot + Int32(3)) >> Int32(2)
+            for it in cutlass.range_constexpr((self.mask_words + self.threads - 1) // self.threads):
+                wi = it * self.threads + tid
+                if wi < n_words:
+                    wval = _ld_s_i32(mask_base + wi * Int32(4))
+                    s0 = wi * Int32(4)
+                    if s0 + Int32(3) < tot:
+                        _st_g_i32(m_row + Int64(s0), wval)
+                    else:
+                        for b in cutlass.range_constexpr(4):
+                            if s0 + Int32(b) < tot:
+                                _st_g_u8(m_row + Int64(s0 + Int32(b)), (wval >> Int32(b * 8)) & Int32(0xFF))
+
+    @functools.lru_cache(maxsize=16)
+    def _compile_mtp_union_hash(w: int, topk: int):
+        k = MtpUnionHashSm90Kernel(w=w, topk=topk)
+        k.kernel.set_name_prefix(
+            MtpUnionHashSm90Kernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+        )
+        s = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False)
+        return cute.compile(
+            k, Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int32(0), s
+        )
+
+
+def mtp_union_hash_sm90(
+    indices: torch.Tensor,
+    scratch: torch.Tensor,
+    union: torch.Tensor,
+    union_mask: torch.Tensor,
+    union_count: torch.Tensor,
+    w: int,
+) -> torch.Tensor:
+    """SMEM hash union for w <= 4 MTP verify rows (falls back to Triton sort if unsupported)."""
+    n_rows, topk = indices.shape
+    num_tiles = n_rows // w
+    if num_tiles == 0:
+        return union_count
+    if _HAS_CUTE_HASH and 2 <= w <= 4 and (topk % 256) == 0 and (w * topk) <= 8192:
+        from cuda.bindings import driver as _drv
+
+        fn = _compile_mtp_union_hash(w, topk)
+        stream = _drv.CUstream(torch.cuda.current_stream(indices.device).cuda_stream)
+        fn(
+            Int64(indices.data_ptr()),
+            Int64(indices.stride(0)),
+            Int64(union.data_ptr()),
+            Int64(union.stride(0)),
+            Int64(union_mask.data_ptr()),
+            Int64(union_mask.stride(0)),
+            Int64(union_count.data_ptr()),
+            Int32(num_tiles),
+            stream,
+        )
+        return union_count
+    return mtp_union_smem_sm90(indices, scratch, union, union_mask, union_count, w)
 
 
 @triton.jit

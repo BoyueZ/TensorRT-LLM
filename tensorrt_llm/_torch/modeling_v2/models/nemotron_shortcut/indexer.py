@@ -33,7 +33,7 @@ from .ops.attention.index_key_store import index_key_store
 from .ops.attention.index_pool_rows import index_pool_rows
 from .ops.attention.index_scores import index_scores
 from .ops.attention.index_topk_rows import _zero_row_starts, index_topk_rows
-from .ops.attention.index_union_sm90 import index_union_sm90, mtp_union_smem_sm90
+from .ops.attention.index_union_sm90 import index_union_sm90, mtp_union_hash_sm90, mtp_union_smem_sm90
 from .ops.attention.union_sparse_attention_sm90 import (
     sm90_union_bq,
     union_sparse_attention_bf16_sm90,
@@ -539,11 +539,11 @@ class IndexPlan:
         ):
             w = self.verify_width
             n_reqs = q.shape[0] // w
-            if n_reqs > 0 and n_reqs * w == q.shape[0] and n_reqs * kv_heads >= 384:
+            if w >= 4 and n_reqs > 0 and n_reqs * w == q.shape[0] and n_reqs * kv_heads >= 256:
                 selected = self.select(layer, index_q)
                 mtp = self.buffers.mtp_union
                 row0, rsz = self.decode_tiles
-                mtp_union_smem_sm90(
+                mtp_union_hash_sm90(
                     selected,
                     mtp.scratch[:n_reqs],
                     mtp.union[:n_reqs],

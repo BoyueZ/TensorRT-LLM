@@ -21,6 +21,7 @@ from .mxfp8_sm90 import _align_mxfp8_1x32_to_128x128_kernel
 _DG_MASKED_SCRATCH: dict[tuple, dict[str, torch.Tensor]] = {}
 _CONTIG_NEG1_SUPPORT: dict[int, bool] = {}
 _USE_CONTIG_ZERO_SYNC = os.environ.get("TLLM_SHORTCUT_SM90_CONTIG_ZERO_SYNC", "1") != "0"
+_USE_MASKED_V2 = os.environ.get("TLLM_SHORTCUT_SM90_MASKED_MOE_V2", "1") != "0"
 
 
 def align_experts_1x32_to_128x128_inplace(
@@ -269,6 +270,173 @@ def _masked_gather_sum_kernel(
     tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, acc, mask=mask)
 
 
+@triton.jit
+def _masked_assign_slots_v2_kernel(
+    expert_ids_ptr,
+    scores_ptr,
+    masked_m_ptr,
+    pair_e_ptr,
+    pair_slot_ptr,
+    slot_tok_ptr,
+    slot_score_ptr,
+    n_pairs,
+    ep_start,
+    num_local,
+    max_m,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Assign per-expert slots while recording (e, slot) -> (tok, score) for coalesced expert-centric tiles."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_pairs
+    e = tl.load(expert_ids_ptr + offs, mask=mask, other=-1) - ep_start
+    valid = mask & (e >= 0) & (e < num_local)
+    slot = tl.atomic_add(masked_m_ptr + tl.where(valid, e, 0), tl.where(valid, 1, 0), mask=valid)
+    ok = valid & (slot < max_m)
+    tl.store(pair_e_ptr + offs, tl.where(ok, e, -1), mask=mask)
+    tl.store(pair_slot_ptr + offs, tl.where(ok, slot, -1), mask=mask)
+    sc = tl.load(scores_ptr + offs, mask=ok, other=0.0).to(tl.float32)
+    dst = e.to(tl.int64) * max_m + slot.to(tl.int64)
+    tl.store(slot_tok_ptr + tl.where(ok, dst, 0), (offs // TOPK).to(tl.int32), mask=ok)
+    tl.store(slot_score_ptr + tl.where(ok, dst, 0), sc, mask=ok)
+
+
+@triton.jit
+def _masked_scatter_fp8_expert_tile_kernel(
+    xq_ptr,
+    sx_ptr,
+    masked_m_ptr,
+    slot_tok_ptr,
+    a_out_ptr,
+    sa_out_ptr,
+    max_m,
+    xq_stride_t,
+    sx_stride_k,
+    a_stride_e,
+    a_stride_m,
+    sa_stride_e,
+    sa_stride_k,
+    BM: tl.constexpr,
+):
+    e = tl.program_id(0)
+    m_tile = tl.program_id(1)
+    kb = tl.program_id(2)
+    m_e = tl.load(masked_m_ptr + e)
+    s0 = m_tile * BM
+    if s0 >= m_e:
+        return
+    s_offs = s0 + tl.arange(0, BM)
+    s_mask = s_offs < m_e
+    e64 = e.to(tl.int64)
+    kb64 = kb.to(tl.int64)
+    toks = tl.load(slot_tok_ptr + e64 * max_m + s_offs, mask=s_mask, other=0).to(tl.int64)
+    k_offs = kb * 128 + tl.arange(0, 128)
+    q = tl.load(xq_ptr + toks[:, None] * xq_stride_t + k_offs[None, :], mask=s_mask[:, None])
+    s = tl.load(sx_ptr + kb64 * sx_stride_k + toks, mask=s_mask, other=0.0)
+    tl.store(
+        a_out_ptr + e64 * a_stride_e + s_offs[:, None].to(tl.int64) * a_stride_m + k_offs[None, :],
+        q,
+        mask=s_mask[:, None],
+    )
+    tl.store(sa_out_ptr + e64 * sa_stride_e + kb64 * sa_stride_k + s_offs.to(tl.int64), s, mask=s_mask)
+
+
+@triton.jit
+def _masked_act_quant_expert_tile_kernel(
+    h_ptr,
+    masked_m_ptr,
+    slot_score_ptr,
+    a2_out_ptr,
+    sa2_out_ptr,
+    max_m,
+    h_stride_e,
+    h_stride_m,
+    a2_stride_e,
+    a2_stride_m,
+    sa2_stride_e,
+    sa2_stride_k,
+    CLAMP: tl.constexpr,
+    INV_CLAMP: tl.constexpr,
+    BM: tl.constexpr,
+):
+    e = tl.program_id(0)
+    m_tile = tl.program_id(1)
+    kb = tl.program_id(2)
+    m_e = tl.load(masked_m_ptr + e)
+    s0 = m_tile * BM
+    if s0 >= m_e:
+        return
+    s_offs = s0 + tl.arange(0, BM)
+    s_mask = s_offs < m_e
+    e64 = e.to(tl.int64)
+    kb64 = kb.to(tl.int64)
+    k_offs = kb * 128 + tl.arange(0, 128)
+    sc = tl.load(slot_score_ptr + e64 * max_m + s_offs, mask=s_mask, other=0.0).to(tl.float32)
+    v = tl.load(
+        h_ptr + e64 * h_stride_e + s_offs[:, None].to(tl.int64) * h_stride_m + k_offs[None, :],
+        mask=s_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    pos_v = tl.maximum(v, 0.0)
+    lim = tl.where(
+        v > 0.0,
+        (CLAMP * _tanh_approx_sm90(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32),
+        0.0,
+    )
+    sq = (lim * lim).to(tl.bfloat16).to(tl.float32) * sc[:, None]
+    amax = tl.maximum(tl.max(tl.abs(sq), axis=1), 1e-12)
+    scale = amax * (1.0 / 448.0)
+    q = (sq * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv)
+    tl.store(
+        a2_out_ptr + e64 * a2_stride_e + s_offs[:, None].to(tl.int64) * a2_stride_m + k_offs[None, :],
+        q,
+        mask=s_mask[:, None],
+    )
+    tl.store(sa2_out_ptr + e64 * sa2_stride_e + kb64 * sa2_stride_k + s_offs.to(tl.int64), scale, mask=s_mask)
+
+
+@triton.jit
+def _masked_gather_sum_reset_kernel(
+    y_ptr,
+    pair_e_ptr,
+    pair_slot_ptr,
+    masked_m_ptr,
+    out_ptr,
+    T,
+    N,
+    E_loc,
+    y_stride_e,
+    y_stride_m,
+    out_stride_t,
+    TOPK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    E_PAD: tl.constexpr,
+):
+    """Token-centric unpermute + sum across TOPK local experts with inline masked_m zero-reset."""
+    tok = tl.program_id(0)
+    nb = tl.program_id(1)
+    if tok == 0 and nb == 0:
+        eo = tl.arange(0, E_PAD)
+        tl.store(masked_m_ptr + eo, 0, mask=eo < E_loc)
+    if tok >= T:
+        return
+    n_offs = nb * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = n_offs < N
+    base_p = tok.to(tl.int64) * TOPK
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for k in tl.static_range(TOPK):
+        e = tl.load(pair_e_ptr + base_p + k)
+        if e >= 0:
+            slot = tl.load(pair_slot_ptr + base_p + k).to(tl.int64)
+            val = tl.load(
+                y_ptr + e.to(tl.int64) * y_stride_e + slot * y_stride_m + n_offs,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            acc += val
+    tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, acc, mask=mask)
+
+
 def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T):
     """Single grow-only contiguous scratch per (dev, E_loc, latent, inter) — satisfies DeepGEMM stride(0)==M*K."""
     key = (dev, E_loc, latent, inter)
@@ -281,9 +449,11 @@ def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T):
             cap_m=cap_m,
             cap_p=cap_p,
             cap_t=cap_t,
-            masked_m=torch.empty((E_loc,), dtype=torch.int32, device=dev),
+            masked_m=torch.zeros((E_loc,), dtype=torch.int32, device=dev),
             pair_e=torch.empty((cap_p,), dtype=torch.int32, device=dev),
             pair_slot=torch.empty((cap_p,), dtype=torch.int32, device=dev),
+            slot_tok=torch.empty((E_loc * cap_m,), dtype=torch.int32, device=dev),
+            slot_score=torch.empty((E_loc * cap_m,), dtype=torch.float32, device=dev),
             xq_flat=torch.empty((cap_t * latent,), dtype=torch.float8_e4m3fn, device=dev),
             sx_flat=torch.empty(((latent // 128) * cap_t,), dtype=torch.float32, device=dev),
             a1_flat=torch.empty((E_loc * cap_m * latent,), dtype=torch.float8_e4m3fn, device=dev),
@@ -298,6 +468,8 @@ def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T):
         masked_m=b["masked_m"],
         pair_e=b["pair_e"][:n_pairs],
         pair_slot=b["pair_slot"][:n_pairs],
+        slot_tok=b["slot_tok"][: E_loc * max_m],
+        slot_score=b["slot_score"][: E_loc * max_m],
         xq=b["xq_flat"][: T * latent].view(T, latent),
         sx=b["sx_flat"][: (latent // 128) * T].view(latent // 128, T),
         a1=b["a1_flat"][: E_loc * max_m * latent].view(E_loc, max_m, latent),
@@ -323,18 +495,20 @@ def deepgemm_moe_masked_sm90(
     *,
     x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """100% CUDA-graph-safe masked DeepGEMM MoE (single-pass or pre-quantized x, zero-atomic gather-sum)."""
+    """100% CUDA-graph-safe masked DeepGEMM MoE (expert-centric v2 for DEP4/DEP8 E_loc<=64, v1 for E_loc>64)."""
     from tensorrt_llm import deep_gemm
 
     ref = x_fp8[0] if x_fp8 is not None else x
     assert ref is not None
     T, latent = ref.shape
+    dev = ref.device
+    if T == 0:
+        return torch.empty((0, latent), dtype=torch.float32, device=dev)
     topk = expert_ids.shape[1]
     n_pairs = T * topk
     E_loc, inter, _ = up_w_128.shape
     E_tot = int(num_experts) if num_experts is not None and num_experts >= E_loc else E_loc
     ep_start = ep_rank * E_loc
-    dev = ref.device
 
     exp_m = max(1, (n_pairs + E_tot - 1) // E_tot)
     # Top-k experts per token are distinct, so no local expert can ever receive more than T tokens.
@@ -342,16 +516,10 @@ def deepgemm_moe_masked_sm90(
     max_m = max(64, ((min(T, 512) + 63) // 64) * 64)
     b = _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T)
     masked_m = b["masked_m"]
-    masked_m.zero_()
     pair_e, pair_slot = b["pair_e"], b["pair_slot"]
+    a1, sa1_cm, h1 = b["a1"], b["sa1_cm"], b["h1"]
+    a2, sa2_cm, y2 = b["a2"], b["sa2_cm"], b["y2"]
 
-    _masked_assign_slots_kernel[(triton.cdiv(n_pairs, 256),)](
-        expert_ids, masked_m, pair_e, pair_slot, n_pairs, ep_start, E_loc, max_m, BLOCK=256, num_warps=4
-    )
-    if T > max_m:
-        _masked_clamp_m_kernel[(1,)](
-            masked_m, E_loc, max_m, E_PAD=triton.next_power_of_2(max(E_loc, 16)), num_warps=4
-        )
     if x_fp8 is not None:
         xq, sx = x_fp8
     else:
@@ -361,8 +529,104 @@ def deepgemm_moe_masked_sm90(
         _quant_x_1x128_kernel[(triton.cdiv(T, bt), latent // 128)](
             x, xq, sx, T, x.stride(0), xq.stride(0), sx.stride(0), BLOCK_T=bt, num_warps=4
         )
+
+    use_v2 = _USE_MASKED_V2 and E_loc <= 64
+    if use_v2:
+        slot_tok, slot_score = b["slot_tok"], b["slot_score"]
+        bm = 8 if T <= 96 else 16
+        m_tiles = triton.cdiv(max_m, bm)
+        _masked_assign_slots_v2_kernel[(triton.cdiv(n_pairs, 256),)](
+            expert_ids,
+            scores,
+            masked_m,
+            pair_e,
+            pair_slot,
+            slot_tok,
+            slot_score,
+            n_pairs,
+            ep_start,
+            E_loc,
+            max_m,
+            TOPK=topk,
+            BLOCK=256,
+            num_warps=4,
+        )
+        if T > max_m:
+            _masked_clamp_m_kernel[(1,)](
+                masked_m, E_loc, max_m, E_PAD=triton.next_power_of_2(max(E_loc, 16)), num_warps=4
+            )
+        _masked_scatter_fp8_expert_tile_kernel[(E_loc, m_tiles, latent // 128)](
+            xq,
+            sx,
+            masked_m,
+            slot_tok,
+            a1,
+            sa1_cm,
+            max_m,
+            xq.stride(0),
+            sx.stride(0),
+            a1.stride(0),
+            a1.stride(1),
+            sa1_cm.stride(0),
+            sa1_cm.stride(1),
+            BM=bm,
+            num_warps=4,
+        )
+        sa1 = sa1_cm.transpose(1, 2)
+        deep_gemm.m_grouped_fp8_gemm_nt_masked(
+            (a1, sa1), (up_w_128, up_s_128), h1, masked_m, exp_m, disable_ue8m0_cast=True
+        )
+        _masked_act_quant_expert_tile_kernel[(E_loc, m_tiles, inter // 128)](
+            h1,
+            masked_m,
+            slot_score,
+            a2,
+            sa2_cm,
+            max_m,
+            h1.stride(0),
+            h1.stride(1),
+            a2.stride(0),
+            a2.stride(1),
+            sa2_cm.stride(0),
+            sa2_cm.stride(1),
+            CLAMP=float(clamp),
+            INV_CLAMP=float(1.0 / clamp),
+            BM=bm,
+            num_warps=4,
+        )
+        sa2 = sa2_cm.transpose(1, 2)
+        deep_gemm.m_grouped_fp8_gemm_nt_masked(
+            (a2, sa2), (dn_w_128, dn_s_128), y2, masked_m, exp_m, disable_ue8m0_cast=True
+        )
+        out = torch.empty((T, latent), dtype=torch.float32, device=dev)
+        _masked_gather_sum_reset_kernel[(T, triton.cdiv(latent, 256))](
+            y2,
+            pair_e,
+            pair_slot,
+            masked_m,
+            out,
+            T,
+            latent,
+            E_loc,
+            y2.stride(0),
+            y2.stride(1),
+            out.stride(0),
+            TOPK=topk,
+            BLOCK_N=256,
+            E_PAD=triton.next_power_of_2(max(E_loc, 16)),
+            num_warps=4,
+        )
+        return out
+
+    masked_m.zero_()
+    _masked_assign_slots_kernel[(triton.cdiv(n_pairs, 256),)](
+        expert_ids, masked_m, pair_e, pair_slot, n_pairs, ep_start, E_loc, max_m, BLOCK=256, num_warps=4
+    )
+    if T > max_m:
+        _masked_clamp_m_kernel[(1,)](
+            masked_m, E_loc, max_m, E_PAD=triton.next_power_of_2(max(E_loc, 16)), num_warps=4
+        )
     bp = 8
-    a1, sa1_cm, h1 = b["a1"], b["sa1_cm"], b["h1"]
     _masked_scatter_fp8_kernel[(triton.cdiv(n_pairs, bp), latent // 128)](
         xq, sx, pair_e, pair_slot, a1, sa1_cm, n_pairs,
         xq.stride(0), sx.stride(0), a1.stride(0), a1.stride(1), sa1_cm.stride(0), sa1_cm.stride(1),
@@ -373,7 +637,6 @@ def deepgemm_moe_masked_sm90(
         (a1, sa1), (up_w_128, up_s_128), h1, masked_m, exp_m, disable_ue8m0_cast=True
     )
 
-    a2, sa2_cm, y2 = b["a2"], b["sa2_cm"], b["y2"]
     _masked_act_quant_1x128_kernel[(triton.cdiv(n_pairs, bp), inter // 128)](
         h1, scores, pair_e, pair_slot, a2, sa2_cm, n_pairs,
         h1.stride(0), h1.stride(1), a2.stride(0), a2.stride(1), sa2_cm.stride(0), sa2_cm.stride(1),

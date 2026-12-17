@@ -664,6 +664,9 @@ class ShortcutDecoder(DecoderModel):
                     )
                 if _USE_SM90_MOE_OVERLAP and self._moe_stream is None and len(self._layers) > 0:
                     self._moe_stream = torch.cuda.Stream(device=dev)
+                    from .ops.gemm.mxfp8_sm90 import register_dense128_side_stream
+
+                    register_dense128_side_stream(self._moe_stream)
                     self._fork_evs = [torch.cuda.Event() for _ in range(len(self._layers))]
                     self._join_evs = [torch.cuda.Event() for _ in range(len(self._layers))]
                     self._mtp_fork_ev = torch.cuda.Event()

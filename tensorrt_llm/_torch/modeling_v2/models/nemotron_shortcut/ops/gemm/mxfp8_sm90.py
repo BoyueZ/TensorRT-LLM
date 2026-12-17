@@ -669,32 +669,275 @@ def align_dense_1x32_to_128x128(
     return w_128, s_128
 
 
-_DENSE128_SCRATCH: dict[tuple, dict[str, torch.Tensor]] = {}
+_DENSE128_SCRATCH: dict[tuple[torch.device, int], dict[str, torch.Tensor]] = {}
+_DENSE128_SIDE_STREAMS: set[int] = set()
+_USE_SMALLM_DENSE128 = os.environ.get("TLLM_SHORTCUT_SM90_SMALLM_DENSE128", "1") != "0"
 
 
-def _get_dense128_scratch(dev: torch.device, stream_id: int, M: int, K: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-(device, stream) grow-only scratch for DeepGEMM 1x128 activation quant (zero alloc churn)."""
-    M_pad = ((M + 3) // 4) * 4
-    key = (dev, stream_id)
+def register_dense128_side_stream(stream: torch.cuda.Stream) -> None:
+    """Register an overlapped side stream (e.g. _moe_stream) to use an isolated scratch slot."""
+    _DENSE128_SIDE_STREAMS.add(int(stream.cuda_stream))
+
+
+@triton.jit
+def _gpu_threadfence(dummy):
+    return tl.inline_asm_elementwise(
+        "fence.acq_rel.gpu; mov.b32 $0, $1;",
+        "=r,r",
+        [dummy],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _dense128_fp8_smallm_kernel(
+    aq_ptr,
+    sa_ptr,
+    w_ptr,
+    sw_ptr,
+    out_ptr,
+    part_ptr,
+    cnt_ptr,
+    M,
+    N,
+    K,
+    aq_sm,
+    sa_sk,
+    w_sn,
+    sw_sn,
+    out_sm,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    m_offs = tl.arange(0, BM)
+    n_offs = pid_n * BN + tl.arange(0, BN)
+    m_mask = m_offs < M
+    n_mask = n_offs < N
+    n_blk = (pid_n * BN) // 128
+
+    num_kb = K // 128
+    kb_per = tl.cdiv(num_kb, SPLIT_K)
+    kb_lo = pid_k * kb_per
+    kb_hi = tl.minimum(kb_lo + kb_per, num_kb)
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    k_loc = tl.arange(0, 128)
+    for kb in range(kb_lo, kb_hi):
+        k_offs = kb * 128 + k_loc
+        a = tl.load(
+            aq_ptr + m_offs[:, None].to(tl.int64) * aq_sm + k_offs[None, :],
+            mask=m_mask[:, None],
+            other=0.0,
+        )
+        w = tl.load(
+            w_ptr + n_offs[:, None].to(tl.int64) * w_sn + k_offs[None, :],
+            mask=n_mask[:, None],
+            other=0.0,
+        )
+        sa = tl.load(sa_ptr + kb.to(tl.int64) * sa_sk + m_offs, mask=m_mask, other=0.0)
+        sw = tl.load(sw_ptr + n_blk.to(tl.int64) * sw_sn + kb)
+        tile = tl.dot(a, tl.trans(w), out_dtype=tl.float32)
+        acc += tile * (sa[:, None] * sw)
+
+    if SPLIT_K == 1:
+        tl.store(
+            out_ptr + m_offs[:, None].to(tl.int64) * out_sm + n_offs[None, :],
+            acc.to(tl.bfloat16),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+    else:
+        p_stride_s = M * N
+        tl.store(
+            part_ptr
+            + pid_k.to(tl.int64) * p_stride_s
+            + m_offs[:, None].to(tl.int64) * N
+            + n_offs[None, :],
+            acc,
+            mask=m_mask[:, None] & n_mask[None, :],
+            cache_modifier=".cg",
+        )
+        _ = _gpu_threadfence(pid_n)
+        tl.debug_barrier()
+        old = tl.atomic_add(cnt_ptr + pid_n, 1, sem="acq_rel", scope="gpu")
+        if old == SPLIT_K - 1:
+            tl.store(cnt_ptr + pid_n, 0, cache_modifier=".cg")
+            tot = tl.zeros((BM, BN), dtype=tl.float32)
+            for s in tl.static_range(0, SPLIT_K):
+                tot += tl.load(
+                    part_ptr
+                    + s * p_stride_s
+                    + m_offs[:, None].to(tl.int64) * N
+                    + n_offs[None, :],
+                    mask=m_mask[:, None] & n_mask[None, :],
+                    other=0.0,
+                    cache_modifier=".cg",
+                )
+            tl.store(
+                out_ptr + m_offs[:, None].to(tl.int64) * out_sm + n_offs[None, :],
+                tot.to(tl.bfloat16),
+                mask=m_mask[:, None] & n_mask[None, :],
+            )
+
+
+@triton.jit
+def _dense128_w8a16_smallm_kernel(
+    x_ptr,
+    w_ptr,
+    sw_ptr,
+    out_ptr,
+    part_ptr,
+    cnt_ptr,
+    M,
+    N,
+    K,
+    x_sm,
+    w_sn,
+    sw_sn,
+    out_sm,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    m_offs = tl.arange(0, BM)
+    n_offs = pid_n * BN + tl.arange(0, BN)
+    m_mask = m_offs < M
+    n_mask = n_offs < N
+    n_blk = (pid_n * BN) // 128
+
+    num_kb = K // 128
+    kb_per = tl.cdiv(num_kb, SPLIT_K)
+    kb_lo = pid_k * kb_per
+    kb_hi = tl.minimum(kb_lo + kb_per, num_kb)
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    k_loc = tl.arange(0, 128)
+    for kb in range(kb_lo, kb_hi):
+        k_offs = kb * 128 + k_loc
+        x = tl.load(
+            x_ptr + m_offs[:, None].to(tl.int64) * x_sm + k_offs[None, :],
+            mask=m_mask[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+        w = tl.load(
+            w_ptr + n_offs[:, None].to(tl.int64) * w_sn + k_offs[None, :],
+            mask=n_mask[:, None],
+            other=0.0,
+        ).to(tl.bfloat16)
+        sw = tl.load(sw_ptr + n_blk.to(tl.int64) * sw_sn + kb)
+        tile = tl.dot(x, tl.trans(w), out_dtype=tl.float32)
+        acc += tile * sw
+
+    if SPLIT_K == 1:
+        tl.store(
+            out_ptr + m_offs[:, None].to(tl.int64) * out_sm + n_offs[None, :],
+            acc.to(tl.bfloat16),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+    else:
+        p_stride_s = M * N
+        tl.store(
+            part_ptr
+            + pid_k.to(tl.int64) * p_stride_s
+            + m_offs[:, None].to(tl.int64) * N
+            + n_offs[None, :],
+            acc,
+            mask=m_mask[:, None] & n_mask[None, :],
+            cache_modifier=".cg",
+        )
+        _ = _gpu_threadfence(pid_n)
+        tl.debug_barrier()
+        old = tl.atomic_add(cnt_ptr + pid_n, 1, sem="acq_rel", scope="gpu")
+        if old == SPLIT_K - 1:
+            tl.store(cnt_ptr + pid_n, 0, cache_modifier=".cg")
+            tot = tl.zeros((BM, BN), dtype=tl.float32)
+            for s in tl.static_range(0, SPLIT_K):
+                tot += tl.load(
+                    part_ptr
+                    + s * p_stride_s
+                    + m_offs[:, None].to(tl.int64) * N
+                    + n_offs[None, :],
+                    mask=m_mask[:, None] & n_mask[None, :],
+                    other=0.0,
+                    cache_modifier=".cg",
+                )
+            tl.store(
+                out_ptr + m_offs[:, None].to(tl.int64) * out_sm + n_offs[None, :],
+                tot.to(tl.bfloat16),
+                mask=m_mask[:, None] & n_mask[None, :],
+            )
+
+
+def _dense128_stream_slot(dev: torch.device) -> int:
+    sid = int(torch.cuda.current_stream(dev).cuda_stream)
+    return 1 if sid in _DENSE128_SIDE_STREAMS else 0
+
+
+def _alloc_dense128_entry(dev: torch.device, cap_e: int, cap_s: int) -> dict[str, torch.Tensor]:
+    return dict(
+        aq_buf=torch.empty((cap_e,), dtype=torch.float8_e4m3fn, device=dev),
+        sa_buf=torch.empty((cap_s,), dtype=torch.float32, device=dev),
+        part_buf=torch.empty((4 * 32 * 5120,), dtype=torch.float32, device=dev),
+        cnt_buf=torch.zeros((512,), dtype=torch.int32, device=dev),
+    )
+
+
+def _get_dense128_scratch_entry(dev: torch.device, need_elems: int, need_scales: int) -> dict[str, torch.Tensor] | None:
+    slot = _dense128_stream_slot(dev)
+    key = (dev, slot)
     b = _DENSE128_SCRATCH.get(key)
-    need_elems = M * K
-    need_scales = (K // 128) * M_pad
     if b is None or b["aq_buf"].numel() < need_elems or b["sa_buf"].numel() < need_scales:
         if torch.cuda.is_current_stream_capturing():
-            return (
-                torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev),
-                torch.empty((K // 128, M_pad), dtype=torch.float32, device=dev),
-            )
+            return None
         cap_e = max(need_elems, b["aq_buf"].numel() if b is not None else 0, 512 * 8192)
         cap_s = max(need_scales, b["sa_buf"].numel() if b is not None else 0, 64 * 512)
-        b = dict(
-            aq_buf=torch.empty((cap_e,), dtype=torch.float8_e4m3fn, device=dev),
-            sa_buf=torch.empty((cap_s,), dtype=torch.float32, device=dev),
-        )
+        b = _alloc_dense128_entry(dev, cap_e, cap_s)
         _DENSE128_SCRATCH[key] = b
+        other_key = (dev, 1 - slot)
+        if other_key not in _DENSE128_SCRATCH:
+            _DENSE128_SCRATCH[other_key] = _alloc_dense128_entry(dev, 512 * 8192, 64 * 512)
+    return b
+
+
+def _get_dense128_scratch(dev: torch.device, M: int, K: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-(device, stream-slot) grow-only scratch for DeepGEMM 1x128 activation quant."""
+    M_pad = ((M + 3) // 4) * 4
+    need_elems = M * K
+    need_scales = (K // 128) * M_pad
+    b = _get_dense128_scratch_entry(dev, need_elems, need_scales)
+    if b is None:
+        return (
+            torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev),
+            torch.empty((K // 128, M_pad), dtype=torch.float32, device=dev),
+        )
     aq = b["aq_buf"][:need_elems].view(M, K)
     sa_cm = b["sa_buf"][:need_scales].view(K // 128, M_pad)
     return aq, sa_cm
+
+
+def _get_dense128_smallm_bufs(
+    dev: torch.device, split_k: int, M: int, N: int, n_blocks: int
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    slot = _dense128_stream_slot(dev)
+    b = _DENSE128_SCRATCH.get((dev, slot))
+    need_p = split_k * M * N
+    if b is None or b["part_buf"].numel() < need_p or b["cnt_buf"].numel() < n_blocks:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        b = _get_dense128_scratch_entry(dev, 512 * 8192, 64 * 512)
+        if b is None:
+            return None
+        if b["part_buf"].numel() < need_p:
+            b["part_buf"] = torch.empty((need_p,), dtype=torch.float32, device=dev)
+        if b["cnt_buf"].numel() < n_blocks:
+            b["cnt_buf"] = torch.zeros((n_blocks,), dtype=torch.int32, device=dev)
+    return b["part_buf"], b["cnt_buf"]
 
 
 def mxfp8_sm90_quant_1x128_colmajor(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -719,13 +962,64 @@ def mxfp8_sm90_dense128_deepgemm_prequant(
     out_features: int | None = None,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Zero-quant-launch DeepGEMM SM90 FP8 Tensor Core GEMM consuming pre-quantized (aq, sa_cm)."""
-    from tensorrt_llm import deep_gemm
-
-    M = aq.shape[0]
+    """Zero-quant-launch SM90 FP8 GEMM consuming pre-quantized (aq, sa_cm) with Split-K small-M fast path."""
+    M, K = aq.shape
     N_pad = weight_128.shape[0]
     N_orig = int(out_features) if out_features is not None else N_pad
-    out = torch.empty((M, N_pad), dtype=out_dtype, device=aq.device)
+    dev = aq.device
+
+    if (
+        _USE_SMALLM_DENSE128
+        and out_dtype == torch.bfloat16
+        and aq.stride(1) == 1
+        and sa_cm.stride(1) == 1
+        and 5 <= M <= 32
+        and K >= 4096
+        and (K % 128) == 0
+        and N_pad <= 5120
+        and (N_pad % 64) == 0
+        and (M <= 16 or (N_pad <= 1024 and M <= 32) or (N_pad <= 2048 and M <= 24))
+    ):
+        bm = 16 if M <= 16 else 32
+        if N_pad <= 1024:
+            bn, nw = (16, 2) if M > 24 else (32, 4)
+        elif N_pad <= 2048:
+            bn, nw = (64, 4) if M > 16 else (32, 4)
+        else:
+            bn, nw = 64, 4
+        sk = 4
+        n_blocks = triton.cdiv(N_orig, bn)
+        bufs = _get_dense128_smallm_bufs(dev, sk, M, N_orig, n_blocks)
+        if bufs is not None:
+            part_buf, cnt_buf = bufs
+            out = torch.empty((M, N_orig), dtype=torch.bfloat16, device=dev)
+            _dense128_fp8_smallm_kernel[(n_blocks, sk)](
+                aq,
+                sa_cm,
+                weight_128,
+                weight_scale_128,
+                out,
+                part_buf,
+                cnt_buf,
+                M,
+                N_orig,
+                K,
+                aq.stride(0),
+                sa_cm.stride(0),
+                weight_128.stride(0),
+                weight_scale_128.stride(0),
+                out.stride(0),
+                BM=bm,
+                BN=bn,
+                SPLIT_K=sk,
+                num_warps=nw,
+                num_stages=3,
+            )
+            return out
+
+    from tensorrt_llm import deep_gemm
+
+    out = torch.empty((M, N_pad), dtype=out_dtype, device=dev)
     deep_gemm.fp8_gemm_nt((aq, sa_cm[:, :M].t()), (weight_128, weight_scale_128), out, disable_ue8m0_cast=True)
     return out if N_pad == N_orig else out[:, :N_orig].contiguous()
 
@@ -736,15 +1030,52 @@ def mxfp8_sm90_dense128_deepgemm(
     weight_scale_128: torch.Tensor,
     out_features: int | None = None,
 ) -> torch.Tensor:
-    """Zero-overhead DeepGEMM SM90 FP8 Tensor Core GEMM (up to 1,231 TFLOPS) for pre-aligned 128x128 dense weights."""
-    from tensorrt_llm import deep_gemm
-
+    """Zero-overhead SM90 FP8 GEMM for pre-aligned 128x128 dense weights (Split-K W8A16 small-M + DeepGEMM)."""
     M, K = x.shape
     N_pad = weight_128.shape[0]
     N_orig = int(out_features) if out_features is not None else N_pad
     dev = x.device
-    stream_id = int(torch.cuda.current_stream(dev).cuda_stream)
-    aq, sa_cm = _get_dense128_scratch(dev, stream_id, M, K)
+
+    if (
+        _USE_SMALLM_DENSE128
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and 5 <= M <= 16
+        and (K % 128) == 0
+        and ((K >= 4096 and N_pad <= 2048) or (K == 1024 and N_pad <= 4096))
+    ):
+        sk = 4 if K >= 4096 else 1
+        bn = 32
+        n_blocks = triton.cdiv(N_orig, bn)
+        bufs = _get_dense128_smallm_bufs(dev, sk, M, N_orig, n_blocks)
+        if bufs is not None:
+            part_buf, cnt_buf = bufs
+            out = torch.empty((M, N_orig), dtype=torch.bfloat16, device=dev)
+            _dense128_w8a16_smallm_kernel[(n_blocks, sk)](
+                x,
+                weight_128,
+                weight_scale_128,
+                out,
+                part_buf,
+                cnt_buf,
+                M,
+                N_orig,
+                K,
+                x.stride(0),
+                weight_128.stride(0),
+                weight_scale_128.stride(0),
+                out.stride(0),
+                BM=16,
+                BN=bn,
+                SPLIT_K=sk,
+                num_warps=4,
+                num_stages=3,
+            )
+            return out
+
+    from tensorrt_llm import deep_gemm
+
+    aq, sa_cm = _get_dense128_scratch(dev, M, K)
     bm = 16
     _quant_fp8_1x128_colmajor_kernel[(triton.cdiv(M, bm), K // 128)](
         x, aq, sa_cm, M, K, x.stride(0), aq.stride(0), sa_cm.stride(0), BLOCK_M=bm, num_warps=4
