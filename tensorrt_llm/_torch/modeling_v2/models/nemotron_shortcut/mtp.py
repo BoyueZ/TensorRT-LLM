@@ -13,10 +13,7 @@ from torch.nn import functional as F
 from .attention_metadata import attention_step_args
 from .decoder import _USE_SM90_FUSE_TP_WR, rms_norm
 from .ops.clamped_relu2_triton import mtp_embed_eh_norm_sm90
-from .ops.moe.dep_lamport_sm90 import (
-    tp_lamport_ar_add_rmsnorm_sm90,
-    tp_lamport_ar_rmsnorm_sm90,
-)
+from .ops.moe.dep_lamport_sm90 import tp_lamport_ar_add_rmsnorm_sm90
 
 
 class DraftLayer:
@@ -176,19 +173,9 @@ class DraftLayer:
             )
             main_stream.wait_event(ev_join)
             mixed_local.record_stream(main_stream)
-            if (
-                core._tp_lam is not None
-                and not core.batch_invariant
-                and mixed_local.dtype == torch.float32
-                and 0 < mixed_local.shape[0] <= 64
-                and core._tp_lam.fits(mixed_local.numel())
-            ):
-                normed = tp_lamport_ar_rmsnorm_sm90(
-                    mixed_local, weights["fc2_norm"], core.eps, core._tp_lam
-                )
-            else:
-                normed = core._norm(core.tp_reduce(mixed_local), weights["fc2_norm"])
-            routed = core.mm(normed, weights["fc2_latent"])
+            routed = core._tp_ar_norm_mm(
+                mixed_local, weights["fc2_norm"], weights["fc2_latent"], core.tp_reduce
+            )
             if fuse_tp:
                 fused_m = tp_lamport_ar_add_rmsnorm_sm90(
                     shared_loc,

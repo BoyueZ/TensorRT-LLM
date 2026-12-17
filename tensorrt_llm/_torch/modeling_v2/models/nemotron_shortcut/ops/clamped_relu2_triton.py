@@ -76,7 +76,7 @@ def _clamped_relu2_fp8_1x128_colmajor_kernel(
     sq = (limited * limited).to(tl.bfloat16).to(tl.float32)
     amax = tl.maximum(tl.max(tl.abs(sq), axis=1), 1e-12)
     sc = amax * (1.0 / 448.0)
-    q = (sq * (448.0 / amax)[:, None]).to(tl.float8e4nv)
+    q = (sq * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv)
     tl.store(
         aq_ptr + rows[:, None].to(tl.int64) * aq_stride_r + cols[None, :],
         q,

@@ -46,7 +46,7 @@ _PREFILL_SCORE_BYTES = 1 << 30
 _DECODE_SCORE_BYTES = 1400 * (1 << 20)
 _SM90_BF16_UNION_PREFILL = os.environ.get("TLLM_SHORTCUT_SM90_BF16_UNION_PREFILL", "1") != "0"
 _SM90_BF16_UNION_MTP_DECODE = os.environ.get("TLLM_SHORTCUT_SM90_BF16_UNION_MTP_DECODE", "0") == "1"
-_SM90_FP8_INDEX_KEY = os.environ.get("TLLM_SHORTCUT_SM90_FP8_INDEX_KEY", "0") == "1"
+_SM90_FP8_INDEX_KEY = os.environ.get("TLLM_SHORTCUT_SM90_FP8_INDEX_KEY", "1") != "0"
 
 
 def _union_splits(num_tiles: int, num_sms: int, max_splits: int = 8) -> int:
@@ -539,7 +539,7 @@ class IndexPlan:
         ):
             w = self.verify_width
             n_reqs = q.shape[0] // w
-            if n_reqs > 0 and n_reqs * w == q.shape[0]:
+            if n_reqs > 0 and n_reqs * w == q.shape[0] and n_reqs * kv_heads >= 384:
                 selected = self.select(layer, index_q)
                 mtp = self.buffers.mtp_union
                 row0, rsz = self.decode_tiles

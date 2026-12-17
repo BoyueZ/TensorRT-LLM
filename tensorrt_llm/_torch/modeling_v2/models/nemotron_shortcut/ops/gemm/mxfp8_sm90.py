@@ -553,7 +553,7 @@ def _quant_fp8_1x128_colmajor_kernel(
     ).to(tl.float32)
     amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
     scale = amax * (1.0 / 448.0)
-    inv_scale = 448.0 / amax
+    inv_scale = tl.div_rn(448.0, amax)
     q = (x * inv_scale[:, None]).to(tl.float8e4nv)
     tl.store(q_ptr + m_offs[:, None].to(tl.int64) * q_stride_m + k_offs[None, :], q, mask=m_mask[:, None])
     tl.store(s_ptr + pid_k.to(tl.int64) * s_stride_k + m_offs, scale, mask=m_mask)

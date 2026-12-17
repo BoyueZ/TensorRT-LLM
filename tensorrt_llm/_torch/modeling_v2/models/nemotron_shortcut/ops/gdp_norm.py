@@ -107,7 +107,7 @@ def _gated_rmsnorm_fp8_pair(
 
     amax = tl.maximum(tl.maximum(tl.max(tl.abs(y0), axis=0), tl.max(tl.abs(y1), axis=0)), 1e-12)
     sc = amax * (1.0 / 448.0)
-    inv_sc = 448.0 / amax
+    inv_sc = tl.div_rn(448.0, amax)
     q0 = (y0 * inv_sc).to(tl.float8e4nv)
     q1 = (y1 * inv_sc).to(tl.float8e4nv)
     base_out = aq_ptr + row * (HEADS * DV)

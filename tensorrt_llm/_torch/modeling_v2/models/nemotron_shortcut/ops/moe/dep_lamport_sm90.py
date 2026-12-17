@@ -65,6 +65,7 @@ class DepLamportSm90:
     topk: int
     ag: _Ring
     rs: _Ring
+    ag_nvls: object = None
 
     def fits_rows(self, rows: int) -> bool:
         return 0 < rows <= self.max_rows
@@ -133,12 +134,26 @@ def build_dep_lamport_sm90(
     rs = _build_ring(mapping, world * rs_words_per_rank, device)
     if rs is None:
         return None
+    ag_nvls = None
+    try:
+        from .tp_nvls_sm90 import build_dep_nvls_ag_sm90
+
+        ag_nvls = build_dep_nvls_ag_sm90(mapping, latent, topk, max_rows=max_rows, device=device)
+    except Exception as exc:
+        logger.warning("SM90 DEP NVLS AG init skipped: %s", exc)
     logger.info(
         f"Nemotron Shortcut SM90 DEP{world} Lamport IPC active "
-        f"(rank={mapping.tp_rank}, max_rows={max_rows}, slots={SLOTS})"
+        f"(rank={mapping.tp_rank}, max_rows={max_rows}, slots={SLOTS}, ag_nvls={ag_nvls is not None})"
     )
     return DepLamportSm90(
-        rank=mapping.tp_rank, world=world, max_rows=max_rows, latent=latent, topk=topk, ag=ag, rs=rs
+        rank=mapping.tp_rank,
+        world=world,
+        max_rows=max_rows,
+        latent=latent,
+        topk=topk,
+        ag=ag,
+        rs=rs,
+        ag_nvls=ag_nvls,
     )
 
 
@@ -554,13 +569,525 @@ def dep_lamport_allgather_sm90(
 
 
 # ---------------------------------------------------------------------------
+# 1B. Wave 20: DEP FP8-Wire Packed AllGather (inline 1x128 FP8 quant + 1.87x less NVLink traffic)
+# ---------------------------------------------------------------------------
+@triton.jit(do_not_specialize=["m", "total_m", "rank", "slot_words"])
+def _dep_lamport_ag_fp8_kernel(
+    src_lat_i64,
+    src_ids,
+    src_w,
+    dst_xq_i32,
+    dst_sx,
+    dst_ids,
+    dst_w,
+    args,
+    state,
+    m,
+    total_m,
+    rank,
+    slot_words,
+    L_QUADS: tl.constexpr,
+    NB: tl.constexpr,
+    TOPK: tl.constexpr,
+    TOPK_PAD: tl.constexpr,
+    META_WORDS: tl.constexpr,
+    META_PAD: tl.constexpr,
+    WORLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Uniform DEP FP8-wire AllGather sharing the 4-slot lam.ag ring.
+
+    Each rank quantizes only its own m rows inline in registers (1x128 FP8 E4M3 + FP32 scale),
+    pushes (FP8x4, scale, ids, weights) = L//4 + L//128 + 2*TOPK words/row (1.87x smaller than BF16),
+    and polls all (WORLD-1)*m remote peer rows in parallel directly into DeepGEMM-ready (xq, sx).
+    """
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    slot = tl.load(state)
+    clear_slot = (slot + 2) % 4
+    local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
+    slot_off = slot.to(tl.int64) * slot_words
+    rank_stride = (slot_words // WORLD).to(tl.int64)
+    own0 = rank.to(tl.int64) * rank_stride
+
+    ROW_WORDS: tl.constexpr = L_QUADS + META_WORDS
+    w_idx = tl.arange(0, L_QUADS)
+    nb_idx = tl.arange(0, NB)
+    tk_idx = tl.arange(0, TOPK_PAD)
+    tk_ok = tk_idx < TOPK
+    m_idx = tl.arange(0, META_PAD)
+    m_ok = m_idx < META_WORDS
+    total_m64 = total_m.to(tl.int64)
+    my_o64 = rank.to(tl.int64) * m.to(tl.int64)
+
+    # 1. Quantize own rows inline in registers, store to local dst, and push packed FP8 rows to peers
+    for r in range(pid, m, nprog):
+        r64 = r.to(tl.int64)
+        v64 = tl.load(src_lat_i64 + r64 * L_QUADS + w_idx)
+        x0 = (v64 & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        x1 = ((v64 >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        x2 = ((v64 >> 32) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        x3 = ((v64 >> 48) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        x0_2 = tl.reshape(x0, [NB, 32])
+        x1_2 = tl.reshape(x1, [NB, 32])
+        x2_2 = tl.reshape(x2, [NB, 32])
+        x3_2 = tl.reshape(x3, [NB, 32])
+        m01 = tl.maximum(tl.abs(x0_2), tl.abs(x1_2))
+        m23 = tl.maximum(tl.abs(x2_2), tl.abs(x3_2))
+        amax = tl.maximum(tl.max(tl.maximum(m01, m23), axis=1), 1e-12)
+        sc = amax * (1.0 / 448.0)
+        inv_s = tl.div_rn(448.0, amax)[:, None]
+        b0 = (x0_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+        b1 = (x1_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+        b2 = (x2_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+        b3 = (x3_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+        pk = tl.reshape(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24), [L_QUADS])
+
+        dst_r = my_o64 + r64
+        tl.store(dst_xq_i32 + dst_r * L_QUADS + w_idx, pk)
+        tl.store(dst_sx + nb_idx.to(tl.int64) * total_m64 + dst_r, sc)
+
+        v_id = tl.load(src_ids + r64 * TOPK + tk_idx, mask=tk_ok, other=0)
+        v_wt = tl.load(src_w + r64 * TOPK + tk_idx, mask=tk_ok, other=0)
+        tl.store(dst_ids + dst_r * TOPK + tk_idx, v_id, mask=tk_ok)
+        tl.store(dst_w + dst_r * TOPK + tk_idx, v_wt, mask=tk_ok)
+
+        pk_p = tl.where(pk == _SENTINEL_C, 0, pk)
+        sc_i = sc.to(tl.int32, bitcast=True)
+        sc_p = tl.where(sc_i == _SENTINEL_C, _FALLBACK_C, sc_i)
+        id_p = tl.where(v_id == _SENTINEL_C, _FALLBACK_C, v_id)
+        wt_p = tl.where(v_wt == _SENTINEL_C, _FALLBACK_C, v_wt)
+
+        row_base = slot_off + own0 + r64 * ROW_WORDS
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+                p_row = peer + row_base
+                tl.store(p_row + w_idx, pk_p)
+                tl.store(p_row + L_QUADS + nb_idx, sc_p)
+                tl.store(p_row + L_QUADS + NB + tk_idx, id_p, mask=tk_ok)
+                tl.store(p_row + L_QUADS + NB + TOPK + tk_idx, wt_p, mask=tk_ok)
+
+    # 2. Poll all (WORLD - 1) * m remote peer rows in parallel across SMs
+    total_remote = (WORLD - 1) * m
+    for idx in range(pid, total_remote, nprog):
+        p_idx = idx // m
+        r = idx - p_idx * m
+        q = p_idx + tl.where(p_idx >= rank, 1, 0)
+        q64 = q.to(tl.int64)
+        r64 = r.to(tl.int64)
+        q_row = local + slot_off + q64 * rank_stride + r64 * ROW_WORDS
+
+        pk = tl.load(q_row + w_idx, volatile=True)
+        pending = tl.sum((pk == _SENTINEL_C).to(tl.int32), axis=0)
+        while pending > 0:
+            pk = tl.load(q_row + w_idx, volatile=True)
+            pending = tl.sum((pk == _SENTINEL_C).to(tl.int32), axis=0)
+
+        meta = tl.load(q_row + L_QUADS + m_idx, mask=m_ok, other=0, volatile=True)
+        mpend = tl.sum(((meta == _SENTINEL_C) & m_ok).to(tl.int32), axis=0)
+        while mpend > 0:
+            meta = tl.load(q_row + L_QUADS + m_idx, mask=m_ok, other=0, volatile=True)
+            mpend = tl.sum(((meta == _SENTINEL_C) & m_ok).to(tl.int32), axis=0)
+
+        dst_r = q64 * m.to(tl.int64) + r64
+        tl.store(dst_xq_i32 + dst_r * L_QUADS + w_idx, pk)
+        is_sc = m_idx < NB
+        is_id = (m_idx >= NB) & (m_idx < NB + TOPK)
+        is_wt = (m_idx >= NB + TOPK) & m_ok
+        tl.store(
+            dst_sx + m_idx.to(tl.int64) * total_m64 + dst_r,
+            meta.to(tl.float32, bitcast=True),
+            mask=is_sc,
+        )
+        tl.store(dst_ids + dst_r * TOPK + (m_idx - NB), meta, mask=is_id)
+        tl.store(dst_w + dst_r * TOPK + (m_idx - NB - TOPK), meta, mask=is_wt)
+
+    # 3. Post-poll exact per-peer clear of clear_slot = (slot + 2) % 4
+    offs = tl.arange(0, BLOCK)
+    prev_off = clear_slot.to(tl.int64) * slot_words
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            prev_q = tl.load(state + 8 + clear_slot * 8 + q)
+            q0 = q * rank_stride
+            for start in range(pid * BLOCK, prev_q, nprog * BLOCK):
+                w = start + offs
+                tl.store(
+                    local + prev_off + q0 + w,
+                    tl.full([BLOCK], _SENTINEL_C, tl.int32),
+                    mask=w < prev_q,
+                )
+
+    share_words = m * ROW_WORDS
+    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    if ticket == nprog - 1:
+        tl.store(state + 3 + slot, share_words)
+        tl.store(state + 3 + clear_slot, 0)
+        for q in tl.static_range(WORLD):
+            tl.store(state + 8 + slot * 8 + q, share_words)
+            tl.store(state + 8 + clear_slot * 8 + q, 0)
+        tl.store(state, (slot + 1) % 4)
+        tl.store(state + 2, 0)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+        "o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7",
+        "my_m", "my_o", "total_m", "max_share", "rank", "slot_words",
+    ]
+)
+def _dep_lamport_ag_ragged_fp8_kernel(
+    src_lat_i64,
+    src_ids,
+    src_w,
+    dst_xq_i32,
+    dst_sx,
+    dst_ids,
+    dst_w,
+    args,
+    state,
+    s0, s1, s2, s3, s4, s5, s6, s7,
+    o0, o1, o2, o3, o4, o5, o6, o7,
+    my_m,
+    my_o,
+    total_m,
+    max_share,
+    rank,
+    slot_words,
+    L_QUADS: tl.constexpr,
+    NB: tl.constexpr,
+    TOPK: tl.constexpr,
+    TOPK_PAD: tl.constexpr,
+    META_WORDS: tl.constexpr,
+    META_PAD: tl.constexpr,
+    WORLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Ragged DEP FP8-wire AllGather sharing the 4-slot lam.ag ring."""
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    slot = tl.load(state)
+    clear_slot = (slot + 2) % 4
+    local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
+    slot_off = slot.to(tl.int64) * slot_words
+    rank_stride = (slot_words // WORLD).to(tl.int64)
+    own0 = rank.to(tl.int64) * rank_stride
+
+    ROW_WORDS: tl.constexpr = L_QUADS + META_WORDS
+    w_idx = tl.arange(0, L_QUADS)
+    nb_idx = tl.arange(0, NB)
+    tk_idx = tl.arange(0, TOPK_PAD)
+    tk_ok = tk_idx < TOPK
+    m_idx = tl.arange(0, META_PAD)
+    m_ok = m_idx < META_WORDS
+    total_m64 = total_m.to(tl.int64)
+    my_o64 = my_o.to(tl.int64)
+
+    # 1. Quantize own rows inline in registers, store to local dst, and push packed FP8 rows to peers
+    for r in range(pid, my_m, nprog):
+        r64 = r.to(tl.int64)
+        v64 = tl.load(src_lat_i64 + r64 * L_QUADS + w_idx)
+        x0 = (v64 & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        x1 = ((v64 >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        x2 = ((v64 >> 32) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        x3 = ((v64 >> 48) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        x0_2 = tl.reshape(x0, [NB, 32])
+        x1_2 = tl.reshape(x1, [NB, 32])
+        x2_2 = tl.reshape(x2, [NB, 32])
+        x3_2 = tl.reshape(x3, [NB, 32])
+        m01 = tl.maximum(tl.abs(x0_2), tl.abs(x1_2))
+        m23 = tl.maximum(tl.abs(x2_2), tl.abs(x3_2))
+        amax = tl.maximum(tl.max(tl.maximum(m01, m23), axis=1), 1e-12)
+        sc = amax * (1.0 / 448.0)
+        inv_s = tl.div_rn(448.0, amax)[:, None]
+        b0 = (x0_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+        b1 = (x1_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+        b2 = (x2_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+        b3 = (x3_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+        pk = tl.reshape(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24), [L_QUADS])
+
+        dst_r = my_o64 + r64
+        tl.store(dst_xq_i32 + dst_r * L_QUADS + w_idx, pk)
+        tl.store(dst_sx + nb_idx.to(tl.int64) * total_m64 + dst_r, sc)
+
+        v_id = tl.load(src_ids + r64 * TOPK + tk_idx, mask=tk_ok, other=0)
+        v_wt = tl.load(src_w + r64 * TOPK + tk_idx, mask=tk_ok, other=0)
+        tl.store(dst_ids + dst_r * TOPK + tk_idx, v_id, mask=tk_ok)
+        tl.store(dst_w + dst_r * TOPK + tk_idx, v_wt, mask=tk_ok)
+
+        pk_p = tl.where(pk == _SENTINEL_C, 0, pk)
+        sc_i = sc.to(tl.int32, bitcast=True)
+        sc_p = tl.where(sc_i == _SENTINEL_C, _FALLBACK_C, sc_i)
+        id_p = tl.where(v_id == _SENTINEL_C, _FALLBACK_C, v_id)
+        wt_p = tl.where(v_wt == _SENTINEL_C, _FALLBACK_C, v_wt)
+
+        row_base = slot_off + own0 + r64 * ROW_WORDS
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+                p_row = peer + row_base
+                tl.store(p_row + w_idx, pk_p)
+                tl.store(p_row + L_QUADS + nb_idx, sc_p)
+                tl.store(p_row + L_QUADS + NB + tk_idx, id_p, mask=tk_ok)
+                tl.store(p_row + L_QUADS + NB + TOPK + tk_idx, wt_p, mask=tk_ok)
+
+    # 2. Poll every remote peer row
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            m_q = (
+                s0 if q == 0 else (
+                    s1 if q == 1 else (
+                        s2 if q == 2 else (
+                            s3 if q == 3 else (
+                                s4 if q == 4 else (
+                                    s5 if q == 5 else (s6 if q == 6 else s7)
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            o_q = (
+                o0 if q == 0 else (
+                    o1 if q == 1 else (
+                        o2 if q == 2 else (
+                            o3 if q == 3 else (
+                                o4 if q == 4 else (
+                                    o5 if q == 5 else (o6 if q == 6 else o7)
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            o_q64 = o_q.to(tl.int64)
+            q_slot = local + slot_off + q * rank_stride
+            for r in range(pid, m_q, nprog):
+                r64 = r.to(tl.int64)
+                q_row = q_slot + r64 * ROW_WORDS
+                pk = tl.load(q_row + w_idx, volatile=True)
+                pending = tl.sum((pk == _SENTINEL_C).to(tl.int32), axis=0)
+                while pending > 0:
+                    pk = tl.load(q_row + w_idx, volatile=True)
+                    pending = tl.sum((pk == _SENTINEL_C).to(tl.int32), axis=0)
+
+                meta = tl.load(q_row + L_QUADS + m_idx, mask=m_ok, other=0, volatile=True)
+                mpend = tl.sum(((meta == _SENTINEL_C) & m_ok).to(tl.int32), axis=0)
+                while mpend > 0:
+                    meta = tl.load(q_row + L_QUADS + m_idx, mask=m_ok, other=0, volatile=True)
+                    mpend = tl.sum(((meta == _SENTINEL_C) & m_ok).to(tl.int32), axis=0)
+
+                dst_r = o_q64 + r64
+                tl.store(dst_xq_i32 + dst_r * L_QUADS + w_idx, pk)
+                is_sc = m_idx < NB
+                is_id = (m_idx >= NB) & (m_idx < NB + TOPK)
+                is_wt = (m_idx >= NB + TOPK) & m_ok
+                tl.store(
+                    dst_sx + m_idx.to(tl.int64) * total_m64 + dst_r,
+                    meta.to(tl.float32, bitcast=True),
+                    mask=is_sc,
+                )
+                tl.store(dst_ids + dst_r * TOPK + (m_idx - NB), meta, mask=is_id)
+                tl.store(dst_w + dst_r * TOPK + (m_idx - NB - TOPK), meta, mask=is_wt)
+
+    # 3. Post-poll exact per-peer clear of clear_slot = (slot + 2) % 4
+    offs = tl.arange(0, BLOCK)
+    prev_off = clear_slot.to(tl.int64) * slot_words
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            prev_q = tl.load(state + 8 + clear_slot * 8 + q)
+            q0 = q * rank_stride
+            for start in range(pid * BLOCK, prev_q, nprog * BLOCK):
+                w = start + offs
+                tl.store(
+                    local + prev_off + q0 + w,
+                    tl.full([BLOCK], _SENTINEL_C, tl.int32),
+                    mask=w < prev_q,
+                )
+
+    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    if ticket == nprog - 1:
+        tl.store(state + 3 + slot, max_share)
+        tl.store(state + 3 + clear_slot, 0)
+        for q in tl.static_range(WORLD):
+            mq = (
+                s0 if q == 0 else (
+                    s1 if q == 1 else (
+                        s2 if q == 2 else (
+                            s3 if q == 3 else (
+                                s4 if q == 4 else (
+                                    s5 if q == 5 else (s6 if q == 6 else s7)
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            tl.store(state + 8 + slot * 8 + q, mq * ROW_WORDS)
+            tl.store(state + 8 + clear_slot * 8 + q, 0)
+        tl.store(state, (slot + 1) % 4)
+        tl.store(state + 2, 0)
+
+
+def dep_lamport_allgather_fp8_sm90(
+    latent: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    lam: DepLamportSm90,
+    *,
+    overlapped: bool = False,
+    use_nvls: bool = True,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
+    """Uniform DEP FP8-wire AllGather returning ((dst_xq [W*M, L] e4m3, dst_sx [L//128, W*M] fp32), dst_ids, dst_w)."""
+    if use_nvls and lam.ag_nvls is not None:
+        from .tp_nvls_sm90 import dep_nvls_allgather_fp8_sm90
+
+        nvls_out = dep_nvls_allgather_fp8_sm90(
+            latent, ids, weights, lam.ag_nvls, overlapped=overlapped
+        )
+        if nvls_out is not None:
+            return nvls_out
+    m = latent.shape[0]
+    w = lam.world
+    L = lam.latent
+    assert L % 128 == 0 and (L & (L - 1)) == 0
+    dev = latent.device
+    total_m = w * m
+    nb = L // 128
+    dst_xq = torch.empty((total_m, L), dtype=torch.float8_e4m3fn, device=dev)
+    dst_sx = torch.empty((nb, total_m), dtype=torch.float32, device=dev)
+    dst_ids = torch.empty((total_m, lam.topk), dtype=ids.dtype, device=dev)
+    dst_w = torch.empty((total_m, lam.topk), dtype=weights.dtype, device=dev)
+    meta_words = nb + 2 * lam.topk
+    nprog = _sm90_programs(dev, overlapped=overlapped, max_m=m)
+    _dep_lamport_ag_fp8_kernel[(nprog,)](
+        latent.contiguous().view(torch.int64).reshape(-1),
+        ids.contiguous().view(torch.int32).reshape(-1),
+        weights.contiguous().view(torch.int32).reshape(-1),
+        dst_xq.view(torch.int32).reshape(-1),
+        dst_sx.reshape(-1),
+        dst_ids.view(torch.int32).reshape(-1),
+        dst_w.view(torch.int32).reshape(-1),
+        lam.ag.args,
+        lam.ag.state,
+        m,
+        total_m,
+        lam.rank,
+        lam.ag.max_words,
+        L_QUADS=L // 4,
+        NB=nb,
+        TOPK=lam.topk,
+        TOPK_PAD=triton.next_power_of_2(lam.topk),
+        META_WORDS=meta_words,
+        META_PAD=triton.next_power_of_2(meta_words),
+        WORLD=w,
+        BLOCK=_AG_BLOCK,
+        num_warps=8,
+    )
+    return (dst_xq, dst_sx), dst_ids, dst_w
+
+
+def dep_lamport_allgather_ragged_fp8_sm90(
+    latent: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    sizes: Sequence[int],
+    lam: DepLamportSm90,
+    *,
+    overlapped: bool = False,
+    use_nvls: bool = True,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
+    """Ragged DEP FP8-wire AllGather returning ((dst_xq [T, L] e4m3, dst_sx [L//128, T] fp32), dst_ids, dst_w)."""
+    if use_nvls and lam.ag_nvls is not None:
+        from .tp_nvls_sm90 import dep_nvls_allgather_ragged_fp8_sm90
+
+        nvls_out = dep_nvls_allgather_ragged_fp8_sm90(
+            latent, ids, weights, sizes, lam.ag_nvls, overlapped=overlapped
+        )
+        if nvls_out is not None:
+            return nvls_out
+    w = lam.world
+    L = lam.latent
+    assert L % 128 == 0 and (L & (L - 1)) == 0
+    dev = latent.device
+    sz = [int(x) for x in sizes] + [0] * (8 - w)
+    offs = []
+    cur = 0
+    for q in range(w):
+        offs.append(cur)
+        cur += sz[q]
+    total_m = cur
+    offs_pad = offs + [0] * (8 - w)
+    nb = L // 128
+    dst_xq = torch.empty((total_m, L), dtype=torch.float8_e4m3fn, device=dev)
+    dst_sx = torch.empty((nb, total_m), dtype=torch.float32, device=dev)
+    dst_ids = torch.empty((total_m, lam.topk), dtype=ids.dtype, device=dev)
+    dst_w = torch.empty((total_m, lam.topk), dtype=weights.dtype, device=dev)
+    meta_words = nb + 2 * lam.topk
+    row_words = (L // 4) + meta_words
+    max_m = max(sz[:w])
+    max_share = max_m * row_words
+    my_m = sz[lam.rank]
+    my_o = offs_pad[lam.rank]
+    src_lat = (
+        latent.contiguous().view(torch.int64).reshape(-1)
+        if my_m > 0
+        else dst_xq.view(torch.int64).reshape(-1)
+    )
+    src_ids = (
+        ids.contiguous().view(torch.int32).reshape(-1)
+        if my_m > 0
+        else dst_ids.view(torch.int32).reshape(-1)
+    )
+    src_w = (
+        weights.contiguous().view(torch.int32).reshape(-1)
+        if my_m > 0
+        else dst_w.view(torch.int32).reshape(-1)
+    )
+    nprog = _sm90_programs(dev, overlapped=overlapped, max_m=max_m)
+    _dep_lamport_ag_ragged_fp8_kernel[(nprog,)](
+        src_lat,
+        src_ids,
+        src_w,
+        dst_xq.view(torch.int32).reshape(-1),
+        dst_sx.reshape(-1),
+        dst_ids.view(torch.int32).reshape(-1),
+        dst_w.view(torch.int32).reshape(-1),
+        lam.ag.args,
+        lam.ag.state,
+        sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7],
+        offs_pad[0], offs_pad[1], offs_pad[2], offs_pad[3],
+        offs_pad[4], offs_pad[5], offs_pad[6], offs_pad[7],
+        my_m,
+        my_o,
+        total_m,
+        max_share,
+        lam.rank,
+        lam.ag.max_words,
+        L_QUADS=L // 4,
+        NB=nb,
+        TOPK=lam.topk,
+        TOPK_PAD=triton.next_power_of_2(lam.topk),
+        META_WORDS=meta_words,
+        META_PAD=triton.next_power_of_2(meta_words),
+        WORLD=w,
+        BLOCK=_AG_BLOCK,
+        num_warps=8,
+    )
+    return (dst_xq, dst_sx), dst_ids, dst_w
+
+
+# ---------------------------------------------------------------------------
 # 2. DEP Fused FP32 ReduceScatter + fc2_norm RMSNorm
 # ---------------------------------------------------------------------------
-@triton.jit(do_not_specialize=["rows", "share", "rank", "slot_words", "eps"])
+@triton.jit(do_not_specialize=["rows", "share", "rank", "slot_words", "eps", "m_pad"])
 def _dep_lamport_rs_rmsnorm_kernel(
     src_f32,
     norm_w,
     dst_bf16,
+    aq_ptr,
+    sa_ptr,
     args,
     state,
     rows,
@@ -568,9 +1095,11 @@ def _dep_lamport_rs_rmsnorm_kernel(
     rank,
     slot_words,
     eps,
+    m_pad,
     L: tl.constexpr,
     L_PAD: tl.constexpr,
     WORLD: tl.constexpr,
+    WRITE_FP8: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -596,10 +1125,13 @@ def _dep_lamport_rs_rmsnorm_kernel(
                 vp = tl.where(v == _SENTINEL_C, _FALLBACK_C, v)
                 tl.store(peer + slot_off + own_off + row_off, vp, mask=col_ok)
 
-    # 2. Poll peers, sum in deterministic rank order, apply RMSNorm -> BF16
+    # 2. Poll peers, sum in deterministic rank order, apply RMSNorm -> BF16 or inline 1x128 FP8
     nw = tl.load(norm_w + cols, mask=col_ok, other=0.0).to(tl.float32)
+    NB: tl.constexpr = L_PAD // 128
+    nb_idx = tl.arange(0, NB)
     for r in range(pid, rows, nprog):
-        row_off = r.to(tl.int64) * L + cols
+        r64 = r.to(tl.int64)
+        row_off = r64 * L + cols
         acc = tl.zeros([L_PAD], dtype=tl.float32)
         for q in tl.static_range(WORLD):
             if q == rank:
@@ -615,7 +1147,15 @@ def _dep_lamport_rs_rmsnorm_kernel(
         x_f = tl.where(col_ok, acc.to(tl.bfloat16).to(tl.float32), 0.0)
         inv = tl.math.rsqrt(tl.sum(x_f * x_f, axis=0) * (1.0 / L) + eps)
         out_bf = ((x_f * inv) * nw).to(tl.bfloat16)
-        tl.store(dst_bf16 + row_off, out_bf, mask=col_ok)
+        if WRITE_FP8:
+            y_2d = tl.reshape(out_bf.to(tl.float32), [NB, 128])
+            amax = tl.maximum(tl.max(tl.abs(y_2d), axis=1), 1e-12)
+            sc = amax * (1.0 / 448.0)
+            q_1d = tl.reshape((y_2d * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv), [L_PAD])
+            tl.store(aq_ptr + row_off, q_1d, mask=col_ok)
+            tl.store(sa_ptr + nb_idx.to(tl.int64) * m_pad + r64, sc, mask=nb_idx < (L // 128))
+        else:
+            tl.store(dst_bf16 + row_off, out_bf, mask=col_ok)
 
     # 3. Post-poll clear of clear_slot = (slot + 2) % 4 (linear words -> race-free with FP32 & WIRE_BF16 ragged!)
     prev_off = clear_slot.to(tl.int64) * slot_words
@@ -642,13 +1182,16 @@ def _dep_lamport_rs_rmsnorm_kernel(
     do_not_specialize=[
         "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
         "o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7",
-        "max_m", "my_rows", "my_off", "rank", "slot_words", "eps",
+        "max_m", "my_rows", "my_off", "rank", "slot_words", "eps", "m_pad",
     ]
 )
 def _dep_lamport_rs_rmsnorm_ragged_kernel(
     src_f32,
     norm_w,
     dst_bf16,
+    aq_ptr,
+    aq_i16,
+    sa_ptr,
     args,
     state,
     s0, s1, s2, s3, s4, s5, s6, s7,
@@ -659,10 +1202,12 @@ def _dep_lamport_rs_rmsnorm_ragged_kernel(
     rank,
     slot_words,
     eps,
+    m_pad,
     L: tl.constexpr,
     L_PAD: tl.constexpr,
     WORLD: tl.constexpr,
     WIRE_BF16: tl.constexpr,
+    WRITE_FP8: tl.constexpr,
 ):
     """Ragged DEP ReduceScatter + fused fc2_norm RMSNorm sharing the 4-slot RS ring.
 
@@ -776,12 +1321,31 @@ def _dep_lamport_rs_rmsnorm_ragged_kernel(
                 ss = tl.sum(x0 * x0 + x1 * x1, axis=0)
                 inv = tl.math.rsqrt(ss * (1.0 / L) + eps)
                 dst_base = r.to(tl.int64) * L
-                tl.store(dst_bf16 + dst_base + ev, ((x0 * inv) * nw0).to(tl.bfloat16), mask=ev_ok)
-                tl.store(dst_bf16 + dst_base + od, ((x1 * inv) * nw1).to(tl.bfloat16), mask=od_ok)
+                y0_bf = ((x0 * inv) * nw0).to(tl.bfloat16)
+                y1_bf = ((x1 * inv) * nw1).to(tl.bfloat16)
+                if WRITE_FP8:
+                    NB_H: tl.constexpr = H_PAD // 64
+                    y0_2 = tl.reshape(y0_bf.to(tl.float32), [NB_H, 64])
+                    y1_2 = tl.reshape(y1_bf.to(tl.float32), [NB_H, 64])
+                    amax = tl.maximum(tl.max(tl.maximum(tl.abs(y0_2), tl.abs(y1_2)), axis=1), 1e-12)
+                    sc = amax * (1.0 / 448.0)
+                    inv_s = tl.div_rn(448.0, amax)[:, None]
+                    q0 = (y0_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+                    q1 = (y1_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+                    q16 = tl.reshape((q0 | (q1 << 8)).to(tl.int16), [H_PAD])
+                    tl.store(aq_i16 + w_off, q16, mask=h_ok)
+                    nb_i = tl.arange(0, NB_H)
+                    tl.store(sa_ptr + nb_i.to(tl.int64) * m_pad + r.to(tl.int64), sc, mask=nb_i < (L // 128))
+                else:
+                    tl.store(dst_bf16 + dst_base + ev, y0_bf, mask=ev_ok)
+                    tl.store(dst_bf16 + dst_base + od, y1_bf, mask=od_ok)
         else:
             nw = tl.load(norm_w + cols, mask=col_ok, other=0.0).to(tl.float32)
+            NB_F: tl.constexpr = L_PAD // 128
+            nb_f = tl.arange(0, NB_F)
             for r in range(pid, my_rows, nprog):
-                row_off = r.to(tl.int64) * L + cols
+                r64 = r.to(tl.int64)
+                row_off = r64 * L + cols
                 acc = tl.zeros([L_PAD], dtype=tl.float32)
                 for q in tl.static_range(WORLD):
                     if q == rank:
@@ -797,7 +1361,15 @@ def _dep_lamport_rs_rmsnorm_ragged_kernel(
                 x_f = tl.where(col_ok, acc.to(tl.bfloat16).to(tl.float32), 0.0)
                 inv = tl.math.rsqrt(tl.sum(x_f * x_f, axis=0) * (1.0 / L) + eps)
                 out_bf = ((x_f * inv) * nw).to(tl.bfloat16)
-                tl.store(dst_bf16 + row_off, out_bf, mask=col_ok)
+                if WRITE_FP8:
+                    y_2d = tl.reshape(out_bf.to(tl.float32), [NB_F, 128])
+                    amax = tl.maximum(tl.max(tl.abs(y_2d), axis=1), 1e-12)
+                    sc = amax * (1.0 / 448.0)
+                    q_1d = tl.reshape((y_2d * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv), [L_PAD])
+                    tl.store(aq_ptr + row_off, q_1d, mask=col_ok)
+                    tl.store(sa_ptr + nb_f.to(tl.int64) * m_pad + r64, sc, mask=nb_f < (L // 128))
+                else:
+                    tl.store(dst_bf16 + row_off, out_bf, mask=col_ok)
 
     # 3. Post-poll clear of clear_slot = (slot + 2) % 4 (linear words -> race-free!)
     prev_off = clear_slot.to(tl.int64) * slot_words
@@ -830,7 +1402,8 @@ def dep_lamport_reducescatter_rmsnorm_ragged_sm90(
     *,
     overlapped: bool = False,
     wire_bf16: bool = True,
-) -> torch.Tensor:
+    return_fp8: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     w = lam.world
     sz = [int(x) for x in sizes] + [0] * (8 - w)
     offs = []
@@ -844,12 +1417,27 @@ def dep_lamport_reducescatter_rmsnorm_ragged_sm90(
     my_off = offs_pad[lam.rank]
     L = lam.latent
     use_wire_bf16 = bool(wire_bf16 and (L % 2 == 0))
-    dst = torch.empty((max(1, my_rows), L), dtype=norm_w.dtype, device=mixed.device)
-    nprog = _sm90_programs(mixed.device, overlapped=overlapped, max_m=max_m)
+    use_fp8 = bool(return_fp8 and (L % 128 == 0))
+    dev = mixed.device
+    m_pad = ((max(1, my_rows) + 3) // 4) * 4
+    if use_fp8:
+        dst = norm_w
+        aq = torch.empty((max(1, my_rows), L), dtype=torch.float8_e4m3fn, device=dev)
+        aq_i16 = aq.view(torch.int16).reshape(-1)
+        sa = torch.empty((L // 128, m_pad), dtype=torch.float32, device=dev)
+    else:
+        dst = torch.empty((max(1, my_rows), L), dtype=norm_w.dtype, device=dev)
+        aq = dst
+        aq_i16 = dst.view(torch.int16).reshape(-1)
+        sa = norm_w
+    nprog = _sm90_programs(dev, overlapped=overlapped, max_m=max_m)
     _dep_lamport_rs_rmsnorm_ragged_kernel[(nprog,)](
         mixed.contiguous().view(torch.int32).reshape(-1),
         norm_w,
         dst,
+        aq,
+        aq_i16,
+        sa,
         lam.rs.args,
         lam.rs.state,
         sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7],
@@ -861,12 +1449,16 @@ def dep_lamport_reducescatter_rmsnorm_ragged_sm90(
         lam.rank,
         lam.rs.max_words,
         float(eps),
+        m_pad,
         L=L,
         L_PAD=triton.next_power_of_2(L),
         WORLD=w,
         WIRE_BF16=use_wire_bf16,
+        WRITE_FP8=use_fp8,
         num_warps=8,
     )
+    if use_fp8:
+        return (aq[:my_rows], sa[:, :0]) if my_rows == 0 else (aq[:my_rows], sa)
     return dst[:my_rows]
 
 
@@ -877,16 +1469,29 @@ def dep_lamport_reducescatter_rmsnorm_sm90(
     lam: DepLamportSm90,
     *,
     overlapped: bool = False,
-) -> torch.Tensor:
+    return_fp8: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     rows = mixed.shape[0] // lam.world
     L = lam.latent
-    dst = torch.empty((rows, L), dtype=norm_weight.dtype, device=mixed.device)
+    dev = mixed.device
+    use_fp8 = bool(return_fp8 and rows > 0 and (L % 128 == 0))
+    m_pad = ((max(1, rows) + 3) // 4) * 4
+    if use_fp8:
+        dst = norm_weight
+        aq = torch.empty((rows, L), dtype=torch.float8_e4m3fn, device=dev)
+        sa = torch.empty((L // 128, m_pad), dtype=torch.float32, device=dev)
+    else:
+        dst = torch.empty((rows, L), dtype=norm_weight.dtype, device=dev)
+        aq = dst
+        sa = norm_weight
     share = rows * L
-    nprog = _sm90_programs(mixed.device, overlapped=overlapped, max_m=rows)
+    nprog = _sm90_programs(dev, overlapped=overlapped, max_m=rows)
     _dep_lamport_rs_rmsnorm_kernel[(nprog,)](
         mixed.contiguous().view(torch.int32).reshape(-1),
         norm_weight,
         dst,
+        aq,
+        sa,
         lam.rs.args,
         lam.rs.state,
         rows,
@@ -894,12 +1499,14 @@ def dep_lamport_reducescatter_rmsnorm_sm90(
         lam.rank,
         lam.rs.max_words,
         float(eps),
+        m_pad,
         L=L,
         L_PAD=triton.next_power_of_2(L),
         WORLD=lam.world,
+        WRITE_FP8=use_fp8,
         num_warps=8,
     )
-    return dst
+    return (aq, sa) if use_fp8 else dst
 
 
 # ---------------------------------------------------------------------------
@@ -1383,11 +1990,13 @@ def tp_lamport_allreduce_sm90(x: torch.Tensor, ar: TpLamportArSm90) -> torch.Ten
 # ---------------------------------------------------------------------------
 # 5. Wave 10B: Fused TP Lamport FP32 AllReduce + RMSNorm (for MoE fc2_norm, -37 launches/step)
 # ---------------------------------------------------------------------------
-@triton.jit(do_not_specialize=["rows", "n_words", "rank", "slot_words", "eps"])
+@triton.jit(do_not_specialize=["rows", "n_words", "rank", "slot_words", "eps", "m_pad"])
 def _tp_lamport_ar_rmsnorm_kernel(
     src_i32,
     norm_w,
     dst_bf16,
+    aq_ptr,
+    sa_ptr,
     args,
     state,
     rows,
@@ -1395,10 +2004,12 @@ def _tp_lamport_ar_rmsnorm_kernel(
     rank,
     slot_words,
     eps,
+    m_pad,
     L: tl.constexpr,
     L_PAD: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
+    WRITE_FP8: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -1422,12 +2033,15 @@ def _tp_lamport_ar_rmsnorm_kernel(
                 peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
                 tl.store(peer + slot_off + own_off + w, vp, mask=mw)
 
-    # 2. Poll peers per row, sum FP32, round to BF16, apply RMSNorm -> BF16
+    # 2. Poll peers per row, sum FP32, round to BF16, apply RMSNorm -> BF16 or inline 1x128 FP8
     cols = tl.arange(0, L_PAD)
     col_ok = cols < L
     nw = tl.load(norm_w + cols, mask=col_ok, other=0.0).to(tl.float32)
+    NB: tl.constexpr = L_PAD // 128
+    nb_idx = tl.arange(0, NB)
     for r in range(pid, rows, nprog):
-        row_off = r.to(tl.int64) * L + cols
+        r64 = r.to(tl.int64)
+        row_off = r64 * L + cols
         acc = tl.zeros([L_PAD], dtype=tl.float32)
         for q in tl.static_range(WORLD):
             if q == rank:
@@ -1442,7 +2056,16 @@ def _tp_lamport_ar_rmsnorm_kernel(
             acc += vq.to(tl.float32, bitcast=True)
         xf = tl.where(col_ok, acc.to(tl.bfloat16).to(tl.float32), 0.0)
         inv = tl.math.rsqrt(tl.sum(xf * xf, axis=0) * (1.0 / L) + eps)
-        tl.store(dst_bf16 + row_off, ((xf * inv) * nw).to(tl.bfloat16), mask=col_ok)
+        out_bf = ((xf * inv) * nw).to(tl.bfloat16)
+        if WRITE_FP8:
+            y_2d = tl.reshape(out_bf.to(tl.float32), [NB, 128])
+            amax = tl.maximum(tl.max(tl.abs(y_2d), axis=1), 1e-12)
+            sc = amax * (1.0 / 448.0)
+            q_1d = tl.reshape((y_2d * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv), [L_PAD])
+            tl.store(aq_ptr + row_off, q_1d, mask=col_ok)
+            tl.store(sa_ptr + nb_idx.to(tl.int64) * m_pad + r64, sc, mask=nb_idx < (L // 128))
+        else:
+            tl.store(dst_bf16 + row_off, out_bf, mask=col_ok)
 
     # 3. Post-poll clear of clear_slot = (slot + 2) % 4
     prev_off = clear_slot.to(tl.int64) * slot_words
@@ -1481,6 +2104,8 @@ def tp_lamport_ar_rmsnorm_sm90(
         xc.view(torch.int32).reshape(-1),
         norm_weight,
         dst,
+        dst,
+        norm_weight,
         ar.ring.args,
         ar.ring.state,
         rows,
@@ -1488,20 +2113,65 @@ def tp_lamport_ar_rmsnorm_sm90(
         ar.rank,
         ar.ring.max_words,
         float(eps),
+        0,
         L=L,
         L_PAD=triton.next_power_of_2(L),
         WORLD=ar.world,
         BLOCK=_BLOCK,
+        WRITE_FP8=False,
         num_warps=4 if L <= 1024 else 8,
     )
     return dst
+
+
+def tp_lamport_ar_rmsnorm_fp8_sm90(
+    mixed_local: torch.Tensor, norm_weight: torch.Tensor, eps: float, ar: TpLamportArSm90
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fused TP Lamport FP32 AllReduce + RMSNorm + bit-exact 1x128 FP8 col-major quant."""
+    # Verified 4x H200 CUDA-Graph Pareto: NVLS wins M<=24 (1.18-1.25x), Triton wins 25<=M<=96 (1.11-1.15x).
+    if ar.nvls is not None and mixed_local.ndim == 2 and mixed_local.shape[0] <= 24:
+        from .tp_nvls_sm90 import tp_nvls_ar_rmsnorm_fp8_sm90
+
+        nvls_out = tp_nvls_ar_rmsnorm_fp8_sm90(mixed_local, norm_weight, eps, ar.nvls)
+        if nvls_out is not None:
+            return nvls_out
+    rows, L = mixed_local.shape
+    if rows == 0 or (L % 128) != 0:
+        return None
+    xc = mixed_local.contiguous()
+    dev = xc.device
+    m_pad = ((rows + 3) // 4) * 4
+    aq = torch.empty((rows, L), dtype=torch.float8_e4m3fn, device=dev)
+    sa = torch.empty((L // 128, m_pad), dtype=torch.float32, device=dev)
+    _tp_lamport_ar_rmsnorm_kernel[(_PROGRAMS,)](
+        xc.view(torch.int32).reshape(-1),
+        norm_weight,
+        norm_weight,
+        aq,
+        sa,
+        ar.ring.args,
+        ar.ring.state,
+        rows,
+        rows * L,
+        ar.rank,
+        ar.ring.max_words,
+        float(eps),
+        m_pad,
+        L=L,
+        L_PAD=triton.next_power_of_2(L),
+        WORLD=ar.world,
+        BLOCK=_BLOCK,
+        WRITE_FP8=True,
+        num_warps=4 if L <= 1024 else 8,
+    )
+    return aq, sa
 
 
 # ---------------------------------------------------------------------------
 # 6. Wave 10A: Fused TP Lamport BF16 AllReduce (+ optional replicated add) + WideResidual + RMSNorm
 #    Eliminates ~127 kernel launches/step and ~127 full [M, H] HBM round-trips!
 # ---------------------------------------------------------------------------
-@triton.jit(do_not_specialize=["rows", "n_words", "rank", "slot_words", "eps", "s_stride_row", "s_stride_stream", "os_stride_row", "os_stride_stream", "add_stride_row"])
+@triton.jit(do_not_specialize=["rows", "n_words", "rank", "slot_words", "eps", "m_pad", "s_stride_row", "s_stride_stream", "os_stride_row", "os_stride_stream", "add_stride_row"])
 def _tp_lamport_ar_wide_residual_kernel(
     src_i32,
     add_i32,
@@ -1512,9 +2182,13 @@ def _tp_lamport_ar_wide_residual_kernel(
     r0_f_ptr,
     w0_ptr,
     out0_i32,
+    aq0_i16,
+    sa0_ptr,
     r1_f_ptr,
     w1_ptr,
     out1_i32,
+    aq1_i16,
+    sa1_ptr,
     args,
     state,
     rows,
@@ -1527,6 +2201,7 @@ def _tp_lamport_ar_wide_residual_kernel(
     os_stride_stream,
     add_stride_row,
     eps,
+    m_pad,
     H: tl.constexpr,
     H_WORDS: tl.constexpr,
     H_WORDS_PAD: tl.constexpr,
@@ -1535,6 +2210,10 @@ def _tp_lamport_ar_wide_residual_kernel(
     NUM_READS: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
+    WRITE_BF0: tl.constexpr,
+    WRITE_FP0: tl.constexpr,
+    WRITE_BF1: tl.constexpr,
+    WRITE_FP1: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -1627,9 +2306,25 @@ def _tp_lamport_ar_wide_residual_kernel(
             inv0 = tl.math.rsqrt(tl.sum(m0_lo * m0_lo + m0_hi * m0_hi, axis=0) * (1.0 / H) + eps)
             nw0_lo = tl.load(w0_ptr + c_lo, mask=w_ok, other=0.0).to(tl.float32)
             nw0_hi = tl.load(w0_ptr + c_hi, mask=w_ok, other=0.0).to(tl.float32)
-            o0_lo = ((m0_lo * inv0) * nw0_lo).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
-            o0_hi = ((m0_hi * inv0) * nw0_hi).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
-            tl.store(out0_i32 + row_w, o0_lo | (o0_hi << 16), mask=w_ok)
+            y0_lo = ((m0_lo * inv0) * nw0_lo).to(tl.bfloat16)
+            y0_hi = ((m0_hi * inv0) * nw0_hi).to(tl.bfloat16)
+            if WRITE_BF0:
+                o0_lo = y0_lo.to(tl.uint16, bitcast=True).to(tl.int32)
+                o0_hi = y0_hi.to(tl.uint16, bitcast=True).to(tl.int32)
+                tl.store(out0_i32 + row_w, o0_lo | (o0_hi << 16), mask=w_ok)
+            if WRITE_FP0:
+                NB_P: tl.constexpr = H_WORDS_PAD // 64
+                y0_l2 = tl.reshape(y0_lo.to(tl.float32), [NB_P, 64])
+                y0_h2 = tl.reshape(y0_hi.to(tl.float32), [NB_P, 64])
+                am0 = tl.maximum(tl.max(tl.maximum(tl.abs(y0_l2), tl.abs(y0_h2)), axis=1), 1e-12)
+                sc0 = am0 * (1.0 / 448.0)
+                is0 = tl.div_rn(448.0, am0)[:, None]
+                q0_l = (y0_l2 * is0).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+                q0_h = (y0_h2 * is0).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+                q0_16 = tl.reshape((q0_l | (q0_h << 8)).to(tl.int16), [H_WORDS_PAD])
+                tl.store(aq0_i16 + row_w, q0_16, mask=w_ok)
+                nb0 = tl.arange(0, NB_P)
+                tl.store(sa0_ptr + nb0.to(tl.int64) * m_pad + r64, sc0, mask=nb0 < (H // 128))
 
             if NUM_READS == 2:
                 m1_lo = tl.where(w_ok, (s0_lo * f10 + s1_lo * f11 + s2_lo * f12).to(tl.bfloat16).to(tl.float32), 0.0)
@@ -1637,9 +2332,25 @@ def _tp_lamport_ar_wide_residual_kernel(
                 inv1 = tl.math.rsqrt(tl.sum(m1_lo * m1_lo + m1_hi * m1_hi, axis=0) * (1.0 / H) + eps)
                 nw1_lo = tl.load(w1_ptr + c_lo, mask=w_ok, other=0.0).to(tl.float32)
                 nw1_hi = tl.load(w1_ptr + c_hi, mask=w_ok, other=0.0).to(tl.float32)
-                o1_lo = ((m1_lo * inv1) * nw1_lo).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
-                o1_hi = ((m1_hi * inv1) * nw1_hi).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
-                tl.store(out1_i32 + row_w, o1_lo | (o1_hi << 16), mask=w_ok)
+                y1_lo = ((m1_lo * inv1) * nw1_lo).to(tl.bfloat16)
+                y1_hi = ((m1_hi * inv1) * nw1_hi).to(tl.bfloat16)
+                if WRITE_BF1:
+                    o1_lo = y1_lo.to(tl.uint16, bitcast=True).to(tl.int32)
+                    o1_hi = y1_hi.to(tl.uint16, bitcast=True).to(tl.int32)
+                    tl.store(out1_i32 + row_w, o1_lo | (o1_hi << 16), mask=w_ok)
+                if WRITE_FP1:
+                    NB_P1: tl.constexpr = H_WORDS_PAD // 64
+                    y1_l2 = tl.reshape(y1_lo.to(tl.float32), [NB_P1, 64])
+                    y1_h2 = tl.reshape(y1_hi.to(tl.float32), [NB_P1, 64])
+                    am1 = tl.maximum(tl.max(tl.maximum(tl.abs(y1_l2), tl.abs(y1_h2)), axis=1), 1e-12)
+                    sc1 = am1 * (1.0 / 448.0)
+                    is1 = tl.div_rn(448.0, am1)[:, None]
+                    q1_l = (y1_l2 * is1).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+                    q1_h = (y1_h2 * is1).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+                    q1_16 = tl.reshape((q1_l | (q1_h << 8)).to(tl.int16), [H_WORDS_PAD])
+                    tl.store(aq1_i16 + row_w, q1_16, mask=w_ok)
+                    nb1 = tl.arange(0, NB_P1)
+                    tl.store(sa1_ptr + nb1.to(tl.int64) * m_pad + r64, sc1, mask=nb1 < (H // 128))
 
     # 3. Post-poll clear of clear_slot = (slot + 2) % 4
     prev_off = clear_slot.to(tl.int64) * slot_words
@@ -1730,6 +2441,7 @@ def tp_lamport_ar_wide_residual_sm90(
     else:
         r1_f, w1, out1 = r0_f, w0, out0
 
+    dummy_i16 = out0.view(torch.int16).reshape(-1)
     _tp_lamport_ar_wide_residual_kernel[(_PROGRAMS,)](
         uc.view(torch.int32).reshape(-1),
         addc.view(torch.int32).reshape(-1),
@@ -1740,9 +2452,13 @@ def tp_lamport_ar_wide_residual_sm90(
         r0_f,
         w0,
         out0.view(torch.int32).reshape(-1),
+        dummy_i16,
+        w0,
         r1_f,
         w1,
         out1.view(torch.int32).reshape(-1),
+        dummy_i16,
+        w1,
         ar.ring.args,
         ar.ring.state,
         rows,
@@ -1755,6 +2471,7 @@ def tp_lamport_ar_wide_residual_sm90(
         out_streams.stride(1),
         h_words,
         float(eps),
+        0,
         H=H,
         H_WORDS=h_words,
         H_WORDS_PAD=triton.next_power_of_2(h_words),
@@ -1763,10 +2480,160 @@ def tp_lamport_ar_wide_residual_sm90(
         NUM_READS=len(reads),
         WORLD=ar.world,
         BLOCK=_BLOCK,
+        WRITE_BF0=True,
+        WRITE_FP0=False,
+        WRITE_BF1=len(reads) == 2,
+        WRITE_FP1=False,
         num_warps=8,
     )
     outs = [out0, out1] if len(reads) == 2 else [out0]
     return out_streams, outs
+
+
+def tp_lamport_ar_wide_residual_fp8_sm90(
+    u_local: torch.Tensor,
+    streams: torch.Tensor,
+    write_f: torch.Tensor,
+    retain_f: torch.Tensor,
+    reads: tuple[tuple[torch.Tensor, torch.Tensor], ...],
+    eps: float,
+    ar: TpLamportArSm90,
+    *,
+    add_replicated: torch.Tensor | None = None,
+    store_streams: bool = True,
+    fp8_mask: tuple[bool, ...] | None = None,
+    bf16_mask: tuple[bool, ...] | None = None,
+    allow_triton: bool = False,
+) -> tuple[torch.Tensor, list[torch.Tensor | None], list[tuple[torch.Tensor, torch.Tensor] | None]] | None:
+    """Fused TP Lamport BF16 AllReduce + WideResidual + RMSNorm + selective inline 1x128 FP8 quant."""
+    # Verified 4x H200 CUDA-Graph Pareto: NVLS FP8 beats BF16+2Q across M=1..96 (1.04-1.43x),
+    # while Triton FP8 is slower (0.65-0.94x); only run Triton when explicitly requested for testing.
+    if ar.nvls is not None and u_local.ndim == 2 and u_local.shape[0] <= 96:
+        from .tp_nvls_sm90 import tp_nvls_ar_wide_residual_fp8_sm90
+
+        nvls_out = tp_nvls_ar_wide_residual_fp8_sm90(
+            u_local,
+            streams,
+            write_f,
+            retain_f,
+            reads,
+            eps,
+            ar.nvls,
+            add_replicated=add_replicated,
+            store_streams=store_streams,
+            fp8_mask=fp8_mask,
+            bf16_mask=bf16_mask,
+        )
+        if nvls_out is not None:
+            return nvls_out
+    if not allow_triton:
+        return None
+    if (
+        not streams.is_cuda
+        or streams.ndim != 3
+        or streams.shape[1] != 3
+        or streams.dtype != torch.float32
+        or streams.stride(2) != 1
+        or u_local.dtype != torch.bfloat16
+        or len(reads) not in (1, 2)
+    ):
+        return None
+    rows, _, H = streams.shape
+    if rows == 0 or rows > 96 or (H % 128) != 0 or H > 8192:
+        return None
+    h_words = H // 2
+    n_words = rows * h_words
+    if not ar.fits(n_words):
+        return None
+
+    nr = len(reads)
+    fm = (True,) * nr if fp8_mask is None else tuple(bool(x) for x in fp8_mask)
+    bm = (False,) * nr if bf16_mask is None else tuple(bool(x) for x in bf16_mask)
+    if len(fm) != nr or len(bm) != nr:
+        return None
+
+    uc = u_local.contiguous()
+    has_add = add_replicated is not None
+    addc = add_replicated.contiguous() if has_add else uc
+    broadcast = streams.stride(1) == 0
+    if store_streams:
+        out_streams = (
+            torch.empty((rows, 3, H), dtype=torch.float32, device=streams.device)
+            if broadcast
+            else streams
+        )
+    else:
+        out_streams = streams
+
+    dev = streams.device
+    m_pad = ((rows + 3) // 4) * 4
+    nb = H // 128
+
+    r0_f, w0 = reads[0]
+    out0 = torch.empty((rows, H), dtype=w0.dtype, device=dev) if bm[0] else None
+    aq0 = torch.empty((rows, H), dtype=torch.float8_e4m3fn, device=dev) if fm[0] else None
+    sa0 = torch.empty((nb, m_pad), dtype=torch.float32, device=dev) if fm[0] else None
+    if nr == 2:
+        r1_f, w1 = reads[1]
+        out1 = torch.empty((rows, H), dtype=w1.dtype, device=dev) if bm[1] else None
+        aq1 = torch.empty((rows, H), dtype=torch.float8_e4m3fn, device=dev) if fm[1] else None
+        sa1 = torch.empty((nb, m_pad), dtype=torch.float32, device=dev) if fm[1] else None
+    else:
+        r1_f, w1 = r0_f, w0
+        out1 = aq1 = sa1 = None
+
+    dummy_i32 = uc.view(torch.int32).reshape(-1)
+    dummy_i16 = uc.view(torch.int16).reshape(-1)
+    _tp_lamport_ar_wide_residual_kernel[(_PROGRAMS,)](
+        uc.view(torch.int32).reshape(-1),
+        addc.view(torch.int32).reshape(-1),
+        streams,
+        out_streams,
+        write_f,
+        retain_f,
+        r0_f,
+        w0,
+        out0.view(torch.int32).reshape(-1) if out0 is not None else dummy_i32,
+        aq0.view(torch.int16).reshape(-1) if aq0 is not None else dummy_i16,
+        sa0 if sa0 is not None else w0,
+        r1_f,
+        w1,
+        out1.view(torch.int32).reshape(-1) if out1 is not None else dummy_i32,
+        aq1.view(torch.int16).reshape(-1) if aq1 is not None else dummy_i16,
+        sa1 if sa1 is not None else w1,
+        ar.ring.args,
+        ar.ring.state,
+        rows,
+        n_words,
+        ar.rank,
+        ar.ring.max_words,
+        streams.stride(0),
+        streams.stride(1),
+        out_streams.stride(0),
+        out_streams.stride(1),
+        h_words,
+        float(eps),
+        m_pad,
+        H=H,
+        H_WORDS=h_words,
+        H_WORDS_PAD=triton.next_power_of_2(h_words),
+        HAS_ADD=has_add,
+        STORE_STREAMS=store_streams,
+        NUM_READS=nr,
+        WORLD=ar.world,
+        BLOCK=_BLOCK,
+        WRITE_BF0=bm[0],
+        WRITE_FP0=fm[0],
+        WRITE_BF1=(nr == 2 and bm[1]),
+        WRITE_FP1=(nr == 2 and fm[1]),
+        num_warps=8,
+    )
+    bf_outs = [out0, out1] if nr == 2 else [out0]
+    fp_outs = [
+        (aq0, sa0) if aq0 is not None else None,
+        (aq1, sa1) if aq1 is not None else None,
+    ] if nr == 2 else [(aq0, sa0) if aq0 is not None else None]
+    return out_streams, bf_outs, fp_outs
 
 
 # ---------------------------------------------------------------------------

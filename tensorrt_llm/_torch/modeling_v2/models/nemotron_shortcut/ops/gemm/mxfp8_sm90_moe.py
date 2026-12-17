@@ -68,7 +68,7 @@ def _get_moe_scratch(
     """Reusable per-shape scratch buffers for decode (n_pairs <= 4096); eager alloc for huge prefill."""
     if n_pairs > 4096:
         bufs = dict(
-            counts=torch.empty((num_local,), dtype=torch.int32, device=dev),
+            counts=torch.zeros((num_local,), dtype=torch.int32, device=dev),
             blk_offsets=torch.empty((num_local,), dtype=torch.int32, device=dev),
             tok_offsets=torch.empty((num_local,), dtype=torch.int32, device=dev),
             cursor=torch.empty((num_local,), dtype=torch.int32, device=dev),
@@ -90,7 +90,7 @@ def _get_moe_scratch(
     bufs = _MOE_SCRATCH.get(key)
     if bufs is None:
         bufs = dict(
-            counts=torch.empty((num_local,), dtype=torch.int32, device=dev),
+            counts=torch.zeros((num_local,), dtype=torch.int32, device=dev),
             blk_offsets=torch.empty((num_local,), dtype=torch.int32, device=dev),
             tok_offsets=torch.empty((num_local,), dtype=torch.int32, device=dev),
             cursor=torch.empty((num_local,), dtype=torch.int32, device=dev),
@@ -469,6 +469,7 @@ def _moe_count_and_bin_stage1_kernel(
 @triton.jit
 def _moe_prefix_blocks_kernel(
     counts_ptr,
+    cursor_ptr,
     blk_offsets_ptr,
     tok_offsets_ptr,
     blk_expert_ptr,
@@ -478,10 +479,11 @@ def _moe_prefix_blocks_kernel(
     BLOCK_M: tl.constexpr,
     E_PAD: tl.constexpr,
 ):
-    """Single-CTA prefix sum over local experts -> active block schedule."""
+    """Single-CTA prefix sum over local experts -> active block schedule (+ inline cursor zero)."""
     e = tl.arange(0, E_PAD)
     mask = e < num_local
     cnt = tl.load(counts_ptr + e, mask=mask, other=0)
+    tl.store(cursor_ptr + e, 0, mask=mask)
     blks = tl.where(cnt > 0, (cnt + BLOCK_M - 1) // BLOCK_M, 0)
     blk_end = tl.cumsum(blks, axis=0)
     blk_start = blk_end - blks
@@ -511,6 +513,7 @@ def _moe_fill_blocks_kernel(
     cnt = tl.load(counts_ptr + e)
     if cnt == 0:
         return
+    tl.store(counts_ptr + e, 0)
     b0 = tl.load(blk_offsets_ptr + e)
     t0 = tl.load(tok_offsets_ptr + e)
     n_b = (cnt + BLOCK_M - 1) // BLOCK_M
@@ -604,6 +607,8 @@ def _mxfp8_moe_fc1_kernel(
     w_e_ptr = w_ptr + e * w_stride_e
     s_e_ptr = s_ptr + e * s_stride_e
 
+    SCALAR_128: tl.constexpr = USE_128 and (BLOCK_N <= 128) and (BLOCK_K == 128)
+    nb_scalar = ((pid_n * BLOCK_N) // 128).to(tl.int64)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k0 in range(0, K, BLOCK_K):
         k_offs = k0 + k_rel
@@ -613,15 +618,24 @@ def _mxfp8_moe_fc1_kernel(
             mask=m_mask[:, None] & k_mask[None, :],
             other=0.0,
         ).to(tl.bfloat16)
-        if USE_128:
+        if SCALAR_128:
+            w_bf16 = tl.load(
+                w_e_ptr + n_offs[:, None].to(tl.int64) * w_stride_n + k_offs[None, :],
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            ).to(tl.bfloat16)
+            s_val = tl.load(s_e_ptr + nb_scalar * s_stride_n + (k0 // 128))
+            acc += tl.dot(x_tile, tl.trans(w_bf16), out_dtype=tl.float32) * s_val
+        elif USE_128:
             w_bf16 = _load_dequant_128x128_f32(
                 w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
             ).to(tl.bfloat16)
+            acc = tl.dot(x_tile, tl.trans(w_bf16), acc, out_dtype=tl.float32)
         else:
             w_bf16 = _load_dequant_mxfp8_f32(
                 w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
             ).to(tl.bfloat16)
-        acc = tl.dot(x_tile, tl.trans(w_bf16), acc, out_dtype=tl.float32)
+            acc = tl.dot(x_tile, tl.trans(w_bf16), acc, out_dtype=tl.float32)
 
     # Exact clamped_relu2(acc.to(bf16), clamp) * score -> bf16 (matches moe.py)
     h_bf16 = acc.to(tl.bfloat16).to(tl.float32)
@@ -685,6 +699,8 @@ def _mxfp8_moe_fc2_kernel(
     w_e_ptr = w_ptr + e * w_stride_e
     s_e_ptr = s_ptr + e * s_stride_e
 
+    SCALAR_128: tl.constexpr = USE_128 and (BLOCK_N <= 128) and (BLOCK_K == 128)
+    nb_scalar = ((pid_n * BLOCK_N) // 128).to(tl.int64)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k0 in range(0, K, BLOCK_K):
         k_offs = k0 + k_rel
@@ -694,15 +710,24 @@ def _mxfp8_moe_fc2_kernel(
             mask=m_mask[:, None] & k_mask[None, :],
             other=0.0,
         ).to(tl.bfloat16)
-        if USE_128:
+        if SCALAR_128:
+            w_bf16 = tl.load(
+                w_e_ptr + n_offs[:, None].to(tl.int64) * w_stride_n + k_offs[None, :],
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            ).to(tl.bfloat16)
+            s_val = tl.load(s_e_ptr + nb_scalar * s_stride_n + (k0 // 128))
+            acc += tl.dot(a_tile, tl.trans(w_bf16), out_dtype=tl.float32) * s_val
+        elif USE_128:
             w_bf16 = _load_dequant_128x128_f32(
                 w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
             ).to(tl.bfloat16)
+            acc = tl.dot(a_tile, tl.trans(w_bf16), acc, out_dtype=tl.float32)
         else:
             w_bf16 = _load_dequant_mxfp8_f32(
                 w_e_ptr, s_e_ptr, n_offs, n_mask, k0, K, w_stride_n, s_stride_n, BLOCK_N, BLOCK_K
             ).to(tl.bfloat16)
-        acc = tl.dot(a_tile, tl.trans(w_bf16), acc, out_dtype=tl.float32)
+            acc = tl.dot(a_tile, tl.trans(w_bf16), acc, out_dtype=tl.float32)
 
     # Round down-projection result to BF16 then accumulate in FP32 (matches grouped_experts)
     res_f32 = acc.to(tl.bfloat16).to(tl.float32)
@@ -922,7 +947,7 @@ def _get_pair128_inter(dev: torch.device, n_pairs: int, inter_dim: int, dtype: t
 
 
 def mxfp8_sm90_fused_experts(
-    x: torch.Tensor,
+    x: torch.Tensor | None,
     expert_ids: torch.Tensor,
     scores: torch.Tensor,
     up_weight: torch.Tensor,
@@ -934,12 +959,16 @@ def mxfp8_sm90_fused_experts(
     *,
     deterministic: bool = False,
     force_mode: str | None = None,
+    x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    w8a16_bn: int | None = None,
 ) -> torch.Tensor:
     """Fused SM90 active-expert MXFP8 routed MoE with zero HBM weight dequantization."""
-    T, latent = x.shape
+    ref = x_fp8[0] if x_fp8 is not None else x
+    assert ref is not None
+    T, latent = ref.shape
     if T == 0:
-        return x.float()
-    if not x.is_contiguous():
+        return ref.new_empty((0, latent), dtype=torch.float32)
+    if x is not None and not x.is_contiguous():
         x = x.contiguous()
     if not expert_ids.is_contiguous():
         expert_ids = expert_ids.contiguous()
@@ -950,7 +979,7 @@ def mxfp8_sm90_fused_experts(
     n_pairs = T * topk
     num_local, inter_dim, _ = up_weight.shape
     ep_start = ep_rank * num_local
-    dev = x.device
+    dev = ref.device
     use_atomic = not deterministic and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
     use_128 = up_scale.dtype == torch.float32
 
@@ -960,10 +989,16 @@ def mxfp8_sm90_fused_experts(
     exp_local_pairs = n_pairs / ep_size
 
     # Pair-grid zero-binning CuTe DSL fast path bounded by verified H200 CUDA-Graph Zipf Pareto:
-    #   TP4 (I=512): T<=48 (cap 262_144); DEP4/DEP8 (I>=2048): T<=20 (T>=21 -> DeepGEMM Masked).
-    pair128_max_t = 20 if inter_dim >= 2048 else 48
+    #   TP4 (I=512): T<=36 (T=48..287 -> W8A16, T=288..512 -> DG_Masked);
+    #   DEP4/DEP8 (I>=2048): T<=16 (T=17..512 -> DG_Masked with pre-quantized FP8 AG).
+    pair128_max_t = 16 if inter_dim >= 2048 else 36
     pair128_cap = 131_072 if inter_dim >= 2048 else 262_144
-    if force_mode is None and exp_local_pairs * inter_dim <= pair128_cap and T <= pair128_max_t:
+    if (
+        x is not None
+        and force_mode is None
+        and exp_local_pairs * inter_dim <= pair128_cap
+        and T <= pair128_max_t
+    ):
         if (
             _USE_SM90_CUTE_MOE
             and use_128
@@ -1057,16 +1092,40 @@ def mxfp8_sm90_fused_experts(
             in_graph = torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph()
             if not in_graph or _supports_contig_neg1(dev):
                 return deepgemm_moe_contiguous_sm90(
-                    x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp
+                    x,
+                    expert_ids,
+                    scores,
+                    up_weight,
+                    up_scale,
+                    down_weight,
+                    down_scale,
+                    ep_rank,
+                    clamp,
+                    x_fp8=x_fp8,
                 )
         else:
-            masked_min_t = 21 if inter_dim >= 2048 else 448
+            masked_min_t = 17 if inter_dim >= 2048 else 288
             if masked_min_t <= T <= 512:
                 from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_masked_sm90
 
                 return deepgemm_moe_masked_sm90(
-                    x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp, num_experts=e_tot
+                    x,
+                    expert_ids,
+                    scores,
+                    up_weight,
+                    up_scale,
+                    down_weight,
+                    down_scale,
+                    ep_rank,
+                    clamp,
+                    num_experts=e_tot,
+                    x_fp8=x_fp8,
                 )
+
+    if x is None:
+        assert x_fp8 is not None
+        xq, sx = x_fp8
+        x = (xq.float() * sx.t().repeat_interleave(128, dim=1)).to(torch.bfloat16).contiguous()
 
     avg_per_e = n_pairs / max(num_local, 1)
     use_w8a8 = (
@@ -1085,6 +1144,8 @@ def mxfp8_sm90_fused_experts(
         block_m, block_n1, block_n2, warps = 32, 64, 64, 4
     else:
         block_m, block_n1, block_n2, warps = 64, 128, 128, 8
+    if w8a16_bn is not None and not use_w8a8:
+        block_n1 = block_n2 = int(w8a16_bn)
     block_k = 128
 
     max_blocks = min(n_pairs, (n_pairs // block_m) + num_local)
@@ -1092,11 +1153,9 @@ def mxfp8_sm90_fused_experts(
 
     bufs = _get_moe_scratch(dev, n_pairs, num_local, max_blocks, inter_dim, x.dtype, scores.dtype, use_w8a8=use_w8a8)
     counts = bufs["counts"]
-    counts.zero_()
     blk_offsets = bufs["blk_offsets"]
     tok_offsets = bufs["tok_offsets"]
     cursor = bufs["cursor"]
-    cursor.zero_()
     num_blks = bufs["num_blks"]
     blk_expert = bufs["blk_expert"]
     blk_tok_start = bufs["blk_tok_start"]
@@ -1111,6 +1170,7 @@ def mxfp8_sm90_fused_experts(
     )
     _moe_prefix_blocks_kernel[(1,)](
         counts,
+        cursor,
         blk_offsets,
         tok_offsets,
         blk_expert,

@@ -40,13 +40,15 @@ class Mxfp8HopperProjection:
 
 
 def grouped_mxfp8_hopper_experts(
-    x: torch.Tensor,
+    x: torch.Tensor | None,
     expert_ids: torch.Tensor,
     scores: torch.Tensor,
     up: Mxfp8HopperProjection,
     down: Mxfp8HopperProjection,
     ep_rank: int,
     clamp: float,
+    *,
+    x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Run Hopper-native CuTe Pair128 / DeepGEMM zero-sync routed experts."""
     return mxfp8_sm90_fused_experts(
@@ -59,4 +61,8 @@ def grouped_mxfp8_hopper_experts(
         down.block_scales,
         ep_rank,
         clamp,
+        x_fp8=x_fp8,
     )
+
+
+grouped_mxfp8_hopper_experts._accepts_x_fp8 = True

@@ -369,6 +369,135 @@ def gdp_decode_strided(
 
 
 # ---------------------------------------------------------------------------
+# 3b. Fused inline decay/beta + strided GDP decode (eliminates fused_decay_beta launch + 2 HBM buffers)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _decode_update_strided_inline_db_kernel(
+    Q,
+    K,
+    V,
+    RAW_TIME,
+    RAW_BETA,
+    A_LOG,
+    DT_BIAS,
+    POOL,
+    SLOTS,
+    OUT,
+    INTERMEDIATE,
+    ROWS,
+    Q_ROW_STRIDE,
+    K_ROW_STRIDE,
+    V_ROW_STRIDE,
+    TIME_ROW_STRIDE,
+    BETA_ROW_STRIDE,
+    G_CLAMP,
+    SLOT_STRIDE: tl.constexpr,
+    HEAD_STRIDE: tl.constexpr,
+    INTER_ROW_STRIDE: tl.constexpr,
+    INTER_TOKEN_STRIDE: tl.constexpr,
+    TOKENS: tl.constexpr,
+    M: tl.constexpr,
+    H: tl.constexpr,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    seq, head, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    slot = tl.load(SLOTS + seq).to(tl.int64)
+    k_col = tl.arange(0, DK)
+    v_row = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+    address = POOL + slot * SLOT_STRIDE + head * HEAD_STRIDE + v_row[:, None] * DK + k_col[None, :]
+    live = (slot >= 0) & (v_row < DV)
+    state = tl.load(address, mask=live[:, None], other=0.0).to(tl.float32)
+    neg_exp_a = -libdevice.exp(tl.load(A_LOG + head).to(tl.float32))
+    dt_b = tl.load(DT_BIAS + head).to(tl.float32)
+    if TOKENS > 1:
+        row = tl.load(ROWS + seq).to(tl.int64)
+        scratch = INTERMEDIATE + row * INTER_ROW_STRIDE + head * DV * DK
+        scratch += v_row[:, None] * DK + k_col[None, :]
+    for t in tl.static_range(TOKENS):
+        tok_idx = (seq * TOKENS + t).to(tl.int64)
+        token_head = tok_idx * H + head
+        tv = tl.load(RAW_TIME + tok_idx * TIME_ROW_STRIDE + head).to(tl.float32) + dt_b
+        sp = tl.where(tv > 20.0, tv, libdevice.log1p(libdevice.exp(tv)))
+        g_lin = libdevice.exp(tl.maximum(neg_exp_a * sp, -G_CLAMP))
+        state *= g_lin
+        k_tok_ptr = K + tok_idx * K_ROW_STRIDE
+        v_tok_ptr = V + tok_idx * V_ROW_STRIDE
+        b_tok_ptr = RAW_BETA + tok_idx * BETA_ROW_STRIDE
+        for j in tl.static_range(M):
+            key = tl.load(k_tok_ptr + (j * H + head) * DK + k_col).to(tl.float32)
+            key *= tl.rsqrt(tl.sum(key * key, axis=0) + 1e-6)
+            value = tl.load(v_tok_ptr + (j * H + head) * DV + v_row, mask=v_row < DV, other=0.0).to(tl.float32)
+            bv = tl.load(b_tok_ptr + j * H + head).to(tl.float32)
+            beta = tl.div_rn(1.0, 1.0 + libdevice.exp(-bv)).to(tl.bfloat16).to(tl.float32)
+            delta = (value - tl.sum(state * key[None, :], axis=1)) * beta
+            state += delta[:, None] * key[None, :]
+        if TOKENS > 1:
+            tl.store(scratch + t * INTER_TOKEN_STRIDE, state, mask=live[:, None])
+        else:
+            tl.store(address, state, mask=live[:, None])
+        query = tl.load(Q + tok_idx * Q_ROW_STRIDE + head * DK + k_col).to(tl.float32)
+        query *= tl.rsqrt(tl.sum(query * query, axis=0) + 1e-6) * (DK**-0.5)
+        value = tl.sum(state * query[None, :], axis=1)
+        tl.store(OUT + token_head * DV + v_row, value, mask=v_row < DV)
+
+
+def gdp_decode_strided_inline_db_sm90(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_time: torch.Tensor,
+    raw_beta: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    g_clamp: float,
+    state: torch.Tensor,
+    slots: torch.Tensor,
+    out: torch.Tensor,
+    intermediate: torch.Tensor | None,
+    intermediate_rows: torch.Tensor | None,
+    tokens_per_decode: int,
+) -> None:
+    """Run indexed GDP decode directly on strided conv views with inline decay/beta fusion."""
+    decodes = slots.numel()
+    _, m, h, dk = k.shape
+    dv = v.shape[-1]
+    block_v = 16 if decodes * h >= 64 else 8
+    _decode_update_strided_inline_db_kernel[(decodes, h, triton.cdiv(dv, block_v))](
+        q,
+        k,
+        v,
+        raw_time,
+        raw_beta,
+        a_log,
+        dt_bias,
+        state,
+        slots,
+        out,
+        intermediate if intermediate is not None else state,
+        intermediate_rows if intermediate_rows is not None else slots,
+        q.stride(0),
+        k.stride(0),
+        v.stride(0),
+        raw_time.stride(0),
+        raw_beta.stride(0),
+        float(g_clamp),
+        SLOT_STRIDE=state.stride(0),
+        HEAD_STRIDE=state.stride(1),
+        INTER_ROW_STRIDE=intermediate.stride(0) if intermediate is not None else 0,
+        INTER_TOKEN_STRIDE=intermediate.stride(1) if intermediate is not None else 0,
+        TOKENS=tokens_per_decode,
+        M=m,
+        H=h,
+        DK=dk,
+        DV=dv,
+        BLOCK_V=block_v,
+        num_warps=4,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 4. Hopper SM90 Chunked GDP Prefill via vendored FLA chunk_gated_delta_rule
 # ---------------------------------------------------------------------------
 _FLA_STATE: dict[str, object] = {"disabled": False, "warmed": set()}

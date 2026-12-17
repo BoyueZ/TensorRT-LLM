@@ -289,7 +289,7 @@ def _wide_residual_fp8_sm90_kernel(
         y0_2d = tl.reshape(y0_bf16.to(tl.float32), (NUM_B, 128))
         amax0 = tl.maximum(tl.max(tl.abs(y0_2d), axis=1), 1e-12)
         sc0 = amax0 * (1.0 / 448.0)
-        q0 = tl.reshape((y0_2d * (448.0 / amax0)[:, None]).to(tl.float8e4nv), (H_PAD,))
+        q0 = tl.reshape((y0_2d * tl.div_rn(448.0, amax0)[:, None]).to(tl.float8e4nv), (H_PAD,))
         tl.store(aq0_ptr + row * H + cols, q0, mask=mask)
         tl.store(sa0_ptr + kb.to(tl.int64) * m_pad + row, sc0, mask=kb_mask)
 
@@ -308,7 +308,7 @@ def _wide_residual_fp8_sm90_kernel(
             y1_2d = tl.reshape(y1_bf16.to(tl.float32), (NUM_B, 128))
             amax1 = tl.maximum(tl.max(tl.abs(y1_2d), axis=1), 1e-12)
             sc1 = amax1 * (1.0 / 448.0)
-            q1 = tl.reshape((y1_2d * (448.0 / amax1)[:, None]).to(tl.float8e4nv), (H_PAD,))
+            q1 = tl.reshape((y1_2d * tl.div_rn(448.0, amax1)[:, None]).to(tl.float8e4nv), (H_PAD,))
             tl.store(aq1_ptr + row * H + cols, q1, mask=mask)
             tl.store(sa1_ptr + kb.to(tl.int64) * m_pad + row, sc1, mask=kb_mask)
 
@@ -473,7 +473,7 @@ def _fused_rmsnorm_fp8_sm90_kernel(
     y_2d = tl.reshape(y_bf16.to(tl.float32), (NUM_B, 128))
     amax = tl.maximum(tl.max(tl.abs(y_2d), axis=1), 1e-12)
     sc = amax * (1.0 / 448.0)
-    q = tl.reshape((y_2d * (448.0 / amax)[:, None]).to(tl.float8e4nv), (H_PAD,))
+    q = tl.reshape((y_2d * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv), (H_PAD,))
     tl.store(aq_ptr + row * H + cols, q, mask=mask)
     tl.store(sa_ptr + kb.to(tl.int64) * m_pad + row, sc, mask=kb_mask)
     if USE_PDL:

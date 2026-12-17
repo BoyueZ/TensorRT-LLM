@@ -22,6 +22,7 @@ from .ops.ssm.gdp_sm90 import (
     fused_decay_beta,
     fused_verify_conv_sm90,
     gdp_decode_strided,
+    gdp_decode_strided_inline_db_sm90,
 )
 
 
@@ -234,24 +235,36 @@ def gdp_mixer(
             causal_conv_update(tail.unsqueeze(-1), layer["gdp_conv"], cache.conv, slots[contexts:])
 
     h, m, dv, dk = core.gdp_heads, core.m, core.gdp_dv, core.gdp_dk
-    if (
+    inline_dec_db = (
         not core.batch_invariant
+        and contexts == 0
+        and 0 < decodes <= 32
         and time.is_cuda
         and time.stride(-1) == 1
         and beta.stride(-1) == 1
-    ):
-        log_decay, g_lin, beta = fused_decay_beta(
-            time, beta, layer["gdp_a_log"], layer["gdp_dt_bias"], core.gdp_g_clamp_value, m, h
-        )
-    else:
-        log_decay = -layer["gdp_a_log"].float().exp() * F.softplus(time.float() + layer["gdp_dt_bias"])
-        log_decay = log_decay.clamp_min(-core.gdp_g_clamp_value)
-        g_lin = None
-        beta = beta.sigmoid().view(-1, m, h)
+    )
+    log_decay = g_lin = None
+    if not inline_dec_db:
+        if (
+            not core.batch_invariant
+            and time.is_cuda
+            and time.stride(-1) == 1
+            and beta.stride(-1) == 1
+        ):
+            log_decay, g_lin, beta = fused_decay_beta(
+                time, beta, layer["gdp_a_log"], layer["gdp_dt_bias"], core.gdp_g_clamp_value, m, h
+            )
+        else:
+            log_decay = -layer["gdp_a_log"].float().exp() * F.softplus(
+                time.float() + layer["gdp_dt_bias"]
+            )
+            log_decay = log_decay.clamp_min(-core.gdp_g_clamp_value)
+            beta = beta.sigmoid().view(-1, m, h)
 
     out = None if (contexts and not decodes) else projection.new_empty((rows, h, dv))
     if contexts:
         assert convolved is not None
+        assert log_decay is not None
         vc, kc, qc = convolved.split((m * h * dv, m * h * dk, h * dk), dim=-1)
         vc, kc, qc = vc.reshape(-1, m, h, dv), kc.reshape(-1, m, h, dk), qc.reshape(-1, h, dk)
         prefilled = None
@@ -291,8 +304,25 @@ def gdp_mixer(
         vd, kd, qd = vd.reshape(-1, m, h, dv), kd.reshape(-1, m, h, dk), qd.reshape(-1, h, dk)
         state = cache.temporal
         intermediate = cache.intermediate_ssm if tokens_per_decode > 1 else None
-        g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp().contiguous()
-        if not core.batch_invariant and qd.is_cuda:
+        if inline_dec_db and qd.is_cuda:
+            gdp_decode_strided_inline_db_sm90(
+                qd,
+                kd,
+                vd,
+                time,
+                beta,
+                layer["gdp_a_log"],
+                layer["gdp_dt_bias"],
+                core.gdp_g_clamp_value,
+                state,
+                slots[contexts:],
+                out[ctx_tokens:],
+                intermediate,
+                step.intermediate_rows if tokens_per_decode > 1 else None,
+                tokens_per_decode,
+            )
+        elif not core.batch_invariant and qd.is_cuda:
+            g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp().contiguous()
             gdp_decode_strided(
                 qd,
                 kd,
@@ -307,6 +337,7 @@ def gdp_mixer(
                 tokens_per_decode,
             )
         else:
+            g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp().contiguous()
             gdp_decode(
                 qd.contiguous(),
                 kd.contiguous(),

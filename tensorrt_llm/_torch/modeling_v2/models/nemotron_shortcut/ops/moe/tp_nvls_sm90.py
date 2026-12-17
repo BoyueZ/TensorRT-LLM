@@ -47,6 +47,7 @@ _PDL_ENABLED = os.environ.get("TLLM_SHORTCUT_SM90_PDL", "1") != "0"
 _NUM_SLOTS = 4
 _SENT_F32 = 0x80000000  # -0.0f32
 _SENT_BF16X2 = 0x80008000  # (-0.0bf16, -0.0bf16)
+_SENT_FP8W = 0x80808080  # 4x (-0.0fp8) / neg-subnormal f32 / -2139062144 i32
 
 
 # ---------------------------------------------------------------------------
@@ -668,6 +669,215 @@ def _shfl_down_f32(v: Float32, delta: Int32, *, loc=None, ip=None) -> Float32:
     )
 
 
+@dsl_user_op
+def _shfl_bfly_f32(v: Float32, delta: Int32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            res=T.f32(),
+            operands_=[v.ir_value(loc=loc, ip=ip), delta.ir_value(loc=loc, ip=ip)],
+            asm_string="shfl.sync.bfly.b32 $0, $1, $2, 31, 0xffffffff;",
+            constraints="=f,f,r",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _abs_f32(a: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            res=T.f32(),
+            operands_=[a.ir_value(loc=loc, ip=ip)],
+            asm_string="abs.f32 $0, $1;",
+            constraints="=f,f",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _max_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            res=T.f32(),
+            operands_=[a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
+            asm_string="max.f32 $0, $1, $2;",
+            constraints="=f,f,f",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _div_rn_f32(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            res=T.f32(),
+            operands_=[a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
+            asm_string="div.rn.f32 $0, $1, $2;",
+            constraints="=f,f,f",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _f32x4_to_e4m3x4(
+    a: Float32, b: Float32, c: Float32, d: Float32, *, loc=None, ip=None
+) -> Uint32:
+    """Pack 4 FP32 values into 4 FP8 E4M3 bytes (byte0=a, byte1=b, byte2=c, byte3=d)."""
+    return Uint32(
+        llvm.inline_asm(
+            res=T.i32(),
+            operands_=[
+                a.ir_value(loc=loc, ip=ip),
+                b.ir_value(loc=loc, ip=ip),
+                c.ir_value(loc=loc, ip=ip),
+                d.ir_value(loc=loc, ip=ip),
+            ],
+            asm_string=(
+                "{\n\t"
+                ".reg .b16 lo, hi;\n\t"
+                "cvt.rn.satfinite.e4m3x2.f32 lo, $2, $1;\n\t"
+                "cvt.rn.satfinite.e4m3x2.f32 hi, $4, $3;\n\t"
+                "mov.b32 $0, {lo, hi};\n\t"
+                "}"
+            ),
+            constraints="=r,f,f,f,f",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _f32_to_u32(a: Float32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            res=T.i32(),
+            operands_=[a.ir_value(loc=loc, ip=ip)],
+            asm_string="mov.b32 $0, $1;",
+            constraints="=r,f",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            res=T.i32(),
+            operands_=[addr.ir_value(loc=loc, ip=ip)],
+            asm_string="ld.global.u32 $0, [$1];",
+            constraints="=r,l",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_u32(addr: Int64, v: Uint32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        res=None,
+        operands_=[addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)],
+        asm_string="st.global.u32 [$0], $1;",
+        constraints="l,r",
+        has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _st_f32(addr: Int64, v: Float32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        res=None,
+        operands_=[addr.ir_value(loc=loc, ip=ip), v.ir_value(loc=loc, ip=ip)],
+        asm_string="st.global.f32 [$0], $1;",
+        constraints="l,f",
+        has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _sanitize_fp8w(u: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Replace 4x(-0.0fp8) sentinel 0x80808080 with 0x00000000 (exact 4x(+0.0fp8))."""
+    return Uint32(
+        llvm.inline_asm(
+            res=T.i32(),
+            operands_=[u.ir_value(loc=loc, ip=ip)],
+            asm_string=(
+                "{\n\t"
+                ".reg .pred p;\n\t"
+                "setp.eq.b32 p, $1, 0x80808080;\n\t"
+                "selp.u32 $0, 0, $1, p;\n\t"
+                "}"
+            ),
+            constraints="=r,r",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _clean4_fp8w(w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32, *, loc=None, ip=None) -> Int32:
+    """Return 1 iff none of w0..w3 equals _SENT_FP8W (0x80808080)."""
+    return Int32(
+        llvm.inline_asm(
+            res=T.i32(),
+            operands_=[
+                w0.ir_value(loc=loc, ip=ip),
+                w1.ir_value(loc=loc, ip=ip),
+                w2.ir_value(loc=loc, ip=ip),
+                w3.ir_value(loc=loc, ip=ip),
+            ],
+            asm_string=(
+                "{\n\t"
+                ".reg .pred p;\n\t"
+                "setp.ne.b32 p, $1, 0x80808080;\n\t"
+                "setp.ne.and.b32 p, $2, 0x80808080, p;\n\t"
+                "setp.ne.and.b32 p, $3, 0x80808080, p;\n\t"
+                "setp.ne.and.b32 p, $4, 0x80808080, p;\n\t"
+                "selp.u32 $0, 1, 0, p;\n\t"
+                "}"
+            ),
+            constraints="=r,r,r,r,r",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 def _set_prefix(ker, cls):
     fn = getattr(ker, "kernel", None)
     if fn is not None and hasattr(fn, "set_name_prefix"):
@@ -705,7 +915,7 @@ class TpNvlsArSm90:
 # Kernel 1: Ring A — 1-Hop Inline-Self-Clean FP32 AR + RMSNorm (MoE fc2_norm)
 # ---------------------------------------------------------------------------
 class TpNvlsArRmsnormSm90Kernel:
-    """1-hop NVLS FP32 AllReduce + RMSNorm -> BF16 with inline self-clean and SM90 PDL."""
+    """1-hop NVLS FP32 AllReduce + RMSNorm -> BF16 or inline 1x128 FP8 with inline self-clean and SM90 PDL."""
 
     def __init__(
         self,
@@ -714,8 +924,11 @@ class TpNvlsArRmsnormSm90Kernel:
         rank_stride: int,
         slot_stride: int,
         use_pdl: bool,
+        write_fp8: bool = False,
     ):
         assert cols % 4 == 0
+        if write_fp8:
+            assert cols % 128 == 0
         self.world = world
         self.cols = cols
         self.v4_per_row = cols // 4
@@ -723,6 +936,7 @@ class TpNvlsArRmsnormSm90Kernel:
         self.rank_stride = rank_stride
         self.slot_stride = slot_stride
         self.use_pdl = use_pdl
+        self.write_fp8 = write_fp8
         self.threads = min(256, max(32, ((self.v4_per_row + 31) // 32) * 32))
         self.num_warps = self.threads // 32
         self.iters = (self.v4_per_row + self.threads - 1) // self.threads
@@ -733,10 +947,12 @@ class TpNvlsArRmsnormSm90Kernel:
         x_ptr: Int64,
         nw_ptr: Int64,
         out_ptr: Int64,
+        sa_ptr: Int64,
         mc_ptr: Int64,
         uc_ptr: Int64,
         state_ptr: Int64,
         m_rows: Int32,
+        m_pad: Int32,
         rank: Int32,
         eps: Float32,
         stream,
@@ -745,10 +961,12 @@ class TpNvlsArRmsnormSm90Kernel:
             x_ptr,
             nw_ptr,
             out_ptr,
+            sa_ptr,
             mc_ptr,
             uc_ptr,
             state_ptr,
             m_rows,
+            m_pad,
             rank,
             eps,
         ).launch(
@@ -764,10 +982,12 @@ class TpNvlsArRmsnormSm90Kernel:
         x_ptr: Int64,
         nw_ptr: Int64,
         out_ptr: Int64,
+        sa_ptr: Int64,
         mc_ptr: Int64,
         uc_ptr: Int64,
         state_ptr: Int64,
         m_rows: Int32,
+        m_pad: Int32,
         rank: Int32,
         eps: Float32,
     ):
@@ -777,7 +997,6 @@ class TpNvlsArRmsnormSm90Kernel:
         smem = cutlass.utils.SmemAllocator()
         warp_sq = smem.allocate_tensor(Float32, cute.make_layout((8,)), byte_alignment=16)
         meta = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
-        inv_s = smem.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
 
         # Prefetch immutable RMSNorm weights before griddepcontrol.wait (PDL overlap).
         nw_regs = []
@@ -875,18 +1094,53 @@ class TpNvlsArRmsnormSm90Kernel:
             tot = tot + warp_sq[wi]
         inv = Float32(1.0) / cute.math.sqrt(tot * Float32(1.0 / float(self.cols)) + eps)
 
-        # Step 4: Normalize & store BF16x4 directly from registers.
-        out_row = out_ptr + Int64(row) * Int64(self.cols * 2)
-        for it in cutlass.range_constexpr(self.iters):
-            v_idx = tid + it * self.threads
-            if v_idx < self.v4_per_row:
-                f0, f1, f2, f3 = sum_regs[it]
-                nw0, nw1 = nw_regs[it]
-                w0, w1 = _bf16x2_to_f32x2(nw0)
-                w2, w3 = _bf16x2_to_f32x2(nw1)
-                o01 = _f32x2_to_bf16x2((f0 * inv) * w0, (f1 * inv) * w1)
-                o23 = _f32x2_to_bf16x2((f2 * inv) * w2, (f3 * inv) * w3)
-                _st_u32x2(out_row + Int64(v_idx) * Int64(8), o01, o23)
+        # Step 4: Normalize & store BF16x4 or inline 1x128 FP8 directly from registers.
+        if cutlass.const_expr(self.write_fp8):
+            aq_row = out_ptr + Int64(row) * Int64(self.cols)
+            for it in cutlass.range_constexpr(self.iters):
+                v_idx = tid + it * self.threads
+                y0 = Float32(0.0)
+                y1 = Float32(0.0)
+                y2 = Float32(0.0)
+                y3 = Float32(0.0)
+                am = Float32(0.0)
+                if v_idx < self.v4_per_row:
+                    f0, f1, f2, f3 = sum_regs[it]
+                    nw0, nw1 = nw_regs[it]
+                    w0, w1 = _bf16x2_to_f32x2(nw0)
+                    w2, w3 = _bf16x2_to_f32x2(nw1)
+                    o01 = _f32x2_to_bf16x2((f0 * inv) * w0, (f1 * inv) * w1)
+                    o23 = _f32x2_to_bf16x2((f2 * inv) * w2, (f3 * inv) * w3)
+                    y0, y1 = _bf16x2_to_f32x2(o01)
+                    y2, y3 = _bf16x2_to_f32x2(o23)
+                    am = _max_f32(_max_f32(_abs_f32(y0), _abs_f32(y1)), _max_f32(_abs_f32(y2), _abs_f32(y3)))
+                # 32-lane warp = 32 * 4 = 128 elements = exact 1x128 FP8 block (unconditional full warp).
+                am = _max_f32(am, _shfl_bfly_f32(am, Int32(16)))
+                am = _max_f32(am, _shfl_bfly_f32(am, Int32(8)))
+                am = _max_f32(am, _shfl_bfly_f32(am, Int32(4)))
+                am = _max_f32(am, _shfl_bfly_f32(am, Int32(2)))
+                am = _max_f32(am, _shfl_bfly_f32(am, Int32(1)))
+                if v_idx < self.v4_per_row:
+                    q_amax = _max_f32(am, Float32(1e-12))
+                    q_sc = q_amax * Float32(1.0 / 448.0)
+                    q_inv_s = _div_rn_f32(Float32(448.0), q_amax)
+                    q4 = _f32x4_to_e4m3x4(y0 * q_inv_s, y1 * q_inv_s, y2 * q_inv_s, y3 * q_inv_s)
+                    _st_u32(aq_row + Int64(v_idx) * Int64(4), q4)
+                    if lane == 0:
+                        q_blk = v_idx >> Int32(5)
+                        _st_f32(sa_ptr + (Int64(q_blk) * Int64(m_pad) + Int64(row)) * Int64(4), q_sc)
+        else:
+            out_row = out_ptr + Int64(row) * Int64(self.cols * 2)
+            for it in cutlass.range_constexpr(self.iters):
+                v_idx = tid + it * self.threads
+                if v_idx < self.v4_per_row:
+                    f0, f1, f2, f3 = sum_regs[it]
+                    nw0, nw1 = nw_regs[it]
+                    w0, w1 = _bf16x2_to_f32x2(nw0)
+                    w2, w3 = _bf16x2_to_f32x2(nw1)
+                    o01 = _f32x2_to_bf16x2((f0 * inv) * w0, (f1 * inv) * w1)
+                    o23 = _f32x2_to_bf16x2((f2 * inv) * w2, (f3 * inv) * w3)
+                    _st_u32x2(out_row + Int64(v_idx) * Int64(8), o01, o23)
 
         if cutlass.const_expr(self.use_pdl):
             if tid == 0:
@@ -914,11 +1168,16 @@ class TpNvlsArRmsnormSm90Kernel:
 
 @functools.cache
 def _compile_nvls_ar_rmsnorm(
-    world: int, cols: int, rank_stride: int, slot_stride: int, use_pdl: bool
+    world: int,
+    cols: int,
+    rank_stride: int,
+    slot_stride: int,
+    use_pdl: bool,
+    write_fp8: bool = False,
 ):
     from cuda.bindings import driver as _drv
 
-    ker = TpNvlsArRmsnormSm90Kernel(world, cols, rank_stride, slot_stride, use_pdl)
+    ker = TpNvlsArRmsnormSm90Kernel(world, cols, rank_stride, slot_stride, use_pdl, write_fp8)
     _set_prefix(ker, TpNvlsArRmsnormSm90Kernel)
     return cute.compile(
         ker,
@@ -928,6 +1187,8 @@ def _compile_nvls_ar_rmsnorm(
         Int64(0),
         Int64(0),
         Int64(0),
+        Int64(0),
+        Int32(0),
         Int32(0),
         Int32(0),
         Float32(0.0),
@@ -939,7 +1200,7 @@ def _compile_nvls_ar_rmsnorm(
 # Kernel 2: Ring B — 1-Hop Inline-Self-Clean Cluster-DSMEM BF16 AR + WideResidual
 # ---------------------------------------------------------------------------
 class TpNvlsArWideResidualSm90Kernel:
-    """1-hop NVLS BF16 AR (+ optional replicated add) + S=3 WideResidual + 1/2 RMSNorm.
+    """1-hop NVLS BF16 AR (+ optional replicated add) + S=3 WideResidual + 1/2 RMSNorm (+ inline 1x128 FP8).
 
     Uses SM90 Thread Block Clusters (``split = 8/4/2/1`` CTAs per row) with DSMEM reduction,
     overlaps all 3 FP32 stream HBM loads with NVSwitch3 multicast flight, prefetches norm
@@ -957,6 +1218,10 @@ class TpNvlsArWideResidualSm90Kernel:
         has_add_rep: bool,
         store_streams: bool,
         use_pdl: bool,
+        write_bf0: bool = True,
+        write_fp0: bool = False,
+        write_bf1: bool = True,
+        write_fp1: bool = False,
     ):
         assert cols % 8 == 0
         assert split in (1, 2, 4, 8)
@@ -972,7 +1237,13 @@ class TpNvlsArWideResidualSm90Kernel:
         self.has_add_rep = has_add_rep
         self.store_streams = store_streams
         self.use_pdl = use_pdl
+        self.write_bf0 = write_bf0
+        self.write_fp0 = write_fp0
+        self.write_bf1 = write_bf1 and (num_reads == 2)
+        self.write_fp1 = write_fp1 and (num_reads == 2)
         self.chunk_v4 = (self.v4_per_row + split - 1) // split
+        if self.write_fp0 or self.write_fp1:
+            assert cols % 128 == 0 and self.chunk_v4 % 16 == 0
         self.threads = 256 if split == 1 else 128
         self.num_warps = self.threads // 32
         self.iters = (self.chunk_v4 + self.threads - 1) // self.threads
@@ -991,13 +1262,18 @@ class TpNvlsArWideResidualSm90Kernel:
         r0f_ptr: Int64,
         w0_ptr: Int64,
         out0_ptr: Int64,
+        aq0_ptr: Int64,
+        sa0_ptr: Int64,
         r1f_ptr: Int64,
         w1_ptr: Int64,
         out1_ptr: Int64,
+        aq1_ptr: Int64,
+        sa1_ptr: Int64,
         mc_ptr: Int64,
         uc_ptr: Int64,
         state_ptr: Int64,
         m_rows: Int32,
+        m_pad: Int32,
         rank: Int32,
         eps: Float32,
         stream,
@@ -1012,13 +1288,18 @@ class TpNvlsArWideResidualSm90Kernel:
             r0f_ptr,
             w0_ptr,
             out0_ptr,
+            aq0_ptr,
+            sa0_ptr,
             r1f_ptr,
             w1_ptr,
             out1_ptr,
+            aq1_ptr,
+            sa1_ptr,
             mc_ptr,
             uc_ptr,
             state_ptr,
             m_rows,
+            m_pad,
             rank,
             eps,
         ).launch(
@@ -1041,13 +1322,18 @@ class TpNvlsArWideResidualSm90Kernel:
         r0f_ptr: Int64,
         w0_ptr: Int64,
         out0_ptr: Int64,
+        aq0_ptr: Int64,
+        sa0_ptr: Int64,
         r1f_ptr: Int64,
         w1_ptr: Int64,
         out1_ptr: Int64,
+        aq1_ptr: Int64,
+        sa1_ptr: Int64,
         mc_ptr: Int64,
         uc_ptr: Int64,
         state_ptr: Int64,
         m_rows: Int32,
+        m_pad: Int32,
         rank: Int32,
         eps: Float32,
     ):
@@ -1409,17 +1695,30 @@ class TpNvlsArWideResidualSm90Kernel:
 
         cute.arch.sync_threads()
 
-        # Step 5: Normalize & store BF16x8 output(s).
+        # Step 5: Normalize & store BF16x8 and/or inline 1x128 FP8 output(s).
         inv0 = inv_s[0]
         inv1 = inv_s[1] if cutlass.const_expr(self.num_reads == 2) else Float32(0.0)
         o0_row = out0_ptr + Int64(row) * Int64(self.row_bytes)
         o1_row = out1_ptr + Int64(row) * Int64(self.row_bytes)
+        aq0_row = aq0_ptr + Int64(row) * Int64(self.cols)
+        aq1_row = aq1_ptr + Int64(row) * Int64(self.cols)
+        half_lane = tid & Int32(15)
 
         for it in cutlass.range_constexpr(self.iters):
             lv = tid + it * self.threads
             gv = v_base + lv
-            if lv < self.chunk_v4 and gv < self.v4_per_row:
-                off16 = Int64(gv) * Int64(16)
+            active = (lv < self.chunk_v4) and (gv < self.v4_per_row)
+            off16 = Int64(gv) * Int64(16)
+            z0 = Float32(0.0)
+            z1 = Float32(0.0)
+            z2 = Float32(0.0)
+            z3 = Float32(0.0)
+            z4 = Float32(0.0)
+            z5 = Float32(0.0)
+            z6 = Float32(0.0)
+            z7 = Float32(0.0)
+            am0 = Float32(0.0)
+            if active:
                 if cutlass.const_expr(self.stage_smem):
                     b_idx = lv * Int32(4)
                     pm0 = _i32_as_u32(mix0_s[b_idx + 0])
@@ -1443,14 +1742,49 @@ class TpNvlsArWideResidualSm90Kernel:
                 g2, g3 = _bf16x2_to_f32x2(nw1)
                 g4, g5 = _bf16x2_to_f32x2(nw2)
                 g6, g7 = _bf16x2_to_f32x2(nw3)
-                _st_u32x4(
-                    o0_row + off16,
-                    _f32x2_to_bf16x2((x0 * inv0) * g0, (x1 * inv0) * g1),
-                    _f32x2_to_bf16x2((x2 * inv0) * g2, (x3 * inv0) * g3),
-                    _f32x2_to_bf16x2((x4 * inv0) * g4, (x5 * inv0) * g5),
-                    _f32x2_to_bf16x2((x6 * inv0) * g6, (x7 * inv0) * g7),
-                )
-                if cutlass.const_expr(self.num_reads == 2):
+                b0 = _f32x2_to_bf16x2((x0 * inv0) * g0, (x1 * inv0) * g1)
+                b1 = _f32x2_to_bf16x2((x2 * inv0) * g2, (x3 * inv0) * g3)
+                b2 = _f32x2_to_bf16x2((x4 * inv0) * g4, (x5 * inv0) * g5)
+                b3 = _f32x2_to_bf16x2((x6 * inv0) * g6, (x7 * inv0) * g7)
+                if cutlass.const_expr(self.write_bf0):
+                    _st_u32x4(o0_row + off16, b0, b1, b2, b3)
+                if cutlass.const_expr(self.write_fp0):
+                    z0, z1 = _bf16x2_to_f32x2(b0)
+                    z2, z3 = _bf16x2_to_f32x2(b1)
+                    z4, z5 = _bf16x2_to_f32x2(b2)
+                    z6, z7 = _bf16x2_to_f32x2(b3)
+                    am0 = _max_f32(
+                        _max_f32(_max_f32(_abs_f32(z0), _abs_f32(z1)), _max_f32(_abs_f32(z2), _abs_f32(z3))),
+                        _max_f32(_max_f32(_abs_f32(z4), _abs_f32(z5)), _max_f32(_abs_f32(z6), _abs_f32(z7))),
+                    )
+            if cutlass.const_expr(self.write_fp0):
+                # Unconditional full-warp half-warp butterfly (delta=8,4,2,1 never crosses 16-lane boundary).
+                am0 = _max_f32(am0, _shfl_bfly_f32(am0, Int32(8)))
+                am0 = _max_f32(am0, _shfl_bfly_f32(am0, Int32(4)))
+                am0 = _max_f32(am0, _shfl_bfly_f32(am0, Int32(2)))
+                am0 = _max_f32(am0, _shfl_bfly_f32(am0, Int32(1)))
+                if active:
+                    amax0 = _max_f32(am0, Float32(1e-12))
+                    sc0 = amax0 * Float32(1.0 / 448.0)
+                    inv_s0 = _div_rn_f32(Float32(448.0), amax0)
+                    q01 = _f32x4_to_e4m3x4(z0 * inv_s0, z1 * inv_s0, z2 * inv_s0, z3 * inv_s0)
+                    q23 = _f32x4_to_e4m3x4(z4 * inv_s0, z5 * inv_s0, z6 * inv_s0, z7 * inv_s0)
+                    _st_u32x2(aq0_row + Int64(gv) * Int64(8), q01, q23)
+                    if half_lane == 0:
+                        blk0 = gv >> Int32(4)
+                        _st_f32(sa0_ptr + (Int64(blk0) * Int64(m_pad) + Int64(row)) * Int64(4), sc0)
+
+            if cutlass.const_expr(self.num_reads == 2):
+                w0_z = Float32(0.0)
+                w1_z = Float32(0.0)
+                w2_z = Float32(0.0)
+                w3_z = Float32(0.0)
+                w4_z = Float32(0.0)
+                w5_z = Float32(0.0)
+                w6_z = Float32(0.0)
+                w7_z = Float32(0.0)
+                am1 = Float32(0.0)
+                if active:
                     if cutlass.const_expr(self.stage_smem):
                         b_idx = lv * Int32(4)
                         qm0 = _i32_as_u32(mix1_s[b_idx + 0])
@@ -1474,13 +1808,36 @@ class TpNvlsArWideResidualSm90Kernel:
                     h2, h3 = _bf16x2_to_f32x2(mw1)
                     h4, h5 = _bf16x2_to_f32x2(mw2)
                     h6, h7 = _bf16x2_to_f32x2(mw3)
-                    _st_u32x4(
-                        o1_row + off16,
-                        _f32x2_to_bf16x2((y0 * inv1) * h0, (y1 * inv1) * h1),
-                        _f32x2_to_bf16x2((y2 * inv1) * h2, (y3 * inv1) * h3),
-                        _f32x2_to_bf16x2((y4 * inv1) * h4, (y5 * inv1) * h5),
-                        _f32x2_to_bf16x2((y6 * inv1) * h6, (y7 * inv1) * h7),
-                    )
+                    c0 = _f32x2_to_bf16x2((y0 * inv1) * h0, (y1 * inv1) * h1)
+                    c1 = _f32x2_to_bf16x2((y2 * inv1) * h2, (y3 * inv1) * h3)
+                    c2 = _f32x2_to_bf16x2((y4 * inv1) * h4, (y5 * inv1) * h5)
+                    c3 = _f32x2_to_bf16x2((y6 * inv1) * h6, (y7 * inv1) * h7)
+                    if cutlass.const_expr(self.write_bf1):
+                        _st_u32x4(o1_row + off16, c0, c1, c2, c3)
+                    if cutlass.const_expr(self.write_fp1):
+                        w0_z, w1_z = _bf16x2_to_f32x2(c0)
+                        w2_z, w3_z = _bf16x2_to_f32x2(c1)
+                        w4_z, w5_z = _bf16x2_to_f32x2(c2)
+                        w6_z, w7_z = _bf16x2_to_f32x2(c3)
+                        am1 = _max_f32(
+                            _max_f32(_max_f32(_abs_f32(w0_z), _abs_f32(w1_z)), _max_f32(_abs_f32(w2_z), _abs_f32(w3_z))),
+                            _max_f32(_max_f32(_abs_f32(w4_z), _abs_f32(w5_z)), _max_f32(_abs_f32(w6_z), _abs_f32(w7_z))),
+                        )
+                if cutlass.const_expr(self.write_fp1):
+                    am1 = _max_f32(am1, _shfl_bfly_f32(am1, Int32(8)))
+                    am1 = _max_f32(am1, _shfl_bfly_f32(am1, Int32(4)))
+                    am1 = _max_f32(am1, _shfl_bfly_f32(am1, Int32(2)))
+                    am1 = _max_f32(am1, _shfl_bfly_f32(am1, Int32(1)))
+                    if active:
+                        amax1 = _max_f32(am1, Float32(1e-12))
+                        sc1 = amax1 * Float32(1.0 / 448.0)
+                        inv_s1 = _div_rn_f32(Float32(448.0), amax1)
+                        r01 = _f32x4_to_e4m3x4(w0_z * inv_s1, w1_z * inv_s1, w2_z * inv_s1, w3_z * inv_s1)
+                        r23 = _f32x4_to_e4m3x4(w4_z * inv_s1, w5_z * inv_s1, w6_z * inv_s1, w7_z * inv_s1)
+                        _st_u32x2(aq1_row + Int64(gv) * Int64(8), r01, r23)
+                        if half_lane == 0:
+                            blk1 = gv >> Int32(4)
+                            _st_f32(sa1_ptr + (Int64(blk1) * Int64(m_pad) + Int64(row)) * Int64(4), sc1)
 
         if cutlass.const_expr(self.use_pdl):
             if tid == 0:
@@ -1515,6 +1872,10 @@ def _compile_nvls_ar_wr(
     has_add_rep: bool,
     store_streams: bool,
     use_pdl: bool,
+    write_bf0: bool = True,
+    write_fp0: bool = False,
+    write_bf1: bool = True,
+    write_fp1: bool = False,
 ):
     from cuda.bindings import driver as _drv
 
@@ -1528,14 +1889,19 @@ def _compile_nvls_ar_wr(
         has_add_rep,
         store_streams,
         use_pdl,
+        write_bf0=write_bf0,
+        write_fp0=write_fp0,
+        write_bf1=write_bf1,
+        write_fp1=write_fp1,
     )
     _set_prefix(ker, TpNvlsArWideResidualSm90Kernel)
     return cute.compile(
         ker,
         Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
-        Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
+        Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
+        Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
         Int64(0), Int64(0), Int64(0),
-        Int32(0), Int32(0), Float32(0.0), _drv.CUstream(0),
+        Int32(0), Int32(0), Int32(0), Float32(0.0), _drv.CUstream(0),
     )
 
 
@@ -2061,21 +2427,70 @@ def tp_nvls_ar_rmsnorm_sm90(
 
     out = torch.empty((m_rows, cols), dtype=torch.bfloat16, device=x.device)
     fn = _compile_nvls_ar_rmsnorm(
-        nvls.world, cols, nvls.f32_rank_stride, nvls.f32_slot_stride, _PDL_ENABLED
+        nvls.world, cols, nvls.f32_rank_stride, nvls.f32_slot_stride, _PDL_ENABLED, False
     )
     fn(
         Int64(x.data_ptr()),
         Int64(norm_weight.data_ptr()),
         Int64(out.data_ptr()),
+        Int64(out.data_ptr()),
         Int64(nvls.f32_mc_ptr),
         Int64(nvls.f32_uc_ptr),
         Int64(nvls.state_f32.data_ptr()),
         Int32(m_rows),
+        Int32(0),
         Int32(nvls.rank),
         Float32(eps),
         _drv.CUstream(torch.cuda.current_stream(x.device).cuda_stream),
     )
     return out
+
+
+def tp_nvls_ar_rmsnorm_fp8_sm90(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    nvls: TpNvlsArSm90,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """1-hop NVLS FP32 AllReduce + RMSNorm + inline 1x128 FP8 col-major quant."""
+    if (
+        not x.is_cuda
+        or x.dtype != torch.float32
+        or norm_weight.dtype != torch.bfloat16
+        or x.ndim != 2
+    ):
+        return None
+    m_rows, cols = x.shape
+    if m_rows <= 0 or m_rows > nvls.max_rows or cols <= 0 or cols > nvls.max_latent or cols % 128 != 0:
+        return None
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not norm_weight.is_contiguous():
+        norm_weight = norm_weight.contiguous()
+
+    from cuda.bindings import driver as _drv
+
+    m_pad = ((m_rows + 3) // 4) * 4
+    aq = torch.empty((m_rows, cols), dtype=torch.float8_e4m3fn, device=x.device)
+    sa = torch.empty((cols // 128, m_pad), dtype=torch.float32, device=x.device)
+    fn = _compile_nvls_ar_rmsnorm(
+        nvls.world, cols, nvls.f32_rank_stride, nvls.f32_slot_stride, _PDL_ENABLED, True
+    )
+    fn(
+        Int64(x.data_ptr()),
+        Int64(norm_weight.data_ptr()),
+        Int64(aq.data_ptr()),
+        Int64(sa.data_ptr()),
+        Int64(nvls.f32_mc_ptr),
+        Int64(nvls.f32_uc_ptr),
+        Int64(nvls.state_f32.data_ptr()),
+        Int32(m_rows),
+        Int32(m_pad),
+        Int32(nvls.rank),
+        Float32(eps),
+        _drv.CUstream(torch.cuda.current_stream(x.device).cuda_stream),
+    )
+    return aq, sa
 
 
 def tp_nvls_ar_wide_residual_sm90(
@@ -2147,6 +2562,10 @@ def tp_nvls_ar_wide_residual_sm90(
         add_replicated is not None,
         store_streams,
         _PDL_ENABLED,
+        write_bf0=True,
+        write_fp0=False,
+        write_bf1=(len(reads) == 2),
+        write_fp1=False,
     )
     fn(
         Int64(u_local.data_ptr()),
@@ -2158,18 +2577,154 @@ def tp_nvls_ar_wide_residual_sm90(
         Int64(r0_f.data_ptr()),
         Int64(w0.data_ptr()),
         Int64(out0.data_ptr()),
+        Int64(out0.data_ptr()),
+        Int64(out0.data_ptr()),
         Int64(r1_f.data_ptr()),
         Int64(w1.data_ptr()),
+        Int64(out1.data_ptr()),
+        Int64(out1.data_ptr()),
         Int64(out1.data_ptr()),
         Int64(nvls.bf16_mc_ptr),
         Int64(nvls.bf16_uc_ptr),
         Int64(nvls.state_bf16.data_ptr()),
         Int32(m_rows),
+        Int32(0),
         Int32(nvls.rank),
         Float32(eps),
         _drv.CUstream(torch.cuda.current_stream(u_local.device).cuda_stream),
     )
     return out_streams, ([out0, out1] if len(reads) == 2 else [out0])
+
+
+def tp_nvls_ar_wide_residual_fp8_sm90(
+    u_local: torch.Tensor,
+    streams: torch.Tensor,
+    write_f: torch.Tensor,
+    retain_f: torch.Tensor,
+    reads: tuple[tuple[torch.Tensor, torch.Tensor], ...],
+    eps: float,
+    nvls: TpNvlsArSm90,
+    *,
+    add_replicated: torch.Tensor | None = None,
+    store_streams: bool = True,
+    fp8_mask: tuple[bool, ...] | None = None,
+    bf16_mask: tuple[bool, ...] | None = None,
+) -> tuple[torch.Tensor, list[torch.Tensor | None], list[tuple[torch.Tensor, torch.Tensor] | None]] | None:
+    """1-hop NVLS BF16 AR + S=3 WideResidual + 1/2 RMSNorm + selective inline 1x128 FP8 quant."""
+    if (
+        not u_local.is_cuda
+        or u_local.dtype != torch.bfloat16
+        or u_local.ndim != 2
+        or streams.ndim != 3
+        or streams.shape[1] != 3
+        or streams.dtype != torch.float32
+        or len(reads) not in (1, 2)
+    ):
+        return None
+    m_rows, cols = u_local.shape
+    if (
+        m_rows <= 0
+        or m_rows > nvls.max_rows
+        or cols <= 0
+        or cols > nvls.max_hidden
+        or cols % 128 != 0
+        or streams.shape[0] != m_rows
+        or streams.shape[2] != cols
+    ):
+        return None
+    nr = len(reads)
+    fm = (True,) * nr if fp8_mask is None else tuple(bool(x) for x in fp8_mask)
+    bm = (False,) * nr if bf16_mask is None else tuple(bool(x) for x in bf16_mask)
+    if len(fm) != nr or len(bm) != nr:
+        return None
+    split = _choose_bf16_cluster_split(m_rows, cols)
+    chunk_v4 = ((cols // 8) + split - 1) // split
+    if (fm[0] or (nr == 2 and fm[1])) and (chunk_v4 % 16 != 0):
+        return None
+
+    if not u_local.is_contiguous():
+        u_local = u_local.contiguous()
+    if streams.stride(1) == 0 or not streams.is_contiguous():
+        streams = streams.contiguous()
+    out_streams = streams if store_streams else streams
+    if add_replicated is not None:
+        if add_replicated.dtype != torch.bfloat16 or add_replicated.shape != u_local.shape:
+            return None
+        if not add_replicated.is_contiguous():
+            add_replicated = add_replicated.contiguous()
+
+    dev = u_local.device
+    m_pad = ((m_rows + 3) // 4) * 4
+    nb = cols // 128
+
+    r0_f, w0 = reads[0]
+    if not w0.is_contiguous():
+        w0 = w0.contiguous()
+    out0 = torch.empty((m_rows, cols), dtype=torch.bfloat16, device=dev) if bm[0] else None
+    aq0 = torch.empty((m_rows, cols), dtype=torch.float8_e4m3fn, device=dev) if fm[0] else None
+    sa0 = torch.empty((nb, m_pad), dtype=torch.float32, device=dev) if fm[0] else None
+    if nr == 2:
+        r1_f, w1 = reads[1]
+        if not w1.is_contiguous():
+            w1 = w1.contiguous()
+        out1 = torch.empty((m_rows, cols), dtype=torch.bfloat16, device=dev) if bm[1] else None
+        aq1 = torch.empty((m_rows, cols), dtype=torch.float8_e4m3fn, device=dev) if fm[1] else None
+        sa1 = torch.empty((nb, m_pad), dtype=torch.float32, device=dev) if fm[1] else None
+    else:
+        r1_f, w1 = r0_f, w0
+        out1 = aq1 = sa1 = None
+
+    from cuda.bindings import driver as _drv
+
+    dummy = int(u_local.data_ptr())
+    fn = _compile_nvls_ar_wr(
+        nvls.world,
+        cols,
+        nvls.bf16_rank_stride,
+        nvls.bf16_slot_stride,
+        split,
+        nr,
+        add_replicated is not None,
+        store_streams,
+        _PDL_ENABLED,
+        write_bf0=bm[0],
+        write_fp0=fm[0],
+        write_bf1=(nr == 2 and bm[1]),
+        write_fp1=(nr == 2 and fm[1]),
+    )
+    fn(
+        Int64(u_local.data_ptr()),
+        Int64(add_replicated.data_ptr() if add_replicated is not None else dummy),
+        Int64(streams.data_ptr()),
+        Int64(out_streams.data_ptr()),
+        Int64(write_f.data_ptr()),
+        Int64(retain_f.data_ptr()),
+        Int64(r0_f.data_ptr()),
+        Int64(w0.data_ptr()),
+        Int64(out0.data_ptr() if out0 is not None else dummy),
+        Int64(aq0.data_ptr() if aq0 is not None else dummy),
+        Int64(sa0.data_ptr() if sa0 is not None else dummy),
+        Int64(r1_f.data_ptr()),
+        Int64(w1.data_ptr()),
+        Int64(out1.data_ptr() if out1 is not None else dummy),
+        Int64(aq1.data_ptr() if aq1 is not None else dummy),
+        Int64(sa1.data_ptr() if sa1 is not None else dummy),
+        Int64(nvls.bf16_mc_ptr),
+        Int64(nvls.bf16_uc_ptr),
+        Int64(nvls.state_bf16.data_ptr()),
+        Int32(m_rows),
+        Int32(m_pad),
+        Int32(nvls.rank),
+        Float32(eps),
+        _drv.CUstream(torch.cuda.current_stream(dev).cuda_stream),
+    )
+    bf_outs = [out0, out1] if nr == 2 else [out0]
+    fp_outs = (
+        [(aq0, sa0) if aq0 is not None else None, (aq1, sa1) if aq1 is not None else None]
+        if nr == 2
+        else [(aq0, sa0) if aq0 is not None else None]
+    )
+    return out_streams, bf_outs, fp_outs
 
 
 def tp_nvls_ar_add_rmsnorm_sm90(
@@ -2237,3 +2792,840 @@ def tp_nvls_ar_add_rmsnorm_sm90(
         _drv.CUstream(torch.cuda.current_stream(u_local.device).cuda_stream),
     )
     return out_x, out_norm
+
+
+# ---------------------------------------------------------------------------
+# Kernel 4 (Wave 20): 1-Hop NVSwitch3 NVLS DEP FP8-Wire Packed AllGather
+#   Each rank quantizes its own M rows inline in registers (1x128 FP8 + FP32 scale),
+#   issues ONE hardware multicast push (multimem.st.v4) of (FP8x4, scale, ids, weights)
+#   to all peers simultaneously (13.1x less egress NVLink4 traffic on DEP8 vs BF16 P2P),
+#   polls remote rows directly into DeepGEMM-ready (xq, sx), and tail self-cleans.
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class DepNvlsAgSm90:
+    """4-slot NVSwitch3 McastGPUBuffer for 1-hop DEP FP8-wire packed AllGather."""
+
+    rank: int
+    world: int
+    max_rows: int
+    latent: int
+    topk: int
+    row_bytes: int
+    rank_stride: int
+    slot_stride: int
+    mcast_buf: Any
+    uc_tensor: torch.Tensor
+    mc_tensor: torch.Tensor
+    mc_ptr: int
+    uc_ptr: int
+    state: torch.Tensor  # [0]=step (monotonic), [1]=cta_done_counter
+
+    def fits_rows(self, rows: int) -> bool:
+        return 0 < rows <= self.max_rows
+
+    def fits_ragged(self, sizes) -> bool:
+        return len(sizes) == self.world and 0 < max(sizes) <= self.max_rows
+
+
+def _dep_ag_row_layout(latent: int, topk: int) -> tuple[int, int, int, int, int]:
+    """Return (v4_fp8, nb, meta_words, v4_row, row_bytes) for a packed FP8 DEP AG row."""
+    assert latent % 128 == 0
+    v4_fp8 = latent // 16
+    nb = latent // 128
+    meta_words = nb + 2 * topk
+    v4_meta = (meta_words + 3) // 4
+    v4_row = v4_fp8 + v4_meta
+    return v4_fp8, nb, meta_words, v4_row, v4_row * 16
+
+
+class DepNvlsAgFp8Sm90Kernel:
+    """Uniform 1-hop NVLS DEP FP8-wire packed AllGather with inline 1x128 quant and tail self-clean."""
+
+    def __init__(
+        self,
+        world: int,
+        latent: int,
+        topk: int,
+        rank_stride: int,
+        slot_stride: int,
+        use_pdl: bool,
+    ):
+        v4_fp8, nb, meta_words, v4_row, row_bytes = _dep_ag_row_layout(latent, topk)
+        self.world = world
+        self.latent = latent
+        self.topk = topk
+        self.v4_lat_bf16 = latent // 8
+        self.l_quads = latent // 4
+        self.v4_fp8 = v4_fp8
+        self.nb = nb
+        self.meta_words = meta_words
+        self.v4_meta = v4_row - v4_fp8
+        self.v4_row = v4_row
+        self.row_bytes = row_bytes
+        self.used_words = self.l_quads + meta_words
+        self.pad_words = v4_row * 4 - self.used_words
+        self.rank_stride = rank_stride
+        self.slot_stride = slot_stride
+        self.use_pdl = use_pdl
+        self.threads = 128
+        self.iters_bf = (self.v4_lat_bf16 + self.threads - 1) // self.threads
+        self.iters_v4 = (self.v4_row + self.threads - 1) // self.threads
+
+    @cute.jit
+    def __call__(
+        self,
+        src_lat_ptr: Int64,
+        src_ids_ptr: Int64,
+        src_w_ptr: Int64,
+        dst_xq_ptr: Int64,
+        dst_sx_ptr: Int64,
+        dst_ids_ptr: Int64,
+        dst_w_ptr: Int64,
+        mc_ptr: Int64,
+        uc_ptr: Int64,
+        state_ptr: Int64,
+        m_rows: Int32,
+        total_m: Int32,
+        rank: Int32,
+        nprog: Int32,
+        stream,
+    ):
+        self.kernel(
+            src_lat_ptr,
+            src_ids_ptr,
+            src_w_ptr,
+            dst_xq_ptr,
+            dst_sx_ptr,
+            dst_ids_ptr,
+            dst_w_ptr,
+            mc_ptr,
+            uc_ptr,
+            state_ptr,
+            m_rows,
+            total_m,
+            rank,
+            nprog,
+        ).launch(
+            grid=(nprog, 1, 1),
+            block=(self.threads, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        src_lat_ptr: Int64,
+        src_ids_ptr: Int64,
+        src_w_ptr: Int64,
+        dst_xq_ptr: Int64,
+        dst_sx_ptr: Int64,
+        dst_ids_ptr: Int64,
+        dst_w_ptr: Int64,
+        mc_ptr: Int64,
+        uc_ptr: Int64,
+        state_ptr: Int64,
+        m_rows: Int32,
+        total_m: Int32,
+        rank: Int32,
+        nprog: Int32,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        pid, _, _ = cute.arch.block_idx()
+
+        smem = cutlass.utils.SmemAllocator()
+        smem_w = smem.allocate_tensor(Int32, cute.make_layout(self.v4_row * 4), byte_alignment=16)
+        smem_meta = smem.allocate_tensor(Int32, cute.make_layout(self.v4_meta * 4), byte_alignment=16)
+        slot_s = smem.allocate_tensor(Int32, cute.make_layout(1), byte_alignment=16)
+
+        if cutlass.const_expr(self.use_pdl):
+            _gdc_wait()
+
+        if tid == 0:
+            slot_s[0] = _ld_acquire_gpu_i32(state_ptr)
+        cute.arch.sync_threads()
+        step = slot_s[0]
+        slot = step & Int32(_NUM_SLOTS - 1)
+        slot_off = Int64(slot) * Int64(self.slot_stride)
+        mc_own = mc_ptr + slot_off + Int64(rank) * Int64(self.rank_stride)
+        uc_slot = uc_ptr + slot_off
+        sent = Uint32(_SENT_FP8W)
+        half_lane = tid & Int32(15)
+        my_o64 = Int64(rank) * Int64(m_rows)
+        tot64 = Int64(total_m)
+
+        # Step 1: Inline 1x128 FP8 quant of own rows + local store + 1-hop NVSwitch3 multicast push
+        r = pid
+        while r < m_rows:
+            r64 = Int64(r)
+            dst_r = my_o64 + r64
+            src_row = src_lat_ptr + r64 * Int64(self.latent * 2)
+            dst_xq_row = dst_xq_ptr + dst_r * Int64(self.latent)
+            for it in cutlass.range_constexpr(self.iters_bf):
+                v_idx = tid + it * self.threads
+                x0 = Float32(0.0)
+                x1 = Float32(0.0)
+                x2 = Float32(0.0)
+                x3 = Float32(0.0)
+                x4 = Float32(0.0)
+                x5 = Float32(0.0)
+                x6 = Float32(0.0)
+                x7 = Float32(0.0)
+                am = Float32(0.0)
+                if v_idx < self.v4_lat_bf16:
+                    u0, u1, u2, u3 = _ld_u32x4(src_row + Int64(v_idx) * Int64(16))
+                    x0, x1 = _bf16x2_to_f32x2(u0)
+                    x2, x3 = _bf16x2_to_f32x2(u1)
+                    x4, x5 = _bf16x2_to_f32x2(u2)
+                    x6, x7 = _bf16x2_to_f32x2(u3)
+                    am = _max_f32(
+                        _max_f32(_max_f32(_abs_f32(x0), _abs_f32(x1)), _max_f32(_abs_f32(x2), _abs_f32(x3))),
+                        _max_f32(_max_f32(_abs_f32(x4), _abs_f32(x5)), _max_f32(_abs_f32(x6), _abs_f32(x7))),
+                    )
+                am = _max_f32(am, _shfl_bfly_f32(am, Int32(8)))
+                am = _max_f32(am, _shfl_bfly_f32(am, Int32(4)))
+                am = _max_f32(am, _shfl_bfly_f32(am, Int32(2)))
+                am = _max_f32(am, _shfl_bfly_f32(am, Int32(1)))
+                if v_idx < self.v4_lat_bf16:
+                    amax = _max_f32(am, Float32(1e-12))
+                    sc = amax * Float32(1.0 / 448.0)
+                    inv_s = _div_rn_f32(Float32(448.0), amax)
+                    q0 = _f32x4_to_e4m3x4(x0 * inv_s, x1 * inv_s, x2 * inv_s, x3 * inv_s)
+                    q1 = _f32x4_to_e4m3x4(x4 * inv_s, x5 * inv_s, x6 * inv_s, x7 * inv_s)
+                    _st_u32x2(dst_xq_row + Int64(v_idx) * Int64(8), q0, q1)
+                    smem_w[v_idx * Int32(2)] = _u32_as_i32(_sanitize_fp8w(q0))
+                    smem_w[v_idx * Int32(2) + Int32(1)] = _u32_as_i32(_sanitize_fp8w(q1))
+                    if half_lane == 0:
+                        blk = v_idx >> Int32(4)
+                        _st_f32(dst_sx_ptr + (Int64(blk) * tot64 + dst_r) * Int64(4), sc)
+                        smem_w[self.l_quads + blk] = _u32_as_i32(_sanitize_fp8w(_f32_to_u32(sc)))
+            if tid < self.topk:
+                vid = _ld_u32(src_ids_ptr + (r64 * Int64(self.topk) + Int64(tid)) * Int64(4))
+                vw = _ld_u32(src_w_ptr + (r64 * Int64(self.topk) + Int64(tid)) * Int64(4))
+                _st_u32(dst_ids_ptr + (dst_r * Int64(self.topk) + Int64(tid)) * Int64(4), vid)
+                _st_u32(dst_w_ptr + (dst_r * Int64(self.topk) + Int64(tid)) * Int64(4), vw)
+                smem_w[self.l_quads + self.nb + tid] = _u32_as_i32(_sanitize_fp8w(vid))
+                smem_w[self.l_quads + self.nb + self.topk + tid] = _u32_as_i32(_sanitize_fp8w(vw))
+            if cutlass.const_expr(self.pad_words > 0):
+                if tid < self.pad_words:
+                    smem_w[self.used_words + tid] = Int32(0)
+            cute.arch.sync_threads()
+
+            mc_row = mc_own + r64 * Int64(self.row_bytes)
+            for iv_it in cutlass.range_constexpr(self.iters_v4):
+                iv = tid + iv_it * self.threads
+                if iv < self.v4_row:
+                    b = iv * Int32(4)
+                    _multimem_st_v4_u32(
+                        mc_row + Int64(iv) * Int64(16),
+                        _i32_as_u32(smem_w[b]),
+                        _i32_as_u32(smem_w[b + Int32(1)]),
+                        _i32_as_u32(smem_w[b + Int32(2)]),
+                        _i32_as_u32(smem_w[b + Int32(3)]),
+                    )
+            cute.arch.sync_threads()
+            r = r + nprog
+
+        # Step 2: Poll all (world - 1) * m_rows remote peer rows in parallel -> direct 16B stores
+        total_remote = Int32(self.world - 1) * m_rows
+        idx = pid
+        while idx < total_remote:
+            p_idx = idx // m_rows
+            rr = idx - p_idx * m_rows
+            q = p_idx + (Int32(1) if p_idx >= rank else Int32(0))
+            dst_r = Int64(q) * Int64(m_rows) + Int64(rr)
+            uc_row = uc_slot + Int64(q) * Int64(self.rank_stride) + Int64(rr) * Int64(self.row_bytes)
+            dst_xq_row = dst_xq_ptr + dst_r * Int64(self.latent)
+            for iv_it in cutlass.range_constexpr(self.iters_v4):
+                iv = tid + iv_it * self.threads
+                if iv < self.v4_row:
+                    paddr = uc_row + Int64(iv) * Int64(16)
+                    p0, p1, p2, p3 = _ld_acquire_sys_v4_u32(paddr)
+                    while _clean4_fp8w(p0, p1, p2, p3) == Int32(0):
+                        p0, p1, p2, p3 = _ld_acquire_sys_v4_u32(paddr)
+                    if iv < self.v4_fp8:
+                        _st_u32x4(dst_xq_row + Int64(iv) * Int64(16), p0, p1, p2, p3)
+                    else:
+                        mb = (iv - self.v4_fp8) * Int32(4)
+                        smem_meta[mb] = _u32_as_i32(p0)
+                        smem_meta[mb + Int32(1)] = _u32_as_i32(p1)
+                        smem_meta[mb + Int32(2)] = _u32_as_i32(p2)
+                        smem_meta[mb + Int32(3)] = _u32_as_i32(p3)
+            cute.arch.sync_threads()
+            if tid < self.nb:
+                _st_f32(
+                    dst_sx_ptr + (Int64(tid) * tot64 + dst_r) * Int64(4),
+                    _u32_to_f32(_i32_as_u32(smem_meta[tid])),
+                )
+            elif tid < self.nb + self.topk:
+                k = tid - self.nb
+                _st_u32(
+                    dst_ids_ptr + (dst_r * Int64(self.topk) + Int64(k)) * Int64(4),
+                    _i32_as_u32(smem_meta[tid]),
+                )
+            elif tid < self.nb + Int32(2) * self.topk:
+                k = tid - self.nb - self.topk
+                _st_u32(
+                    dst_w_ptr + (dst_r * Int64(self.topk) + Int64(k)) * Int64(4),
+                    _i32_as_u32(smem_meta[tid]),
+                )
+            cute.arch.sync_threads()
+            idx = idx + nprog
+
+        # Step 3: Tail self-clean consumed remote peer slots in local L2 + release ring state + PDL
+        idx = pid
+        while idx < total_remote:
+            p_idx = idx // m_rows
+            rr = idx - p_idx * m_rows
+            q = p_idx + (Int32(1) if p_idx >= rank else Int32(0))
+            uc_row = uc_slot + Int64(q) * Int64(self.rank_stride) + Int64(rr) * Int64(self.row_bytes)
+            for iv_it in cutlass.range_constexpr(self.iters_v4):
+                iv = tid + iv_it * self.threads
+                if iv < self.v4_row:
+                    _st_relaxed_gpu_v4_u32(uc_row + Int64(iv) * Int64(16), sent, sent, sent, sent)
+            idx = idx + nprog
+        cute.arch.sync_threads()
+        if tid == 0:
+            old = _atom_add_acq_rel_i32(state_ptr + Int64(4), Int32(1))
+            if old == nprog - Int32(1):
+                _st_relaxed_gpu_i32(state_ptr + Int64(4), Int32(0))
+                _st_release_gpu_i32(state_ptr, step + Int32(1))
+                if cutlass.const_expr(self.use_pdl):
+                    _gdc_launch_dependents()
+
+
+class DepNvlsAgRaggedFp8Sm90Kernel:
+    """Ragged 1-hop NVLS DEP FP8-wire packed AllGather (with zero-row heartbeat safety)."""
+
+    def __init__(
+        self,
+        world: int,
+        latent: int,
+        topk: int,
+        max_rows: int,
+        rank_stride: int,
+        slot_stride: int,
+        use_pdl: bool,
+    ):
+        v4_fp8, nb, meta_words, v4_row, row_bytes = _dep_ag_row_layout(latent, topk)
+        self.world = world
+        self.latent = latent
+        self.topk = topk
+        self.max_rows = max_rows
+        self.hb_off = max_rows * row_bytes
+        self.v4_lat_bf16 = latent // 8
+        self.l_quads = latent // 4
+        self.v4_fp8 = v4_fp8
+        self.nb = nb
+        self.meta_words = meta_words
+        self.v4_meta = v4_row - v4_fp8
+        self.v4_row = v4_row
+        self.row_bytes = row_bytes
+        self.used_words = self.l_quads + meta_words
+        self.pad_words = v4_row * 4 - self.used_words
+        self.rank_stride = rank_stride
+        self.slot_stride = slot_stride
+        self.use_pdl = use_pdl
+        self.threads = 128
+        self.iters_bf = (self.v4_lat_bf16 + self.threads - 1) // self.threads
+        self.iters_v4 = (self.v4_row + self.threads - 1) // self.threads
+
+    @cute.jit
+    def __call__(
+        self,
+        src_lat_ptr: Int64,
+        src_ids_ptr: Int64,
+        src_w_ptr: Int64,
+        dst_xq_ptr: Int64,
+        dst_sx_ptr: Int64,
+        dst_ids_ptr: Int64,
+        dst_w_ptr: Int64,
+        mc_ptr: Int64,
+        uc_ptr: Int64,
+        state_ptr: Int64,
+        s0: Int32, s1: Int32, s2: Int32, s3: Int32, s4: Int32, s5: Int32, s6: Int32, s7: Int32,
+        o0: Int32, o1: Int32, o2: Int32, o3: Int32, o4: Int32, o5: Int32, o6: Int32, o7: Int32,
+        my_m: Int32,
+        my_o: Int32,
+        total_m: Int32,
+        rank: Int32,
+        nprog: Int32,
+        stream,
+    ):
+        self.kernel(
+            src_lat_ptr, src_ids_ptr, src_w_ptr,
+            dst_xq_ptr, dst_sx_ptr, dst_ids_ptr, dst_w_ptr,
+            mc_ptr, uc_ptr, state_ptr,
+            s0, s1, s2, s3, s4, s5, s6, s7,
+            o0, o1, o2, o3, o4, o5, o6, o7,
+            my_m, my_o, total_m, rank, nprog,
+        ).launch(
+            grid=(nprog, 1, 1),
+            block=(self.threads, 1, 1),
+            stream=stream,
+            use_pdl=self.use_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        src_lat_ptr: Int64,
+        src_ids_ptr: Int64,
+        src_w_ptr: Int64,
+        dst_xq_ptr: Int64,
+        dst_sx_ptr: Int64,
+        dst_ids_ptr: Int64,
+        dst_w_ptr: Int64,
+        mc_ptr: Int64,
+        uc_ptr: Int64,
+        state_ptr: Int64,
+        s0: Int32, s1: Int32, s2: Int32, s3: Int32, s4: Int32, s5: Int32, s6: Int32, s7: Int32,
+        o0: Int32, o1: Int32, o2: Int32, o3: Int32, o4: Int32, o5: Int32, o6: Int32, o7: Int32,
+        my_m: Int32,
+        my_o: Int32,
+        total_m: Int32,
+        rank: Int32,
+        nprog: Int32,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        pid, _, _ = cute.arch.block_idx()
+
+        smem = cutlass.utils.SmemAllocator()
+        smem_w = smem.allocate_tensor(Int32, cute.make_layout(self.v4_row * 4), byte_alignment=16)
+        smem_meta = smem.allocate_tensor(Int32, cute.make_layout(self.v4_meta * 4), byte_alignment=16)
+        slot_s = smem.allocate_tensor(Int32, cute.make_layout(1), byte_alignment=16)
+
+        if cutlass.const_expr(self.use_pdl):
+            _gdc_wait()
+
+        if tid == 0:
+            slot_s[0] = _ld_acquire_gpu_i32(state_ptr)
+        cute.arch.sync_threads()
+        step = slot_s[0]
+        slot = step & Int32(_NUM_SLOTS - 1)
+        slot_off = Int64(slot) * Int64(self.slot_stride)
+        mc_own = mc_ptr + slot_off + Int64(rank) * Int64(self.rank_stride)
+        uc_slot = uc_ptr + slot_off
+        sent = Uint32(_SENT_FP8W)
+        half_lane = tid & Int32(15)
+        my_o64 = Int64(my_o)
+        tot64 = Int64(total_m)
+
+        # Step 1: Inline 1x128 FP8 quant + 1-hop NVSwitch3 multicast push (or zero-row heartbeat)
+        if my_m == Int32(0):
+            if pid == Int32(0) and tid == Int32(0):
+                _multimem_st_v4_u32(
+                    mc_own + Int64(self.hb_off), Uint32(1), Uint32(1), Uint32(1), Uint32(1)
+                )
+        else:
+            r = pid
+            while r < my_m:
+                r64 = Int64(r)
+                dst_r = my_o64 + r64
+                src_row = src_lat_ptr + r64 * Int64(self.latent * 2)
+                dst_xq_row = dst_xq_ptr + dst_r * Int64(self.latent)
+                for it in cutlass.range_constexpr(self.iters_bf):
+                    v_idx = tid + it * self.threads
+                    x0 = Float32(0.0)
+                    x1 = Float32(0.0)
+                    x2 = Float32(0.0)
+                    x3 = Float32(0.0)
+                    x4 = Float32(0.0)
+                    x5 = Float32(0.0)
+                    x6 = Float32(0.0)
+                    x7 = Float32(0.0)
+                    am = Float32(0.0)
+                    if v_idx < self.v4_lat_bf16:
+                        u0, u1, u2, u3 = _ld_u32x4(src_row + Int64(v_idx) * Int64(16))
+                        x0, x1 = _bf16x2_to_f32x2(u0)
+                        x2, x3 = _bf16x2_to_f32x2(u1)
+                        x4, x5 = _bf16x2_to_f32x2(u2)
+                        x6, x7 = _bf16x2_to_f32x2(u3)
+                        am = _max_f32(
+                            _max_f32(_max_f32(_abs_f32(x0), _abs_f32(x1)), _max_f32(_abs_f32(x2), _abs_f32(x3))),
+                            _max_f32(_max_f32(_abs_f32(x4), _abs_f32(x5)), _max_f32(_abs_f32(x6), _abs_f32(x7))),
+                        )
+                    am = _max_f32(am, _shfl_bfly_f32(am, Int32(8)))
+                    am = _max_f32(am, _shfl_bfly_f32(am, Int32(4)))
+                    am = _max_f32(am, _shfl_bfly_f32(am, Int32(2)))
+                    am = _max_f32(am, _shfl_bfly_f32(am, Int32(1)))
+                    if v_idx < self.v4_lat_bf16:
+                        amax = _max_f32(am, Float32(1e-12))
+                        sc = amax * Float32(1.0 / 448.0)
+                        inv_s = _div_rn_f32(Float32(448.0), amax)
+                        q0 = _f32x4_to_e4m3x4(x0 * inv_s, x1 * inv_s, x2 * inv_s, x3 * inv_s)
+                        q1 = _f32x4_to_e4m3x4(x4 * inv_s, x5 * inv_s, x6 * inv_s, x7 * inv_s)
+                        _st_u32x2(dst_xq_row + Int64(v_idx) * Int64(8), q0, q1)
+                        smem_w[v_idx * Int32(2)] = _u32_as_i32(_sanitize_fp8w(q0))
+                        smem_w[v_idx * Int32(2) + Int32(1)] = _u32_as_i32(_sanitize_fp8w(q1))
+                        if half_lane == 0:
+                            blk = v_idx >> Int32(4)
+                            _st_f32(dst_sx_ptr + (Int64(blk) * tot64 + dst_r) * Int64(4), sc)
+                            smem_w[self.l_quads + blk] = _u32_as_i32(_sanitize_fp8w(_f32_to_u32(sc)))
+                if tid < self.topk:
+                    vid = _ld_u32(src_ids_ptr + (r64 * Int64(self.topk) + Int64(tid)) * Int64(4))
+                    vw = _ld_u32(src_w_ptr + (r64 * Int64(self.topk) + Int64(tid)) * Int64(4))
+                    _st_u32(dst_ids_ptr + (dst_r * Int64(self.topk) + Int64(tid)) * Int64(4), vid)
+                    _st_u32(dst_w_ptr + (dst_r * Int64(self.topk) + Int64(tid)) * Int64(4), vw)
+                    smem_w[self.l_quads + self.nb + tid] = _u32_as_i32(_sanitize_fp8w(vid))
+                    smem_w[self.l_quads + self.nb + self.topk + tid] = _u32_as_i32(_sanitize_fp8w(vw))
+                if cutlass.const_expr(self.pad_words > 0):
+                    if tid < self.pad_words:
+                        smem_w[self.used_words + tid] = Int32(0)
+                cute.arch.sync_threads()
+
+                mc_row = mc_own + r64 * Int64(self.row_bytes)
+                for iv_it in cutlass.range_constexpr(self.iters_v4):
+                    iv = tid + iv_it * self.threads
+                    if iv < self.v4_row:
+                        b = iv * Int32(4)
+                        _multimem_st_v4_u32(
+                            mc_row + Int64(iv) * Int64(16),
+                            _i32_as_u32(smem_w[b]),
+                            _i32_as_u32(smem_w[b + Int32(1)]),
+                            _i32_as_u32(smem_w[b + Int32(2)]),
+                            _i32_as_u32(smem_w[b + Int32(3)]),
+                        )
+                cute.arch.sync_threads()
+                r = r + nprog
+
+        # Step 2: Poll every remote peer q (rows or zero-row heartbeat)
+        sz_t = (s0, s1, s2, s3, s4, s5, s6, s7)
+        off_t = (o0, o1, o2, o3, o4, o5, o6, o7)
+        for q in cutlass.range_constexpr(self.world):
+            if q != rank:
+                m_q = sz_t[q]
+                o_q64 = Int64(off_t[q])
+                uc_q = uc_slot + Int64(q) * Int64(self.rank_stride)
+                if m_q == Int32(0):
+                    if pid == Int32(0) and tid == Int32(0):
+                        hb_addr = uc_q + Int64(self.hb_off)
+                        h0, h1, h2, h3 = _ld_acquire_sys_v4_u32(hb_addr)
+                        while _clean4_fp8w(h0, h1, h2, h3) == Int32(0):
+                            h0, h1, h2, h3 = _ld_acquire_sys_v4_u32(hb_addr)
+                else:
+                    rr = pid
+                    while rr < m_q:
+                        dst_r = o_q64 + Int64(rr)
+                        uc_row = uc_q + Int64(rr) * Int64(self.row_bytes)
+                        dst_xq_row = dst_xq_ptr + dst_r * Int64(self.latent)
+                        for iv_it in cutlass.range_constexpr(self.iters_v4):
+                            iv = tid + iv_it * self.threads
+                            if iv < self.v4_row:
+                                paddr = uc_row + Int64(iv) * Int64(16)
+                                p0, p1, p2, p3 = _ld_acquire_sys_v4_u32(paddr)
+                                while _clean4_fp8w(p0, p1, p2, p3) == Int32(0):
+                                    p0, p1, p2, p3 = _ld_acquire_sys_v4_u32(paddr)
+                                if iv < self.v4_fp8:
+                                    _st_u32x4(dst_xq_row + Int64(iv) * Int64(16), p0, p1, p2, p3)
+                                else:
+                                    mb = (iv - self.v4_fp8) * Int32(4)
+                                    smem_meta[mb] = _u32_as_i32(p0)
+                                    smem_meta[mb + Int32(1)] = _u32_as_i32(p1)
+                                    smem_meta[mb + Int32(2)] = _u32_as_i32(p2)
+                                    smem_meta[mb + Int32(3)] = _u32_as_i32(p3)
+                        cute.arch.sync_threads()
+                        if tid < self.nb:
+                            _st_f32(
+                                dst_sx_ptr + (Int64(tid) * tot64 + dst_r) * Int64(4),
+                                _u32_to_f32(_i32_as_u32(smem_meta[tid])),
+                            )
+                        elif tid < self.nb + self.topk:
+                            k = tid - self.nb
+                            _st_u32(
+                                dst_ids_ptr + (dst_r * Int64(self.topk) + Int64(k)) * Int64(4),
+                                _i32_as_u32(smem_meta[tid]),
+                            )
+                        elif tid < self.nb + Int32(2) * self.topk:
+                            k = tid - self.nb - self.topk
+                            _st_u32(
+                                dst_w_ptr + (dst_r * Int64(self.topk) + Int64(k)) * Int64(4),
+                                _i32_as_u32(smem_meta[tid]),
+                            )
+                        cute.arch.sync_threads()
+                        rr = rr + nprog
+
+        # Step 3: Tail self-clean all consumed peer rows (and zero-row heartbeats) + release state + PDL
+        for q in cutlass.range_constexpr(self.world):
+            if q != rank:
+                m_q = sz_t[q]
+                uc_q = uc_slot + Int64(q) * Int64(self.rank_stride)
+                if m_q == Int32(0):
+                    if pid == Int32(0) and tid == Int32(0):
+                        _st_relaxed_gpu_v4_u32(uc_q + Int64(self.hb_off), sent, sent, sent, sent)
+                else:
+                    rr = pid
+                    while rr < m_q:
+                        uc_row = uc_q + Int64(rr) * Int64(self.row_bytes)
+                        for iv_it in cutlass.range_constexpr(self.iters_v4):
+                            iv = tid + iv_it * self.threads
+                            if iv < self.v4_row:
+                                _st_relaxed_gpu_v4_u32(uc_row + Int64(iv) * Int64(16), sent, sent, sent, sent)
+                        rr = rr + nprog
+        cute.arch.sync_threads()
+        if tid == 0:
+            old = _atom_add_acq_rel_i32(state_ptr + Int64(4), Int32(1))
+            if old == nprog - Int32(1):
+                _st_relaxed_gpu_i32(state_ptr + Int64(4), Int32(0))
+                _st_release_gpu_i32(state_ptr, step + Int32(1))
+                if cutlass.const_expr(self.use_pdl):
+                    _gdc_launch_dependents()
+
+
+@functools.cache
+def _compile_dep_nvls_ag_fp8(
+    world: int, latent: int, topk: int, rank_stride: int, slot_stride: int, use_pdl: bool
+):
+    from cuda.bindings import driver as _drv
+
+    ker = DepNvlsAgFp8Sm90Kernel(world, latent, topk, rank_stride, slot_stride, use_pdl)
+    _set_prefix(ker, DepNvlsAgFp8Sm90Kernel)
+    return cute.compile(
+        ker,
+        Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
+        Int64(0), Int64(0), Int64(0),
+        Int32(0), Int32(0), Int32(0), Int32(0), _drv.CUstream(0),
+    )
+
+
+@functools.cache
+def _compile_dep_nvls_ag_ragged_fp8(
+    world: int,
+    latent: int,
+    topk: int,
+    max_rows: int,
+    rank_stride: int,
+    slot_stride: int,
+    use_pdl: bool,
+):
+    from cuda.bindings import driver as _drv
+
+    ker = DepNvlsAgRaggedFp8Sm90Kernel(
+        world, latent, topk, max_rows, rank_stride, slot_stride, use_pdl
+    )
+    _set_prefix(ker, DepNvlsAgRaggedFp8Sm90Kernel)
+    return cute.compile(
+        ker,
+        Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
+        Int64(0), Int64(0), Int64(0),
+        Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0),
+        Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), Int32(0),
+        Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), _drv.CUstream(0),
+    )
+
+
+def build_dep_nvls_ag_sm90(
+    mapping,
+    latent: int,
+    topk: int,
+    *,
+    max_rows: int = 192,
+    device: torch.device | None = None,
+) -> DepNvlsAgSm90 | None:
+    """Allocate a 4-slot NVSwitch3 McastGPUBuffer for 1-hop DEP FP8-wire AllGather."""
+    if not _NVLS_ENABLED or latent % 128 != 0:
+        return None
+    if mapping is None or mapping.tp_size <= 1 or mapping.tp_size > 8:
+        return None
+    if mapping.tp_size > mapping.gpus_per_node or mapping.is_multi_node():
+        return None
+    try:
+        from tensorrt_llm._utils import mpi_comm
+        from tensorrt_llm.bindings.internal.runtime import McastGPUBuffer
+    except Exception as exc:
+        logger.warning("SM90 DEP NVLS import failed: %s", exc)
+        return None
+
+    dev = device or torch.device("cuda", torch.cuda.current_device())
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    world = int(mapping.tp_size)
+    rank = int(mapping.tp_rank)
+
+    _, _, meta_words, _, row_bytes = _dep_ag_row_layout(latent, topk)
+    if meta_words > 128:
+        return None
+    rank_stride = (((max_rows + 1) * row_bytes) + 255) & ~255
+    slot_stride = world * rank_stride
+    total_bytes = _NUM_SLOTS * slot_stride
+    alloc_bytes = ((total_bytes + (2 << 20) - 1) // (2 << 20)) * (2 << 20)
+
+    try:
+        base_comm = mpi_comm()
+        if int(mapping.world_size) == world:
+            tp_comm = base_comm
+        else:
+            tp_comm = base_comm.Split(color=int(mapping.tp_group[0]), key=rank)
+
+        mcast = McastGPUBuffer(
+            alloc_bytes,
+            world,
+            rank,
+            dev_idx,
+            False,
+            tp_comm.py2f(),
+        )
+        uc_tensor = mcast.get_uc_buffer(rank, (alloc_bytes // 4,), torch.uint32, 0)
+        mc_tensor = mcast.get_mc_buffer((alloc_bytes // 4,), torch.uint32, 0)
+        uc_tensor[: total_bytes // 4].fill_(_SENT_FP8W)
+        torch.cuda.synchronize(dev)
+        tp_comm.Barrier()
+
+        state = torch.zeros(2, dtype=torch.int32, device=dev)
+        return DepNvlsAgSm90(
+            rank=rank,
+            world=world,
+            max_rows=max_rows,
+            latent=latent,
+            topk=topk,
+            row_bytes=row_bytes,
+            rank_stride=rank_stride,
+            slot_stride=slot_stride,
+            mcast_buf=mcast,
+            uc_tensor=uc_tensor,
+            mc_tensor=mc_tensor,
+            mc_ptr=int(mc_tensor.data_ptr()),
+            uc_ptr=int(uc_tensor.data_ptr()),
+            state=state,
+        )
+    except Exception as exc:
+        logger.warning("SM90 DEP NVLS McastGPUBuffer init failed: %s", exc)
+        return None
+
+
+def _dep_nvls_programs(dev: torch.device, max_m: int, world: int, overlapped: bool) -> int:
+    if overlapped:
+        return min(32 if max_m <= 1024 else 64, max(1, max_m * (world - 1)))
+    sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
+    return min(min(sms, 132), max(1, max_m * (world - 1)))
+
+
+def dep_nvls_allgather_fp8_sm90(
+    latent: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    nvls: DepNvlsAgSm90,
+    *,
+    overlapped: bool = False,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor] | None:
+    """Uniform 1-hop NVLS DEP FP8-wire AllGather -> ((dst_xq, dst_sx), dst_ids, dst_w)."""
+    if (
+        not latent.is_cuda
+        or latent.dtype != torch.bfloat16
+        or latent.ndim != 2
+        or latent.shape[1] != nvls.latent
+        or ids.shape[1] != nvls.topk
+        or weights.shape[1] != nvls.topk
+    ):
+        return None
+    m = latent.shape[0]
+    if not nvls.fits_rows(m):
+        return None
+    if not latent.is_contiguous():
+        latent = latent.contiguous()
+    if not ids.is_contiguous():
+        ids = ids.contiguous()
+    if not weights.is_contiguous():
+        weights = weights.contiguous()
+
+    from cuda.bindings import driver as _drv
+
+    dev = latent.device
+    total_m = nvls.world * m
+    nb = nvls.latent // 128
+    dst_xq = torch.empty((total_m, nvls.latent), dtype=torch.float8_e4m3fn, device=dev)
+    dst_sx = torch.empty((nb, total_m), dtype=torch.float32, device=dev)
+    dst_ids = torch.empty((total_m, nvls.topk), dtype=ids.dtype, device=dev)
+    dst_w = torch.empty((total_m, nvls.topk), dtype=weights.dtype, device=dev)
+    nprog = _dep_nvls_programs(dev, m, nvls.world, overlapped)
+    fn = _compile_dep_nvls_ag_fp8(
+        nvls.world, nvls.latent, nvls.topk, nvls.rank_stride, nvls.slot_stride, _PDL_ENABLED
+    )
+    fn(
+        Int64(latent.data_ptr()),
+        Int64(ids.data_ptr()),
+        Int64(weights.data_ptr()),
+        Int64(dst_xq.data_ptr()),
+        Int64(dst_sx.data_ptr()),
+        Int64(dst_ids.data_ptr()),
+        Int64(dst_w.data_ptr()),
+        Int64(nvls.mc_ptr),
+        Int64(nvls.uc_ptr),
+        Int64(nvls.state.data_ptr()),
+        Int32(m),
+        Int32(total_m),
+        Int32(nvls.rank),
+        Int32(nprog),
+        _drv.CUstream(torch.cuda.current_stream(dev).cuda_stream),
+    )
+    return (dst_xq, dst_sx), dst_ids, dst_w
+
+
+def dep_nvls_allgather_ragged_fp8_sm90(
+    latent: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    sizes,
+    nvls: DepNvlsAgSm90,
+    *,
+    overlapped: bool = False,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor] | None:
+    """Ragged 1-hop NVLS DEP FP8-wire AllGather -> ((dst_xq, dst_sx), dst_ids, dst_w)."""
+    if (
+        not latent.is_cuda
+        or latent.dtype != torch.bfloat16
+        or latent.ndim != 2
+        or latent.shape[1] != nvls.latent
+        or not nvls.fits_ragged(sizes)
+    ):
+        return None
+    w = nvls.world
+    sz = [int(x) for x in sizes] + [0] * (8 - w)
+    offs = []
+    cur = 0
+    for q in range(w):
+        offs.append(cur)
+        cur += sz[q]
+    total_m = cur
+    offs_pad = offs + [0] * (8 - w)
+    my_m = sz[nvls.rank]
+    my_o = offs_pad[nvls.rank]
+    max_m = max(sz[:w])
+
+    from cuda.bindings import driver as _drv
+
+    dev = latent.device
+    nb = nvls.latent // 128
+    dst_xq = torch.empty((total_m, nvls.latent), dtype=torch.float8_e4m3fn, device=dev)
+    dst_sx = torch.empty((nb, total_m), dtype=torch.float32, device=dev)
+    dst_ids = torch.empty((total_m, nvls.topk), dtype=ids.dtype, device=dev)
+    dst_w = torch.empty((total_m, nvls.topk), dtype=weights.dtype, device=dev)
+    src_lat = latent.contiguous() if my_m > 0 else dst_xq
+    src_ids = ids.contiguous() if my_m > 0 else dst_ids
+    src_w = weights.contiguous() if my_m > 0 else dst_w
+    nprog = _dep_nvls_programs(dev, max_m, w, overlapped)
+    fn = _compile_dep_nvls_ag_ragged_fp8(
+        w, nvls.latent, nvls.topk, nvls.max_rows, nvls.rank_stride, nvls.slot_stride, _PDL_ENABLED
+    )
+    fn(
+        Int64(src_lat.data_ptr()),
+        Int64(src_ids.data_ptr()),
+        Int64(src_w.data_ptr()),
+        Int64(dst_xq.data_ptr()),
+        Int64(dst_sx.data_ptr()),
+        Int64(dst_ids.data_ptr()),
+        Int64(dst_w.data_ptr()),
+        Int64(nvls.mc_ptr),
+        Int64(nvls.uc_ptr),
+        Int64(nvls.state.data_ptr()),
+        Int32(sz[0]), Int32(sz[1]), Int32(sz[2]), Int32(sz[3]),
+        Int32(sz[4]), Int32(sz[5]), Int32(sz[6]), Int32(sz[7]),
+        Int32(offs_pad[0]), Int32(offs_pad[1]), Int32(offs_pad[2]), Int32(offs_pad[3]),
+        Int32(offs_pad[4]), Int32(offs_pad[5]), Int32(offs_pad[6]), Int32(offs_pad[7]),
+        Int32(my_m),
+        Int32(my_o),
+        Int32(total_m),
+        Int32(nvls.rank),
+        Int32(nprog),
+        _drv.CUstream(torch.cuda.current_stream(dev).cuda_stream),
+    )
+    return (dst_xq, dst_sx), dst_ids, dst_w

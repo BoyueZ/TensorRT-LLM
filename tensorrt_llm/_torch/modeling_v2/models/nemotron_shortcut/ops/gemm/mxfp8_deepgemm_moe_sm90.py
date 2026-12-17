@@ -106,7 +106,7 @@ def _quant_x_1x128_kernel(
     ).to(tl.float32)
     amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
     scale = amax * (1.0 / 448.0)
-    q = (x * (448.0 / amax)[:, None]).to(tl.float8e4nv)
+    q = (x * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv)
     tl.store(
         xq_ptr + t_offs[:, None].to(tl.int64) * xq_stride_t + k_offs[None, :],
         q,
@@ -229,7 +229,7 @@ def _masked_act_quant_1x128_kernel(
                 sq = (lim * lim).to(tl.bfloat16).to(tl.float32) * sc
                 amax = tl.maximum(tl.max(tl.abs(sq), axis=0), 1e-12)
                 scale = amax * (1.0 / 448.0)
-                q = (sq * (448.0 / amax)).to(tl.float8e4nv)
+                q = (sq * tl.div_rn(448.0, amax)).to(tl.float8e4nv)
                 tl.store(a2_out_ptr + e64 * a2_stride_e + slot * a2_stride_m + k_offs, q)
                 tl.store(sa2_out_ptr + e64 * sa2_stride_e + kb.to(tl.int64) * sa2_stride_k + slot, scale)
 
@@ -310,7 +310,7 @@ def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T):
 
 
 def deepgemm_moe_masked_sm90(
-    x: torch.Tensor,
+    x: torch.Tensor | None,
     expert_ids: torch.Tensor,
     scores: torch.Tensor,
     up_w_128: torch.Tensor,
@@ -320,17 +320,21 @@ def deepgemm_moe_masked_sm90(
     ep_rank: int,
     clamp: float,
     num_experts: int | None = None,
+    *,
+    x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """100% CUDA-graph-safe masked DeepGEMM MoE (single-pass x quant, zero-atomic gather-sum)."""
+    """100% CUDA-graph-safe masked DeepGEMM MoE (single-pass or pre-quantized x, zero-atomic gather-sum)."""
     from tensorrt_llm import deep_gemm
 
-    T, latent = x.shape
+    ref = x_fp8[0] if x_fp8 is not None else x
+    assert ref is not None
+    T, latent = ref.shape
     topk = expert_ids.shape[1]
     n_pairs = T * topk
     E_loc, inter, _ = up_w_128.shape
     E_tot = int(num_experts) if num_experts is not None and num_experts >= E_loc else E_loc
     ep_start = ep_rank * E_loc
-    dev = x.device
+    dev = ref.device
 
     exp_m = max(1, (n_pairs + E_tot - 1) // E_tot)
     # Top-k experts per token are distinct, so no local expert can ever receive more than T tokens.
@@ -348,11 +352,15 @@ def deepgemm_moe_masked_sm90(
         _masked_clamp_m_kernel[(1,)](
             masked_m, E_loc, max_m, E_PAD=triton.next_power_of_2(max(E_loc, 16)), num_warps=4
         )
-    xq, sx = b["xq"], b["sx"]
-    bt = 8 if T >= 64 else 4
-    _quant_x_1x128_kernel[(triton.cdiv(T, bt), latent // 128)](
-        x, xq, sx, T, x.stride(0), xq.stride(0), sx.stride(0), BLOCK_T=bt, num_warps=4
-    )
+    if x_fp8 is not None:
+        xq, sx = x_fp8
+    else:
+        assert x is not None
+        xq, sx = b["xq"], b["sx"]
+        bt = 8 if T >= 64 else 4
+        _quant_x_1x128_kernel[(triton.cdiv(T, bt), latent // 128)](
+            x, xq, sx, T, x.stride(0), xq.stride(0), sx.stride(0), BLOCK_T=bt, num_warps=4
+        )
     bp = 8
     a1, sa1_cm, h1 = b["a1"], b["sa1_cm"], b["h1"]
     _masked_scatter_fp8_kernel[(triton.cdiv(n_pairs, bp), latent // 128)](
@@ -494,7 +502,7 @@ def _contig_act_quant_linear_1x128_kernel(
     sq = tl.where(sc[:, None] > 0.0, (lim * lim).to(tl.bfloat16).to(tl.float32) * sc[:, None], 0.0)
     amax = tl.maximum(tl.max(tl.abs(sq), axis=1), 1e-12)
     scale = amax * (1.0 / 448.0)
-    q = (sq * (448.0 / amax)[:, None]).to(tl.float8e4nv)
+    q = (sq * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv)
     tl.store(
         a2_out_ptr + m_offs[:, None].to(tl.int64) * a2_stride_m + k_offs[None, :],
         q,
@@ -562,7 +570,7 @@ def _supports_contig_neg1(dev: torch.device) -> bool:
 
 
 def _deepgemm_moe_contiguous_chunk(
-    x: torch.Tensor,
+    x: torch.Tensor | None,
     expert_ids: torch.Tensor,
     scores: torch.Tensor,
     up_w_128: torch.Tensor,
@@ -571,15 +579,19 @@ def _deepgemm_moe_contiguous_chunk(
     dn_s_128: torch.Tensor,
     ep_rank: int,
     clamp: float,
+    *,
+    x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     from tensorrt_llm import deep_gemm
 
-    T, latent = x.shape
+    ref = x_fp8[0] if x_fp8 is not None else x
+    assert ref is not None
+    T, latent = ref.shape
     topk = expert_ids.shape[1]
     n_pairs = T * topk
     E_loc, inter, _ = up_w_128.shape
     ep_start = ep_rank * E_loc
-    dev = x.device
+    dev = ref.device
 
     counts = torch.zeros((E_loc,), dtype=torch.int32, device=dev)
     offsets = torch.empty((E_loc,), dtype=torch.int32, device=dev)
@@ -624,13 +636,17 @@ def _deepgemm_moe_contiguous_chunk(
         )
         _contig_fill_mind_kernel[(E_loc,)](counts, offsets, m_ind, E_loc, num_warps=4)
 
-    # 1. Pre-quantize x once (T rows instead of 10*T rows), then scatter FP8 bytes
-    xq = torch.empty((T, latent), dtype=torch.float8_e4m3fn, device=dev)
-    sx = torch.empty((latent // 128, T), dtype=torch.float32, device=dev)
-    bt = 8 if T >= 64 else 4
-    _quant_x_1x128_kernel[(triton.cdiv(T, bt), latent // 128)](
-        x, xq, sx, T, x.stride(0), xq.stride(0), sx.stride(0), BLOCK_T=bt, num_warps=4
-    )
+    # 1. Use pre-quantized (xq, sx) if provided, else quantize x once (T rows instead of 10*T rows)
+    if x_fp8 is not None:
+        xq, sx = x_fp8
+    else:
+        assert x is not None
+        xq = torch.empty((T, latent), dtype=torch.float8_e4m3fn, device=dev)
+        sx = torch.empty((latent // 128, T), dtype=torch.float32, device=dev)
+        bt = 8 if T >= 64 else 4
+        _quant_x_1x128_kernel[(triton.cdiv(T, bt), latent // 128)](
+            x, xq, sx, T, x.stride(0), xq.stride(0), sx.stride(0), BLOCK_T=bt, num_warps=4
+        )
 
     bp = 8
     a1 = torch.empty((M_alloc, latent), dtype=torch.float8_e4m3fn, device=dev)
@@ -640,7 +656,8 @@ def _deepgemm_moe_contiguous_chunk(
         xq.stride(0), sx.stride(0), a1.stride(0), sa1_cm.stride(0),
         TOPK=topk, BLOCK_P=bp, num_warps=4,
     )
-    del xq, sx
+    if x_fp8 is None:
+        del xq, sx
     h1 = torch.empty((M_alloc, inter), dtype=torch.bfloat16, device=dev)
     deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
         (a1, sa1_cm.t()), (up_w_128, up_s_128), h1, m_ind, disable_ue8m0_cast=True
@@ -673,7 +690,7 @@ def _deepgemm_moe_contiguous_chunk(
 
 
 def deepgemm_moe_contiguous_sm90(
-    x: torch.Tensor,
+    x: torch.Tensor | None,
     expert_ids: torch.Tensor,
     scores: torch.Tensor,
     up_w_128: torch.Tensor,
@@ -682,11 +699,15 @@ def deepgemm_moe_contiguous_sm90(
     dn_s_128: torch.Tensor,
     ep_rank: int,
     clamp: float,
+    *,
+    x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Zero-argsort contiguous DeepGEMM MoE for prefill; sub-chunks large T to bound peak HBM."""
     from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 
-    T = x.shape[0]
+    ref = x_fp8[0] if x_fp8 is not None else x
+    assert ref is not None
+    T, latent = ref.shape
     E_loc = up_w_128.shape[0]
     e_tot = 512 if (512 % E_loc == 0 and E_loc <= 512) else E_loc
     ep_size = max(1, e_tot // E_loc)
@@ -696,13 +717,22 @@ def deepgemm_moe_contiguous_sm90(
     chunk = 4096 if (in_graph and ep_size >= 4) else 16384
     if T <= chunk:
         return _deepgemm_moe_contiguous_chunk(
-            x, expert_ids, scores, up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp
+            x, expert_ids, scores, up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp, x_fp8=x_fp8
         )
-    out = torch.empty((T, x.shape[1]), dtype=torch.float32, device=x.device)
+    out = torch.empty((T, latent), dtype=torch.float32, device=ref.device)
     for t0 in range(0, T, chunk):
         t1 = min(t0 + chunk, T)
+        chunk_fp8 = (x_fp8[0][t0:t1], x_fp8[1][:, t0:t1]) if x_fp8 is not None else None
         out[t0:t1] = _deepgemm_moe_contiguous_chunk(
-            x[t0:t1], expert_ids[t0:t1], scores[t0:t1],
-            up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp,
+            None if x is None else x[t0:t1],
+            expert_ids[t0:t1],
+            scores[t0:t1],
+            up_w_128,
+            up_s_128,
+            dn_w_128,
+            dn_s_128,
+            ep_rank,
+            clamp,
+            x_fp8=chunk_fp8,
         )
     return out
