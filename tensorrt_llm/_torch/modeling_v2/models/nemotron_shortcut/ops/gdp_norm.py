@@ -63,6 +63,95 @@ def supports_gated_rmsnorm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tenso
     )
 
 
+@triton.jit
+def _gated_rmsnorm_fp8_pair(
+    x,
+    z,
+    weight,
+    aq_ptr,
+    sa_ptr,
+    x_stride,
+    z_stride,
+    m_pad,
+    HEADS: tl.constexpr,
+    DV: tl.constexpr,
+    LEVELS: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    """Fuse 2x DV=64 heads (= 128 cols) of gated RMSNorm + bit-exact 1x128 FP8 col-major quant."""
+    row = tl.program_id(0).to(tl.int64)
+    pair = tl.program_id(1)
+    h0 = pair * 2
+    h1 = h0 + 1
+    col = tl.arange(0, DV)
+
+    c0 = h0 * DV + col
+    v0 = tl.load(x + row * x_stride + c0).to(tl.float32)
+    g0 = tl.load(z + row * z_stride + c0).to(tl.float32)
+    w0 = tl.load(weight + c0).to(tl.float32)
+    gated0 = v0 * tl.div_rn(g0, 1.0 + libdevice.exp(-g0))
+    sq0 = gated0 * gated0
+    for level in tl.static_range(LEVELS):
+        sq0 += tl.gather(sq0, col ^ ((DV // 2) >> level), axis=0)
+    y0 = (gated0 * libdevice.rsqrt(sq0 * (1.0 / DV) + EPS) * w0).to(tl.bfloat16).to(tl.float32)
+
+    c1 = h1 * DV + col
+    v1 = tl.load(x + row * x_stride + c1).to(tl.float32)
+    g1 = tl.load(z + row * z_stride + c1).to(tl.float32)
+    w1 = tl.load(weight + c1).to(tl.float32)
+    gated1 = v1 * tl.div_rn(g1, 1.0 + libdevice.exp(-g1))
+    sq1 = gated1 * gated1
+    for level in tl.static_range(LEVELS):
+        sq1 += tl.gather(sq1, col ^ ((DV // 2) >> level), axis=0)
+    y1 = (gated1 * libdevice.rsqrt(sq1 * (1.0 / DV) + EPS) * w1).to(tl.bfloat16).to(tl.float32)
+
+    amax = tl.maximum(tl.maximum(tl.max(tl.abs(y0), axis=0), tl.max(tl.abs(y1), axis=0)), 1e-12)
+    sc = amax * (1.0 / 448.0)
+    inv_sc = 448.0 / amax
+    q0 = (y0 * inv_sc).to(tl.float8e4nv)
+    q1 = (y1 * inv_sc).to(tl.float8e4nv)
+    base_out = aq_ptr + row * (HEADS * DV)
+    tl.store(base_out + c0, q0)
+    tl.store(base_out + c1, q1)
+    tl.store(sa_ptr + pair.to(tl.int64) * m_pad + row, sc)
+
+
+def gated_rmsnorm_fp8_sm90(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Bit-exact fused gated_rmsnorm -> (aq [rows, H] e4m3, sa_cm [H//128, M_pad] fp32) for DeepGEMM."""
+    if not supports_gated_rmsnorm(x, z, weight):
+        return None
+    rows, heads, dv = x.shape
+    if dv != 64 or (heads % 2) != 0 or rows == 0:
+        return None
+    H = heads * dv
+    m_pad = ((rows + 3) // 4) * 4
+    dev = x.device
+    aq = torch.empty((rows, H), dtype=torch.float8_e4m3fn, device=dev)
+    sa = torch.empty((H // 128, m_pad), dtype=torch.float32, device=dev)
+    _gated_rmsnorm_fp8_pair[(rows, heads // 2)](
+        x,
+        z,
+        weight,
+        aq,
+        sa,
+        x.stride(0),
+        z.stride(0),
+        m_pad,
+        HEADS=heads,
+        DV=dv,
+        LEVELS=dv.bit_length() - 1,
+        EPS=float(eps),
+        num_warps=2,
+        enable_fp_fusion=False,
+    )
+    return aq, sa
+
+
 def gated_rmsnorm(
     x: torch.Tensor,
     z: torch.Tensor,

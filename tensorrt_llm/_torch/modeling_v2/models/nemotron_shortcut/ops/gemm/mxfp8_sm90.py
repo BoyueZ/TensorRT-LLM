@@ -669,6 +669,67 @@ def align_dense_1x32_to_128x128(
     return w_128, s_128
 
 
+_DENSE128_SCRATCH: dict[tuple, dict[str, torch.Tensor]] = {}
+
+
+def _get_dense128_scratch(dev: torch.device, stream_id: int, M: int, K: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-(device, stream) grow-only scratch for DeepGEMM 1x128 activation quant (zero alloc churn)."""
+    M_pad = ((M + 3) // 4) * 4
+    key = (dev, stream_id)
+    b = _DENSE128_SCRATCH.get(key)
+    need_elems = M * K
+    need_scales = (K // 128) * M_pad
+    if b is None or b["aq_buf"].numel() < need_elems or b["sa_buf"].numel() < need_scales:
+        if torch.cuda.is_current_stream_capturing():
+            return (
+                torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev),
+                torch.empty((K // 128, M_pad), dtype=torch.float32, device=dev),
+            )
+        cap_e = max(need_elems, b["aq_buf"].numel() if b is not None else 0, 512 * 8192)
+        cap_s = max(need_scales, b["sa_buf"].numel() if b is not None else 0, 64 * 512)
+        b = dict(
+            aq_buf=torch.empty((cap_e,), dtype=torch.float8_e4m3fn, device=dev),
+            sa_buf=torch.empty((cap_s,), dtype=torch.float32, device=dev),
+        )
+        _DENSE128_SCRATCH[key] = b
+    aq = b["aq_buf"][:need_elems].view(M, K)
+    sa_cm = b["sa_buf"][:need_scales].view(K // 128, M_pad)
+    return aq, sa_cm
+
+
+def mxfp8_sm90_quant_1x128_colmajor(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize [M, K] BF16 -> (aq [M, K] e4m3, sa_cm [K//128, M_pad] fp32) for shared DeepGEMM reuse."""
+    M, K = x.shape
+    M_pad = ((M + 3) // 4) * 4
+    dev = x.device
+    aq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
+    sa_cm = torch.empty((K // 128, M_pad), dtype=torch.float32, device=dev)
+    bm = 16
+    _quant_fp8_1x128_colmajor_kernel[(triton.cdiv(M, bm), K // 128)](
+        x, aq, sa_cm, M, K, x.stride(0), aq.stride(0), sa_cm.stride(0), BLOCK_M=bm, num_warps=4
+    )
+    return aq, sa_cm
+
+
+def mxfp8_sm90_dense128_deepgemm_prequant(
+    aq: torch.Tensor,
+    sa_cm: torch.Tensor,
+    weight_128: torch.Tensor,
+    weight_scale_128: torch.Tensor,
+    out_features: int | None = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Zero-quant-launch DeepGEMM SM90 FP8 Tensor Core GEMM consuming pre-quantized (aq, sa_cm)."""
+    from tensorrt_llm import deep_gemm
+
+    M = aq.shape[0]
+    N_pad = weight_128.shape[0]
+    N_orig = int(out_features) if out_features is not None else N_pad
+    out = torch.empty((M, N_pad), dtype=out_dtype, device=aq.device)
+    deep_gemm.fp8_gemm_nt((aq, sa_cm[:, :M].t()), (weight_128, weight_scale_128), out, disable_ue8m0_cast=True)
+    return out if N_pad == N_orig else out[:, :N_orig].contiguous()
+
+
 def mxfp8_sm90_dense128_deepgemm(
     x: torch.Tensor,
     weight_128: torch.Tensor,
@@ -681,10 +742,9 @@ def mxfp8_sm90_dense128_deepgemm(
     M, K = x.shape
     N_pad = weight_128.shape[0]
     N_orig = int(out_features) if out_features is not None else N_pad
-    M_pad = ((M + 3) // 4) * 4
     dev = x.device
-    aq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
-    sa_cm = torch.empty((K // 128, M_pad), dtype=torch.float32, device=dev)
+    stream_id = int(torch.cuda.current_stream(dev).cuda_stream)
+    aq, sa_cm = _get_dense128_scratch(dev, stream_id, M, K)
     bm = 16
     _quant_fp8_1x128_colmajor_kernel[(triton.cdiv(M, bm), K // 128)](
         x, aq, sa_cm, M, K, x.stride(0), aq.stride(0), sa_cm.stride(0), BLOCK_M=bm, num_warps=4

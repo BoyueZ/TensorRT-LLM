@@ -959,9 +959,11 @@ def mxfp8_sm90_fused_experts(
     ep_size = max(1, e_tot // num_local)
     exp_local_pairs = n_pairs / ep_size
 
-    # Pair-grid zero-binning CuTe DSL fast path bounded by local weight bytes
-    # (covers T<=48 on TP4/I=512, T<=24 on DEP4/I=2048, T<=48 on DEP8/I=2048).
-    if force_mode is None and exp_local_pairs * inter_dim <= 131_072 and T <= 48:
+    # Pair-grid zero-binning CuTe DSL fast path bounded by verified H200 CUDA-Graph Zipf Pareto:
+    #   TP4 (I=512): T<=48 (cap 262_144); DEP4/DEP8 (I>=2048): T<=20 (T>=21 -> DeepGEMM Masked).
+    pair128_max_t = 20 if inter_dim >= 2048 else 48
+    pair128_cap = 131_072 if inter_dim >= 2048 else 262_144
+    if force_mode is None and exp_local_pairs * inter_dim <= pair128_cap and T <= pair128_max_t:
         if (
             _USE_SM90_CUTE_MOE
             and use_128
@@ -1058,7 +1060,7 @@ def mxfp8_sm90_fused_experts(
                     x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp
                 )
         else:
-            masked_min_t = 32 if inter_dim >= 2048 else 384
+            masked_min_t = 21 if inter_dim >= 2048 else 448
             if masked_min_t <= T <= 512:
                 from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_masked_sm90
 

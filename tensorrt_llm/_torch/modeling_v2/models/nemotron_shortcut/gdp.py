@@ -12,7 +12,7 @@ import torch
 from torch.nn import functional as F
 
 from .attention_metadata import generation_width
-from .ops.gdp_norm import gated_rmsnorm, supports_gated_rmsnorm
+from .ops.gdp_norm import gated_rmsnorm, gated_rmsnorm_fp8_sm90, supports_gated_rmsnorm
 from .ops.gdp_recurrent import ordered_prefill, supports_ordered_prefill
 from .ops.ssm.causal_conv import causal_conv_prefill, causal_conv_update
 from .ops.ssm.gdp import gdp_decode, gdp_recurrent
@@ -140,15 +140,24 @@ def gdp_mixer(
     step: GdpStep | None = None,
     projection: torch.Tensor | None = None,
     out_buf: torch.Tensor | None = None,
-) -> torch.Tensor:
-    rows = projection.shape[0] if projection is not None else x.shape[0]
+    x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    return_fp8: bool = False,
+) -> Any:
+    rows = (
+        projection.shape[0]
+        if projection is not None
+        else (x_fp8[0].shape[0] if x_fp8 is not None else x.shape[0])
+    )
     if rows == 0:
         if out_buf is not None:
             return out_buf[:0]
-        src = projection if projection is not None else x
-        return src.new_empty((0, core.gdp_v))
+        src = projection if projection is not None else (x if x is not None else x_fp8[0])
+        return src.new_empty((0, core.gdp_v), dtype=core.dtype)
     if projection is None:
-        projection = core.mm(x, layer["gdp_in"])
+        if x_fp8 is not None:
+            projection = core.mm_fp8(x_fp8, layer["gdp_in"])
+        else:
+            projection = core.mm(x, layer["gdp_in"])
     gate, raw, beta, time = projection.split(
         (core.gdp_v, core.gdp_conv, core.m * core.gdp_heads, core.gdp_heads), dim=-1
     )
@@ -313,6 +322,10 @@ def gdp_mixer(
             )
 
     if not core.batch_invariant and supports_gated_rmsnorm(out, gate, layer["gdp_norm"]):
+        if return_fp8 and out_buf is None:
+            fp8 = gated_rmsnorm_fp8_sm90(out, gate, layer["gdp_norm"], core.gdp_eps)
+            if fp8 is not None:
+                return fp8
         return gated_rmsnorm(out, gate, layer["gdp_norm"], core.gdp_eps, out=out_buf)
     gated = out.float() * F.silu(gate.float().reshape_as(out))
     normalized = gated * torch.rsqrt(gated.square().mean(-1, keepdim=True) + core.gdp_eps)

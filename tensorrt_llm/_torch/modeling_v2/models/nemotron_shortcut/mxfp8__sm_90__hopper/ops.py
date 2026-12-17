@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import torch
 
-from ..ops.gemm.mxfp8_sm90 import mxfp8_sm90_mm
+from ..ops.gemm.mxfp8_sm90 import mxfp8_sm90_dense128_deepgemm_prequant, mxfp8_sm90_mm
 from ..ops.gemm.mxfp8_sm90_moe import mxfp8_sm90_fused_experts
 
 __all__ = ["Mxfp8HopperProjection", "grouped_mxfp8_hopper_experts"]
@@ -26,6 +26,17 @@ class Mxfp8HopperProjection:
         if x.shape[0] == 0:
             return x.new_empty((0, self.out_features))
         return mxfp8_sm90_mm(x, self.weight, self.block_scales, out_features=self.out_features)
+
+    @property
+    def supports_prequant_fp8(self) -> bool:
+        return self.block_scales.dtype == torch.float32
+
+    def apply_fp8(self, aq: torch.Tensor, sa_cm: torch.Tensor) -> torch.Tensor:
+        if aq.shape[0] == 0:
+            return aq.new_empty((0, self.out_features), dtype=torch.bfloat16)
+        return mxfp8_sm90_dense128_deepgemm_prequant(
+            aq, sa_cm, self.weight, self.block_scales, out_features=self.out_features
+        )
 
 
 def grouped_mxfp8_hopper_experts(

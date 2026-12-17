@@ -33,6 +33,98 @@ def _clamped_relu2_kernel(
     tl.store(out_ptr + offs, sq, mask=mask)
 
 
+@triton.jit
+def _tanh_approx_sm90(x):
+    return tl.inline_asm_elementwise(
+        "tanh.approx.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
+    )
+
+
+@triton.jit
+def _clamped_relu2_fp8_1x128_colmajor_kernel(
+    x_ptr,
+    aq_ptr,
+    sa_ptr,
+    M,
+    x_stride_r,
+    aq_stride_r,
+    m_pad,
+    CLAMP: tl.constexpr,
+    INV_CLAMP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """Fuse clamped_relu2 + 1x128 col-major FP8 quant (BLOCK_M=16 tiled, zero BF16 round-trip)."""
+    m0 = tl.program_id(0) * BLOCK_M
+    kb = tl.program_id(1)
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
+    rows = m0 + tl.arange(0, BLOCK_M)
+    r_mask = rows < M
+    cols = kb * 128 + tl.arange(0, 128)
+    v = tl.load(
+        x_ptr + rows[:, None].to(tl.int64) * x_stride_r + cols[None, :],
+        mask=r_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    pos_v = tl.maximum(v, 0.0)
+    limited = tl.where(
+        v > 0.0,
+        (CLAMP * _tanh_approx_sm90(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32),
+        0.0,
+    )
+    sq = (limited * limited).to(tl.bfloat16).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(sq), axis=1), 1e-12)
+    sc = amax * (1.0 / 448.0)
+    q = (sq * (448.0 / amax)[:, None]).to(tl.float8e4nv)
+    tl.store(
+        aq_ptr + rows[:, None].to(tl.int64) * aq_stride_r + cols[None, :],
+        q,
+        mask=r_mask[:, None],
+    )
+    tl.store(sa_ptr + kb.to(tl.int64) * m_pad + rows.to(tl.int64), sc, mask=r_mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def fused_clamped_relu2_fp8_sm90(
+    x: torch.Tensor, clamp: float
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Single-launch clamped_relu2 -> (aq [M, K] e4m3, sa_cm [K//128, M_pad] fp32) for DeepGEMM."""
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.ndim != 2
+        or x.stride(1) != 1
+        or x.shape[0] == 0
+        or (x.shape[1] % 128) != 0
+    ):
+        return None
+    M, K = x.shape
+    m_pad = ((M + 3) // 4) * 4
+    dev = x.device
+    aq = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev)
+    sa = torch.empty((K // 128, m_pad), dtype=torch.float32, device=dev)
+    pdl = get_env_enable_pdl()
+    bm = 16
+    _clamped_relu2_fp8_1x128_colmajor_kernel[(triton.cdiv(M, bm), K // 128)](
+        x,
+        aq,
+        sa,
+        M,
+        x.stride(0),
+        aq.stride(0),
+        m_pad,
+        CLAMP=float(clamp),
+        INV_CLAMP=float(1.0 / clamp),
+        BLOCK_M=bm,
+        USE_PDL=pdl,
+        num_warps=4,
+        launch_pdl=pdl,
+    )
+    return aq, sa
+
+
 def fused_clamped_relu2(x: torch.Tensor, clamp: float) -> torch.Tensor:
     if not x.is_cuda or x.dtype != torch.bfloat16 or not x.is_contiguous():
         limited = (clamp * torch.tanh(x.float() / clamp)).to(x.dtype)

@@ -40,7 +40,7 @@ from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
 from .indexer import IndexPlan, IndexState
 from .lora import ShortcutLoraOwner
 from .moe import clamped_relu2, grouped_experts, routing_weights
-from .ops.clamped_relu2_triton import fused_clamped_relu2
+from .ops.clamped_relu2_triton import fused_clamped_relu2, fused_clamped_relu2_fp8_sm90
 from .ops.moe.dep_lamport_sm90 import (
     build_dep_lamport_sm90,
     build_dep_lmhead_lamport_sm90,
@@ -58,7 +58,12 @@ from .ops.moe.dep_lamport_sm90 import (
     tp_lamport_argmax_exchange_sm90,
 )
 from .ops.router import fused_router
-from .ops.wide_residual_sm90 import fused_rmsnorm_sm90, wide_residual_norm_reads_sm90
+from .ops.wide_residual_sm90 import (
+    fused_rmsnorm_fp8_sm90,
+    fused_rmsnorm_sm90,
+    wide_residual_norm_reads_fp8_sm90,
+    wide_residual_norm_reads_sm90,
+)
 
 _USE_SM90_LAMPORT = os.environ.get("TLLM_SHORTCUT_SM90_LAMPORT", "1") != "0"
 _USE_SM90_MOE_OVERLAP = os.environ.get("TLLM_SHORTCUT_SM90_MOE_OVERLAP", "1") != "0"
@@ -67,6 +72,7 @@ _USE_SM90_CUTE_BF16_GEMV = os.environ.get("TLLM_SHORTCUT_SM90_CUTE_BF16_GEMV", "
 _USE_SM90_FUSE_TP_WR = os.environ.get("TLLM_SHORTCUT_SM90_FUSE_TP_WR", "1") != "0"
 _USE_BREAKABLE_PREFILL = os.environ.get("TLLM_SHORTCUT_BREAKABLE_PREFILL", "1") != "0"
 _USE_BCG_MOE_OVERLAP = os.environ.get("TLLM_SHORTCUT_BCG_MOE_OVERLAP", "1") != "0"
+_USE_SM90_PREQUANT_FP8 = os.environ.get("TLLM_SHORTCUT_SM90_PREQUANT_FP8", "1") != "0"
 from .ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
     qsa_paged_kv_store_nvfp4_sm90,
@@ -209,6 +215,27 @@ def bind_projection(weight: Any) -> Callable[..., torch.Tensor]:
     if isinstance(weight, list):
         return partial(_segmented_projection, parts=tuple(bind_projection(part) for part in weight))
     return partial(_quantized_projection, weight=weight)
+
+
+def _supports_prequant_fp8(weight: Any) -> bool:
+    if isinstance(weight, partial):
+        if weight.func is _quantized_projection:
+            return bool(getattr(weight.keywords.get("weight"), "supports_prequant_fp8", False))
+        if weight.func is _segmented_projection:
+            parts = weight.keywords.get("parts") or ()
+            return bool(parts) and all(_supports_prequant_fp8(part) for part in parts)
+    return False
+
+
+def _apply_prequant_fp8(fp8: tuple[torch.Tensor, torch.Tensor], weight: Any) -> torch.Tensor:
+    if isinstance(weight, partial):
+        if weight.func is _quantized_projection:
+            return weight.keywords["weight"].apply_fp8(fp8[0], fp8[1])
+        if weight.func is _segmented_projection:
+            return torch.cat(
+                [_apply_prequant_fp8(fp8, part) for part in weight.keywords["parts"]], dim=-1
+            )
+    raise TypeError(f"weight {type(weight)} does not support pre-quantized FP8 input")
 
 
 class ShortcutDecoder(DecoderModel):
@@ -790,12 +817,29 @@ class ShortcutDecoder(DecoderModel):
     ) -> torch.Tensor:
         return self._apply_rows(weight, x, out_dtype=out_dtype)
 
+    def mm_fp8(self, fp8: tuple[torch.Tensor, torch.Tensor], weight: Any) -> torch.Tensor:
+        return _apply_prequant_fp8(fp8, weight)
+
     def _norm(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if not self.batch_invariant:
             res = fused_rmsnorm_sm90(x, weight, self.eps, round_input_bf16=(x.dtype == torch.float32))
             if res is not None:
                 return res
         return self._apply_rows(rms_norm, x.to(weight.dtype) if x.dtype != weight.dtype else x, weight, self.eps)
+
+    def _norm_mm_fp8(self, x: torch.Tensor, norm_w: torch.Tensor, proj_w: Any) -> torch.Tensor:
+        if (
+            _USE_SM90_PREQUANT_FP8
+            and not self.batch_invariant
+            and x.shape[0] >= 5
+            and _supports_prequant_fp8(proj_w)
+        ):
+            fp8 = fused_rmsnorm_fp8_sm90(
+                x, norm_w, self.eps, round_input_bf16=(x.dtype == torch.float32)
+            )
+            if fp8 is not None:
+                return _apply_prequant_fp8(fp8, proj_w)
+        return self.mm(self._norm(x, norm_w), proj_w)
 
     _grouped_experts = staticmethod(grouped_experts)
 
@@ -852,16 +896,21 @@ class ShortcutDecoder(DecoderModel):
         self,
         local_layer: int,
         p: dict[str, Any],
-        x: torch.Tensor,
+        x: torch.Tensor | None,
         step: dict[str, Any],
         md: Any,
         tp_reduce: Callable[[torch.Tensor], torch.Tensor],
         plan: Any = None,
         layer: int | None = None,
         lora_params: Any = None,
+        *,
+        x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Store every index key and use the selected causal keys on sparse steps."""
-        qkv = self.mm(x, p["qkv"])
+        if x_fp8 is not None and not lora_params and _supports_prequant_fp8(p["qkv"]):
+            qkv = _apply_prequant_fp8(x_fp8, p["qkv"])
+        else:
+            qkv = self.mm(x, p["qkv"])
         if lora_params:
             adapters = self.adapters[str(layer)]
             start = 0
@@ -874,7 +923,10 @@ class ShortcutDecoder(DecoderModel):
                 start += width
         iq = None
         if plan is not None:
-            iq, ik = self.mm(x, p["idx"]).split(self.index_dim, dim=-1)
+            if x_fp8 is not None and _supports_prequant_fp8(p["idx"]):
+                iq, ik = _apply_prequant_fp8(x_fp8, p["idx"]).split(self.index_dim, dim=-1)
+            else:
+                iq, ik = self.mm(x, p["idx"]).split(self.index_dim, dim=-1)
             plan.store(layer, ik)
         out = self._attend(local_layer, p, qkv, iq, step, md, plan, layer)
         return tp_reduce(self._adapted_mm(out, p["o"], "o", layer, lora_params))
@@ -937,14 +989,29 @@ class ShortcutDecoder(DecoderModel):
 
     def _mlp(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | None,
         up: Any,
         down: Any,
         tp_reduce: Callable[[torch.Tensor], torch.Tensor],
         layer: int | None = None,
         lora_params: Any = None,
+        *,
+        x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        up_out = self._adapted_mm(x, up, "up", layer, lora_params)
+        if x_fp8 is not None and not lora_params and not self.batch_invariant and _supports_prequant_fp8(up):
+            up_out = _apply_prequant_fp8(x_fp8, up)
+        else:
+            up_out = self._adapted_mm(x, up, "up", layer, lora_params)
+        if (
+            _USE_SM90_PREQUANT_FP8
+            and not self.batch_invariant
+            and not lora_params
+            and up_out.shape[0] >= 5
+            and _supports_prequant_fp8(down)
+        ):
+            h_fp8 = fused_clamped_relu2_fp8_sm90(up_out, self.clamp)
+            if h_fp8 is not None:
+                return tp_reduce(_apply_prequant_fp8(h_fp8, down))
         h = clamped_relu2(up_out, self.clamp) if self.batch_invariant else fused_clamped_relu2(up_out, self.clamp)
         return tp_reduce(self._adapted_mm(h, down, "down", layer, lora_params))
 
@@ -960,7 +1027,10 @@ class ShortcutDecoder(DecoderModel):
         return None if len(set(sizes)) == 1 else sizes
 
     def _route_and_latent(
-        self, p: Mapping[str, Any], routed_in: torch.Tensor
+        self,
+        p: Mapping[str, Any],
+        routed_in: torch.Tensor,
+        routed_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         routed_sel = (
             None
@@ -972,7 +1042,10 @@ class ShortcutDecoder(DecoderModel):
         else:
             logits = self.mm(routed_in, p["router"], out_dtype=torch.float32)
             weights, ids = routing_weights(logits, p["router_bias"], self.topk, self.routed_scale)
-        latent = self.mm(routed_in, p["fc1_latent"])
+        if routed_fp8 is not None and _supports_prequant_fp8(p["fc1_latent"]):
+            latent = _apply_prequant_fp8(routed_fp8, p["fc1_latent"])
+        else:
+            latent = self.mm(routed_in, p["fc1_latent"])
         return latent, ids, weights
 
     def _moe_routed_dep_lamport(
@@ -982,10 +1055,11 @@ class ShortcutDecoder(DecoderModel):
         sizes: Sequence[int] | None = None,
         *,
         overlapped: bool = False,
+        routed_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Full routed branch on uniform or ragged DEP using NVLink P2P Lamport AG + fused RS+RMSNorm."""
         if routed_in.shape[0] > 0:
-            latent, ids, weights = self._route_and_latent(p, routed_in)
+            latent, ids, weights = self._route_and_latent(p, routed_in, routed_fp8=routed_fp8)
         else:
             dev = routed_in.device
             latent = routed_in.new_empty((0, self.latent))
@@ -1019,9 +1093,15 @@ class ShortcutDecoder(DecoderModel):
             )
         return self.mm(normed, p["fc2_latent"])
 
-    def _moe_routed_dep_nccl(self, p: Mapping[str, Any], routed_in: torch.Tensor) -> torch.Tensor:
+    def _moe_routed_dep_nccl(
+        self,
+        p: Mapping[str, Any],
+        routed_in: torch.Tensor,
+        *,
+        routed_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Uniform DEP routed branch via NCCL AG/RS for in-graph overlap above Lamport max_rows."""
-        latent, ids, weights = self._route_and_latent(p, routed_in)
+        latent, ids, weights = self._route_and_latent(p, routed_in, routed_fp8=routed_fp8)
         latent, ids, weights = [
             allgather(x, None, self.tp_group, self.process_group) for x in (latent, ids, weights)
         ]
@@ -1036,12 +1116,17 @@ class ShortcutDecoder(DecoderModel):
                 self.clamp,
             )
         mixed = reducescatter(mixed, None, self.tp_group, self.process_group)
-        normed = self._norm(mixed, p["fc2_norm"])
-        return self.mm(normed, p["fc2_latent"])
+        return self._norm_mm_fp8(mixed, p["fc2_norm"], p["fc2_latent"])
 
-    def _moe_routed_tp_local(self, p: Mapping[str, Any], routed_in: torch.Tensor) -> torch.Tensor:
+    def _moe_routed_tp_local(
+        self,
+        p: Mapping[str, Any],
+        routed_in: torch.Tensor,
+        *,
+        routed_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Rank-local TP routed compute (no collectives) safe to overlap beside mixer on _moe_stream."""
-        latent, ids, weights = self._route_and_latent(p, routed_in)
+        latent, ids, weights = self._route_and_latent(p, routed_in, routed_fp8=routed_fp8)
         with eplb_call(p.get("placement"), ids) as (slot_ids, _):
             return p["expert_op"](
                 latent,
@@ -1057,17 +1142,24 @@ class ShortcutDecoder(DecoderModel):
         self,
         p: Mapping[str, Any],
         routed_in: torch.Tensor,
-        shared_in: torch.Tensor,
+        shared_in: torch.Tensor | None,
         sizes: list[int] | None,
         tp_reduce: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        routed_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        shared_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if self.attn_dp and self._dep_lam is not None and (
             (sizes is None and self._dep_lam.fits_rows(routed_in.shape[0]))
             or (sizes is not None and self._dep_lam.fits_ragged(sizes))
         ):
-            routed = self._moe_routed_dep_lamport(p, routed_in, sizes=sizes)
-            return routed + self._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
-        latent, ids, weights = self._route_and_latent(p, routed_in)
+            routed = self._moe_routed_dep_lamport(
+                p, routed_in, sizes=sizes, routed_fp8=routed_fp8
+            )
+            return routed + self._mlp(
+                shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
+            )
+        latent, ids, weights = self._route_and_latent(p, routed_in, routed_fp8=routed_fp8)
         if self.attn_dp:
             latent, ids, weights = [
                 allgather(x, sizes, self.tp_group, self.process_group)
@@ -1085,7 +1177,7 @@ class ShortcutDecoder(DecoderModel):
             )
         if self.attn_dp:
             mixed = reducescatter(mixed, sizes, self.tp_group, self.process_group)
-            normed = self._norm(mixed, p["fc2_norm"])
+            routed = self._norm_mm_fp8(mixed, p["fc2_norm"], p["fc2_latent"])
         elif (
             self._tp_lam is not None
             and not self.batch_invariant
@@ -1094,11 +1186,12 @@ class ShortcutDecoder(DecoderModel):
             and self._tp_lam.fits(mixed.numel())
         ):
             normed = tp_lamport_ar_rmsnorm_sm90(mixed, p["fc2_norm"], self.eps, self._tp_lam)
+            routed = self.mm(normed, p["fc2_latent"])
         else:
-            mixed = tp_reduce(mixed)
-            normed = self._norm(mixed, p["fc2_norm"])
-        routed = self.mm(normed, p["fc2_latent"])
-        return routed + self._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
+            routed = self._norm_mm_fp8(tp_reduce(mixed), p["fc2_norm"], p["fc2_latent"])
+        return routed + self._mlp(
+            shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
+        )
 
     def _read_streams(
         self, streams: torch.Tensor, factors: torch.Tensor, weight: torch.Tensor
@@ -1341,6 +1434,69 @@ class _DecoderTarget:
                 cur_streams, cur_pending, reads, read_streams, store_streams=store_streams
             )
 
+        use_prequant = (
+            _USE_SM90_PREQUANT_FP8
+            and not core.batch_invariant
+            and not lora_params
+            and n_rows >= 5
+            and core.streams == 3
+            and (core.hidden % 128 == 0)
+            and (read_streams == core._read_streams)
+        )
+
+        def _apply_reads_fp8(
+            cur_streams: torch.Tensor,
+            cur_pending: Any,
+            reads: Sequence[tuple[torch.Tensor, torch.Tensor]],
+            write_bf16: tuple[bool, ...],
+            write_fp8: tuple[bool, ...],
+            *,
+            store_streams: bool = True,
+        ) -> tuple[
+            torch.Tensor,
+            list[torch.Tensor | None],
+            list[tuple[torch.Tensor, torch.Tensor] | None],
+        ]:
+            if use_prequant and any(write_fp8) and not (cur_pending is not None and len(cur_pending) == 4):
+                res = wide_residual_norm_reads_fp8_sm90(
+                    cur_streams,
+                    cur_pending,
+                    tuple(reads),
+                    core.eps,
+                    store_streams=store_streams,
+                    write_bf16=write_bf16,
+                    write_fp8=write_fp8,
+                )
+                if res is not None:
+                    return res
+            out_s, bf_outs = _apply_reads(
+                cur_streams, cur_pending, reads, store_streams=store_streams
+            )
+            return out_s, bf_outs, [None] * len(reads)
+
+        def _run_gdp_out(
+            p_layer: Mapping[str, Any],
+            x_bf: torch.Tensor | None,
+            x_fp8_in: tuple[torch.Tensor, torch.Tensor] | None,
+            layer_idx: int,
+        ) -> torch.Tensor:
+            ret_fp8 = use_prequant and _supports_prequant_fp8(p_layer["gdp_out"])
+            g = gdp_mixer(
+                core,
+                p_layer,
+                x_bf,
+                md,
+                layer_idx,
+                step=prepared.gdp_step,
+                x_fp8=x_fp8_in,
+                return_fp8=ret_fp8,
+            )
+            return (
+                core.mm_fp8(g, p_layer["gdp_out"])
+                if isinstance(g, tuple)
+                else core.mm(g, p_layer["gdp_out"])
+            )
+
         bcg_attn_buf = (
             torch.empty(
                 (n_rows, core.heads_q * core.head_dim),
@@ -1360,45 +1516,83 @@ class _DecoderTarget:
             i = p["layer_idx"]
             kind = p["kind"]
             if kind in (_GDP, _MLP):
-                streams, (x,) = _apply_reads(
-                    streams, pending, ((p["res_read"], p["norm_in"]),)
+                w_in = p["gdp_in"] if kind == _GDP else p["up"]
+                want_fp8 = use_prequant and _supports_prequant_fp8(w_in)
+                streams, (x,), (x_fp8,) = _apply_reads_fp8(
+                    streams,
+                    pending,
+                    ((p["res_read"], p["norm_in"]),),
+                    write_bf16=(not want_fp8,),
+                    write_fp8=(want_fp8,),
                 )
                 if kind == _GDP:
                     if in_bcg:
-                        proj = core.mm(x, p["gdp_in"])
+                        proj = (
+                            core.mm_fp8(x_fp8, p["gdp_in"])
+                            if x_fp8 is not None
+                            else core.mm(x, p["gdp_in"])
+                        )
                         core._bcg_gdp_break(li, proj, bcg_gdp_buf)
                         u_loc = core.mm(bcg_gdp_buf, p["gdp_out"])
                     else:
-                        u_loc = core.mm(
-                            gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"]
-                        )
+                        u_loc = _run_gdp_out(p, x, x_fp8, i)
                     if fuse_tp_wr:
                         pending = (u_loc, p["res_write"], p["res_retain"], None)
                     else:
                         pending = (tp_reduce(u_loc), p["res_write"], p["res_retain"])
                 else:
                     if fuse_tp_wr:
-                        u_loc = core._mlp(x, p["up"], p["down"], core._identity_reduce, i, lora_params)
+                        u_loc = core._mlp(
+                            x, p["up"], p["down"], core._identity_reduce, i, lora_params, x_fp8=x_fp8
+                        )
                         pending = (u_loc, p["res_write"], p["res_retain"], None)
                     else:
-                        u = core._mlp(x, p["up"], p["down"], tp_reduce, i, lora_params)
+                        u = core._mlp(x, p["up"], p["down"], tp_reduce, i, lora_params, x_fp8=x_fp8)
                         pending = (u, p["res_write"], p["res_retain"])
             else:
                 # The router reads the block input, before the mixer writes.
-                streams, (routed_in, x) = _apply_reads(
+                r_want_fp8 = use_prequant and _supports_prequant_fp8(p["fc1_latent"])
+                if kind == _ATTN_MOE:
+                    idx_needed = (core.index is not None) if in_bcg else (plan is not None)
+                    x_want_fp8 = use_prequant and _supports_prequant_fp8(p["qkv"])
+                    x_want_bf16 = (not x_want_fp8) or (
+                        idx_needed and not _supports_prequant_fp8(p["idx"])
+                    )
+                else:
+                    x_want_fp8 = use_prequant and _supports_prequant_fp8(p["gdp_in"])
+                    x_want_bf16 = not x_want_fp8
+                streams, (routed_in, x), (routed_fp8, x_fp8) = _apply_reads_fp8(
                     streams,
                     pending,
                     ((p["shortcut_read"], p["shortcut_norm"]), (p["mix_read"], p["norm_in"])),
+                    write_bf16=(True, x_want_bf16),
+                    write_fp8=(r_want_fp8, x_want_fp8),
                 )
+                sh_want_fp8 = use_prequant and _supports_prequant_fp8(p["shared_up"])
                 if in_bcg:
                     if kind == _ATTN_MOE:
-                        qkv = core.mm(x, p["qkv"])
-                        iq_ik = core.mm(x, p["idx"]) if core.index is not None else None
+                        qkv = (
+                            core.mm_fp8(x_fp8, p["qkv"])
+                            if x_fp8 is not None
+                            else core.mm(x, p["qkv"])
+                        )
+                        if core.index is not None:
+                            iq_ik = (
+                                core.mm_fp8(x_fp8, p["idx"])
+                                if (x_fp8 is not None and _supports_prequant_fp8(p["idx"]))
+                                else core.mm(x, p["idx"])
+                            )
+                        else:
+                            iq_ik = None
                         mix_buf = bcg_attn_buf
                         core._bcg_attn_break(li, qkv, iq_ik, mix_buf)
                         mix_out_w = p["o"]
                     else:
-                        proj = core.mm(x, p["gdp_in"])
+                        proj = (
+                            core.mm_fp8(x_fp8, p["gdp_in"])
+                            if x_fp8 is not None
+                            else core.mm(x, p["gdp_in"])
+                        )
                         mix_buf = bcg_gdp_buf
                         core._bcg_gdp_break(li, proj, mix_buf)
                         mix_out_w = p["gdp_out"]
@@ -1408,22 +1602,25 @@ class _DecoderTarget:
                         with torch.cuda.stream(moe_stream):
                             routed = (
                                 core._moe_routed_dep_lamport(
-                                    p, routed_in, sizes=None, overlapped=True
+                                    p, routed_in, sizes=None, overlapped=True, routed_fp8=routed_fp8
                                 )
                                 if bcg_dep_lam
-                                else core._moe_routed_dep_nccl(p, routed_in)
+                                else core._moe_routed_dep_nccl(p, routed_in, routed_fp8=routed_fp8)
                             )
                             join_evs[li].record(moe_stream)
                         u = core.mm(mix_buf, mix_out_w)
-                        streams, (shared_in,) = core._norm_reads(
+                        streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                             streams,
                             (u, p["mix_write"], p["mix_retain"]),
                             ((p["moe_read"], p["pre_moe_norm"]),),
-                            read_streams,
+                            write_bf16=(not sh_want_fp8,),
+                            write_fp8=(sh_want_fp8,),
                         )
-                        shared = core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
+                        shared = core._mlp(
+                            shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
+                        )
                         main_stream.wait_event(join_evs[li])
-                        del routed_in
+                        del routed_in, routed_fp8
                         u = routed + shared
                         del routed
                         pending = (u, p["moe_write"], p["moe_retain"])
@@ -1431,7 +1628,9 @@ class _DecoderTarget:
                         fork_evs[li].record(main_stream)
                         moe_stream.wait_event(fork_evs[li])
                         with torch.cuda.stream(moe_stream):
-                            mixed_local = core._moe_routed_tp_local(p, routed_in)
+                            mixed_local = core._moe_routed_tp_local(
+                                p, routed_in, routed_fp8=routed_fp8
+                            )
                             join_evs[li].record(moe_stream)
                         u_loc = core.mm(mix_buf, mix_out_w)
                         if fuse_tp_wr:
@@ -1447,7 +1646,7 @@ class _DecoderTarget:
                                 core._identity_reduce,
                             )
                             main_stream.wait_event(join_evs[li])
-                            del routed_in
+                            del routed_in, routed_fp8
                             if (
                                 mixed_local.dtype == torch.float32
                                 and 0 < mixed_local.shape[0] <= 64
@@ -1456,24 +1655,31 @@ class _DecoderTarget:
                                 normed = tp_lamport_ar_rmsnorm_sm90(
                                     mixed_local, p["fc2_norm"], core.eps, core._tp_lam
                                 )
+                                routed = core.mm(normed, p["fc2_latent"])
                             else:
-                                normed = core._norm(tp_reduce(mixed_local), p["fc2_norm"])
+                                routed = core._norm_mm_fp8(
+                                    tp_reduce(mixed_local), p["fc2_norm"], p["fc2_latent"]
+                                )
                             del mixed_local
-                            routed = core.mm(normed, p["fc2_latent"])
                             pending = (shared_loc, p["moe_write"], p["moe_retain"], routed)
                         else:
                             u = tp_reduce(u_loc)
-                            streams, (shared_in,) = core._norm_reads(
+                            streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                                 streams,
                                 (u, p["mix_write"], p["mix_retain"]),
                                 ((p["moe_read"], p["pre_moe_norm"]),),
-                                read_streams,
+                                write_bf16=(not sh_want_fp8,),
+                                write_fp8=(sh_want_fp8,),
                             )
                             shared = core._mlp(
-                                shared_in, p["shared_up"], p["shared_down"], tp_reduce
+                                shared_in,
+                                p["shared_up"],
+                                p["shared_down"],
+                                tp_reduce,
+                                x_fp8=shared_fp8,
                             )
                             main_stream.wait_event(join_evs[li])
-                            del routed_in
+                            del routed_in, routed_fp8
                             if (
                                 core._tp_lam is not None
                                 and not core.batch_invariant
@@ -1484,10 +1690,12 @@ class _DecoderTarget:
                                 normed = tp_lamport_ar_rmsnorm_sm90(
                                     mixed_local, p["fc2_norm"], core.eps, core._tp_lam
                                 )
+                                routed = core.mm(normed, p["fc2_latent"])
                             else:
-                                normed = core._norm(tp_reduce(mixed_local), p["fc2_norm"])
+                                routed = core._norm_mm_fp8(
+                                    tp_reduce(mixed_local), p["fc2_norm"], p["fc2_latent"]
+                                )
                             del mixed_local
-                            routed = core.mm(normed, p["fc2_latent"])
                             u = routed + shared
                             pending = (u, p["moe_write"], p["moe_retain"])
                     else:
@@ -1498,39 +1706,66 @@ class _DecoderTarget:
                                 (u_loc, p["mix_write"], p["mix_retain"], None),
                                 ((p["moe_read"], p["pre_moe_norm"]),),
                             )
+                            shared_fp8 = None
                         else:
                             u = tp_reduce(u_loc)
-                            streams, (shared_in,) = core._norm_reads(
+                            streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                                 streams,
                                 (u, p["mix_write"], p["mix_retain"]),
                                 ((p["moe_read"], p["pre_moe_norm"]),),
-                                read_streams,
+                                write_bf16=(not sh_want_fp8,),
+                                write_fp8=(sh_want_fp8,),
                             )
-                        u = core.moe(p, routed_in, shared_in, None, tp_reduce)
+                        u = core.moe(
+                            p,
+                            routed_in,
+                            shared_in,
+                            None,
+                            tp_reduce,
+                            routed_fp8=routed_fp8,
+                            shared_fp8=shared_fp8,
+                        )
                         pending = (u, p["moe_write"], p["moe_retain"])
                 elif dep_ovl:
                     fork_evs[li].record(main_stream)
                     moe_stream.wait_event(fork_evs[li])
+                    if routed_fp8 is not None and not torch.cuda.is_current_stream_capturing():
+                        routed_fp8[0].record_stream(moe_stream)
+                        routed_fp8[1].record_stream(moe_stream)
                     with torch.cuda.stream(moe_stream):
                         routed = core._moe_routed_dep_lamport(
-                            p, routed_in, sizes=prepared.dp_sizes, overlapped=True
+                            p,
+                            routed_in,
+                            sizes=prepared.dp_sizes,
+                            overlapped=True,
+                            routed_fp8=routed_fp8,
                         )
                         join_evs[li].record(moe_stream)
                     if kind == _ATTN_MOE:
                         u = core.attention(
-                            core._kv_layer[i], p, x, step, md, tp_reduce, plan, i, lora_params
+                            core._kv_layer[i],
+                            p,
+                            x,
+                            step,
+                            md,
+                            tp_reduce,
+                            plan,
+                            i,
+                            lora_params,
+                            x_fp8=x_fp8,
                         )
                     else:
-                        u = tp_reduce(
-                            core.mm(gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"])
-                        )
-                    streams, (shared_in,) = core._norm_reads(
+                        u = tp_reduce(_run_gdp_out(p, x, x_fp8, i))
+                    streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                         streams,
                         (u, p["mix_write"], p["mix_retain"]),
                         ((p["moe_read"], p["pre_moe_norm"]),),
-                        read_streams,
+                        write_bf16=(not sh_want_fp8,),
+                        write_fp8=(sh_want_fp8,),
                     )
-                    shared = core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
+                    shared = core._mlp(
+                        shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
+                    )
                     main_stream.wait_event(join_evs[li])
                     routed.record_stream(main_stream)
                     u = routed + shared
@@ -1538,8 +1773,13 @@ class _DecoderTarget:
                 elif tp_ovl:
                     fork_evs[li].record(main_stream)
                     moe_stream.wait_event(fork_evs[li])
+                    if routed_fp8 is not None and not torch.cuda.is_current_stream_capturing():
+                        routed_fp8[0].record_stream(moe_stream)
+                        routed_fp8[1].record_stream(moe_stream)
                     with torch.cuda.stream(moe_stream):
-                        mixed_local = core._moe_routed_tp_local(p, routed_in)
+                        mixed_local = core._moe_routed_tp_local(
+                            p, routed_in, routed_fp8=routed_fp8
+                        )
                         join_evs[li].record(moe_stream)
                     if fuse_tp_wr:
                         if kind == _ATTN_MOE:
@@ -1553,11 +1793,10 @@ class _DecoderTarget:
                                 plan,
                                 i,
                                 lora_params,
+                                x_fp8=x_fp8,
                             )
                         else:
-                            u_loc = core.mm(
-                                gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"]
-                            )
+                            u_loc = _run_gdp_out(p, x, x_fp8, i)
                         streams, (shared_in,) = _apply_reads(
                             streams,
                             (u_loc, p["mix_write"], p["mix_retain"], None),
@@ -1576,29 +1815,38 @@ class _DecoderTarget:
                             normed = tp_lamport_ar_rmsnorm_sm90(
                                 mixed_local, p["fc2_norm"], core.eps, core._tp_lam
                             )
+                            routed = core.mm(normed, p["fc2_latent"])
                         else:
-                            normed = core._norm(tp_reduce(mixed_local), p["fc2_norm"])
-                        routed = core.mm(normed, p["fc2_latent"])
+                            routed = core._norm_mm_fp8(
+                                tp_reduce(mixed_local), p["fc2_norm"], p["fc2_latent"]
+                            )
                         pending = (shared_loc, p["moe_write"], p["moe_retain"], routed)
                     else:
                         if kind == _ATTN_MOE:
                             u = core.attention(
-                                core._kv_layer[i], p, x, step, md, tp_reduce, plan, i, lora_params
+                                core._kv_layer[i],
+                                p,
+                                x,
+                                step,
+                                md,
+                                tp_reduce,
+                                plan,
+                                i,
+                                lora_params,
+                                x_fp8=x_fp8,
                             )
                         else:
-                            u = tp_reduce(
-                                core.mm(
-                                    gdp_mixer(core, p, x, md, i, step=prepared.gdp_step),
-                                    p["gdp_out"],
-                                )
-                            )
-                        streams, (shared_in,) = core._norm_reads(
+                            u = tp_reduce(_run_gdp_out(p, x, x_fp8, i))
+                        streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                             streams,
                             (u, p["mix_write"], p["mix_retain"]),
                             ((p["moe_read"], p["pre_moe_norm"]),),
-                            read_streams,
+                            write_bf16=(not sh_want_fp8,),
+                            write_fp8=(sh_want_fp8,),
                         )
-                        shared = core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
+                        shared = core._mlp(
+                            shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
+                        )
                         main_stream.wait_event(join_evs[li])
                         mixed_local.record_stream(main_stream)
                         if (
@@ -1611,9 +1859,11 @@ class _DecoderTarget:
                             normed = tp_lamport_ar_rmsnorm_sm90(
                                 mixed_local, p["fc2_norm"], core.eps, core._tp_lam
                             )
+                            routed = core.mm(normed, p["fc2_latent"])
                         else:
-                            normed = core._norm(tp_reduce(mixed_local), p["fc2_norm"])
-                        routed = core.mm(normed, p["fc2_latent"])
+                            routed = core._norm_mm_fp8(
+                                tp_reduce(mixed_local), p["fc2_norm"], p["fc2_latent"]
+                            )
                         u = routed + shared
                         pending = (u, p["moe_write"], p["moe_retain"])
                 else:
@@ -1629,35 +1879,48 @@ class _DecoderTarget:
                                 plan,
                                 i,
                                 lora_params,
+                                x_fp8=x_fp8,
                             )
                         else:
-                            u_loc = core.mm(
-                                gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"]
-                            )
+                            u_loc = _run_gdp_out(p, x, x_fp8, i)
                         streams, (shared_in,) = _apply_reads(
                             streams,
                             (u_loc, p["mix_write"], p["mix_retain"], None),
                             ((p["moe_read"], p["pre_moe_norm"]),),
                         )
+                        shared_fp8 = None
                     else:
                         if kind == _ATTN_MOE:
                             u = core.attention(
-                                core._kv_layer[i], p, x, step, md, tp_reduce, plan, i, lora_params
+                                core._kv_layer[i],
+                                p,
+                                x,
+                                step,
+                                md,
+                                tp_reduce,
+                                plan,
+                                i,
+                                lora_params,
+                                x_fp8=x_fp8,
                             )
                         else:
-                            u = tp_reduce(
-                                core.mm(
-                                    gdp_mixer(core, p, x, md, i, step=prepared.gdp_step),
-                                    p["gdp_out"],
-                                )
-                            )
-                        streams, (shared_in,) = core._norm_reads(
+                            u = tp_reduce(_run_gdp_out(p, x, x_fp8, i))
+                        streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                             streams,
                             (u, p["mix_write"], p["mix_retain"]),
                             ((p["moe_read"], p["pre_moe_norm"]),),
-                            read_streams,
+                            write_bf16=(not sh_want_fp8,),
+                            write_fp8=(sh_want_fp8,),
                         )
-                    u = core.moe(p, routed_in, shared_in, prepared.dp_sizes, tp_reduce)
+                    u = core.moe(
+                        p,
+                        routed_in,
+                        shared_in,
+                        prepared.dp_sizes,
+                        tp_reduce,
+                        routed_fp8=routed_fp8,
+                        shared_fp8=shared_fp8,
+                    )
                     pending = (u, p["moe_write"], p["moe_retain"])
 
         if not core.is_last_pp:
