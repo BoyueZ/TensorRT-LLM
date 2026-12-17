@@ -187,6 +187,13 @@ def _masked_scatter_fp8_kernel(
 
 
 @triton.jit
+def _tanh_approx_sm90(x):
+    return tl.inline_asm_elementwise(
+        "tanh.approx.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
+    )
+
+
+@triton.jit
 def _masked_act_quant_1x128_kernel(
     h_ptr,
     scores_ptr,
@@ -218,7 +225,7 @@ def _masked_act_quant_1x128_kernel(
                 e64 = e.to(tl.int64)
                 v = tl.load(h_ptr + e64 * h_stride_e + slot * h_stride_m + k_offs).to(tl.float32)
                 pos_v = tl.maximum(v, 0.0)
-                lim = tl.where(v > 0.0, (CLAMP * libdevice.tanh(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32), 0.0)
+                lim = tl.where(v > 0.0, (CLAMP * _tanh_approx_sm90(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32), 0.0)
                 sq = (lim * lim).to(tl.bfloat16).to(tl.float32) * sc
                 amax = tl.maximum(tl.max(tl.abs(sq), axis=0), 1e-12)
                 scale = amax * (1.0 / 448.0)
@@ -481,7 +488,7 @@ def _contig_act_quant_linear_1x128_kernel(
     pos_v = tl.maximum(v, 0.0)
     lim = tl.where(
         v > 0.0,
-        (CLAMP * libdevice.tanh(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32),
+        (CLAMP * _tanh_approx_sm90(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32),
         0.0,
     )
     sq = tl.where(sc[:, None] > 0.0, (lim * lim).to(tl.bfloat16).to(tl.float32) * sc[:, None], 0.0)

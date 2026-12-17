@@ -1298,8 +1298,10 @@ class _DecoderTarget:
             and not core.batch_invariant
             and not core.deterministic_allreduce
             and core.streams == 3
-            and 48 <= n_rows <= 96
-            and core._tp_lam.fits(n_rows * (core.hidden // 2))
+            and (
+                (1 <= n_rows <= 96 and core._tp_lam.nvls is not None)
+                or (48 <= n_rows <= 96 and core._tp_lam.fits(n_rows * (core.hidden // 2)))
+            )
         )
         main_stream = (
             torch.cuda.current_stream(streams.device) if (dep_ovl or tp_ovl or bcg_ovl) else None
@@ -1339,6 +1341,21 @@ class _DecoderTarget:
                 cur_streams, cur_pending, reads, read_streams, store_streams=store_streams
             )
 
+        bcg_attn_buf = (
+            torch.empty(
+                (n_rows, core.heads_q * core.head_dim),
+                dtype=core.dtype,
+                device=streams.device,
+            )
+            if in_bcg
+            else None
+        )
+        bcg_gdp_buf = (
+            torch.empty((n_rows, core.gdp_v), dtype=core.dtype, device=streams.device)
+            if in_bcg
+            else None
+        )
+
         for li, p in enumerate(core._layers):
             i = p["layer_idx"]
             kind = p["kind"]
@@ -1349,11 +1366,8 @@ class _DecoderTarget:
                 if kind == _GDP:
                     if in_bcg:
                         proj = core.mm(x, p["gdp_in"])
-                        g_buf = torch.empty(
-                            (n_rows, core.gdp_v), dtype=core.dtype, device=streams.device
-                        )
-                        core._bcg_gdp_break(li, proj, g_buf)
-                        u_loc = core.mm(g_buf, p["gdp_out"])
+                        core._bcg_gdp_break(li, proj, bcg_gdp_buf)
+                        u_loc = core.mm(bcg_gdp_buf, p["gdp_out"])
                     else:
                         u_loc = core.mm(
                             gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"]
@@ -1380,24 +1394,17 @@ class _DecoderTarget:
                     if kind == _ATTN_MOE:
                         qkv = core.mm(x, p["qkv"])
                         iq_ik = core.mm(x, p["idx"]) if core.index is not None else None
-                        mix_buf = torch.empty(
-                            (n_rows, core.heads_q * core.head_dim),
-                            dtype=core.dtype,
-                            device=streams.device,
-                        )
+                        mix_buf = bcg_attn_buf
                         core._bcg_attn_break(li, qkv, iq_ik, mix_buf)
                         mix_out_w = p["o"]
                     else:
                         proj = core.mm(x, p["gdp_in"])
-                        mix_buf = torch.empty(
-                            (n_rows, core.gdp_v), dtype=core.dtype, device=streams.device
-                        )
+                        mix_buf = bcg_gdp_buf
                         core._bcg_gdp_break(li, proj, mix_buf)
                         mix_out_w = p["gdp_out"]
                     if bcg_ovl and core.attn_dp:
                         fork_evs[li].record(main_stream)
                         moe_stream.wait_event(fork_evs[li])
-                        routed_in.record_stream(moe_stream)
                         with torch.cuda.stream(moe_stream):
                             routed = (
                                 core._moe_routed_dep_lamport(
@@ -1406,7 +1413,6 @@ class _DecoderTarget:
                                 if bcg_dep_lam
                                 else core._moe_routed_dep_nccl(p, routed_in)
                             )
-                            routed.record_stream(main_stream)
                             join_evs[li].record(moe_stream)
                         u = core.mm(mix_buf, mix_out_w)
                         streams, (shared_in,) = core._norm_reads(
@@ -1417,15 +1423,15 @@ class _DecoderTarget:
                         )
                         shared = core._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
                         main_stream.wait_event(join_evs[li])
+                        del routed_in
                         u = routed + shared
+                        del routed
                         pending = (u, p["moe_write"], p["moe_retain"])
                     elif bcg_ovl:
                         fork_evs[li].record(main_stream)
                         moe_stream.wait_event(fork_evs[li])
-                        routed_in.record_stream(moe_stream)
                         with torch.cuda.stream(moe_stream):
                             mixed_local = core._moe_routed_tp_local(p, routed_in)
-                            mixed_local.record_stream(main_stream)
                             join_evs[li].record(moe_stream)
                         u_loc = core.mm(mix_buf, mix_out_w)
                         if fuse_tp_wr:
@@ -1441,6 +1447,7 @@ class _DecoderTarget:
                                 core._identity_reduce,
                             )
                             main_stream.wait_event(join_evs[li])
+                            del routed_in
                             if (
                                 mixed_local.dtype == torch.float32
                                 and 0 < mixed_local.shape[0] <= 64
@@ -1451,6 +1458,7 @@ class _DecoderTarget:
                                 )
                             else:
                                 normed = core._norm(tp_reduce(mixed_local), p["fc2_norm"])
+                            del mixed_local
                             routed = core.mm(normed, p["fc2_latent"])
                             pending = (shared_loc, p["moe_write"], p["moe_retain"], routed)
                         else:
@@ -1465,6 +1473,7 @@ class _DecoderTarget:
                                 shared_in, p["shared_up"], p["shared_down"], tp_reduce
                             )
                             main_stream.wait_event(join_evs[li])
+                            del routed_in
                             if (
                                 core._tp_lam is not None
                                 and not core.batch_invariant
@@ -1477,6 +1486,7 @@ class _DecoderTarget:
                                 )
                             else:
                                 normed = core._norm(tp_reduce(mixed_local), p["fc2_norm"])
+                            del mixed_local
                             routed = core.mm(normed, p["fc2_latent"])
                             u = routed + shared
                             pending = (u, p["moe_write"], p["moe_retain"])

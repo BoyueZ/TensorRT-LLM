@@ -116,6 +116,13 @@ def _get_moe_scratch(
 #    Launches grid=(n_pairs, cdiv(N, BLOCK_N)) -> 85x fewer CTAs than num_local!
 # ---------------------------------------------------------------------------
 @triton.jit
+def _tanh_approx_sm90(x):
+    return tl.inline_asm_elementwise(
+        "tanh.approx.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
+    )
+
+
+@triton.jit
 def _mxfp8_moe_fc1_pair_gemv_kernel(
     x_ptr,
     expert_ids_ptr,
@@ -169,7 +176,7 @@ def _mxfp8_moe_fc1_pair_gemv_kernel(
 
     sc = tl.load(scores_ptr + p).to(tl.float32)
     h_bf = acc.to(tl.bfloat16).to(tl.float32)
-    lim = (CLAMP * libdevice.tanh(h_bf * INV_CLAMP)).to(tl.bfloat16)
+    lim = (CLAMP * _tanh_approx_sm90(h_bf * INV_CLAMP)).to(tl.bfloat16)
     pos = tl.maximum(lim.to(tl.float32), 0.0)
     sq = (pos * pos).to(tl.bfloat16).to(tl.float32)
     tl.store(
@@ -323,22 +330,22 @@ def _mxfp8_moe_fc1_direct_gemv_kernel(
 
         # Store up to 4 activated & scaled outputs directly at pair index p_i
         sc0 = tl.load(scores_ptr + p0).to(tl.float32)
-        h0 = (CLAMP * libdevice.tanh(acc0.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
+        h0 = (CLAMP * _tanh_approx_sm90(acc0.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
         q0 = tl.maximum(h0.to(tl.float32), 0.0)
         tl.store(inter_ptr + p0.to(tl.int64) * inter_stride_p + n_offs, ((q0 * q0).to(tl.bfloat16).to(tl.float32) * sc0).to(tl.bfloat16), mask=n_mask)
         if has1:
             sc1 = tl.load(scores_ptr + p1).to(tl.float32)
-            h1 = (CLAMP * libdevice.tanh(acc1.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
+            h1 = (CLAMP * _tanh_approx_sm90(acc1.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
             q1 = tl.maximum(h1.to(tl.float32), 0.0)
             tl.store(inter_ptr + p1.to(tl.int64) * inter_stride_p + n_offs, ((q1 * q1).to(tl.bfloat16).to(tl.float32) * sc1).to(tl.bfloat16), mask=n_mask)
         if has2:
             sc2 = tl.load(scores_ptr + p2).to(tl.float32)
-            h2 = (CLAMP * libdevice.tanh(acc2.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
+            h2 = (CLAMP * _tanh_approx_sm90(acc2.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
             q2 = tl.maximum(h2.to(tl.float32), 0.0)
             tl.store(inter_ptr + p2.to(tl.int64) * inter_stride_p + n_offs, ((q2 * q2).to(tl.bfloat16).to(tl.float32) * sc2).to(tl.bfloat16), mask=n_mask)
         if has3:
             sc3 = tl.load(scores_ptr + p3).to(tl.float32)
-            h3 = (CLAMP * libdevice.tanh(acc3.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
+            h3 = (CLAMP * _tanh_approx_sm90(acc3.to(tl.bfloat16).to(tl.float32) * INV_CLAMP)).to(tl.bfloat16)
             q3 = tl.maximum(h3.to(tl.float32), 0.0)
             tl.store(inter_ptr + p3.to(tl.int64) * inter_stride_p + n_offs, ((q3 * q3).to(tl.bfloat16).to(tl.float32) * sc3).to(tl.bfloat16), mask=n_mask)
 
@@ -618,7 +625,7 @@ def _mxfp8_moe_fc1_kernel(
 
     # Exact clamped_relu2(acc.to(bf16), clamp) * score -> bf16 (matches moe.py)
     h_bf16 = acc.to(tl.bfloat16).to(tl.float32)
-    limited = (CLAMP * libdevice.tanh(h_bf16 * INV_CLAMP)).to(tl.bfloat16)
+    limited = (CLAMP * _tanh_approx_sm90(h_bf16 * INV_CLAMP)).to(tl.bfloat16)
     pos = tl.maximum(limited.to(tl.float32), 0.0)
     sq = (pos * pos).to(tl.bfloat16).to(tl.float32)
     out_val = (sq * scores[:, None]).to(tl.bfloat16)
@@ -788,7 +795,7 @@ def _mxfp8_moe_fc1_w8a8_kernel(
 
     # Exact clamped ReLU^2 * score
     h_bf16 = acc.to(tl.bfloat16).to(tl.float32)
-    limited = (CLAMP * libdevice.tanh(h_bf16 * INV_CLAMP)).to(tl.bfloat16)
+    limited = (CLAMP * _tanh_approx_sm90(h_bf16 * INV_CLAMP)).to(tl.bfloat16)
     pos = tl.maximum(limited.to(tl.float32), 0.0)
     sq = (pos * pos).to(tl.bfloat16).to(tl.float32)
     val = (sq * scores[:, None]).to(tl.bfloat16).to(tl.float32)

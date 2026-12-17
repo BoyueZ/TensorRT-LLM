@@ -95,6 +95,7 @@ class TpLamportArSm90:
     world: int
     max_words_per_rank: int
     ring: _Ring
+    nvls: object = None
 
     def fits(self, num_words: int) -> bool:
         return 0 < num_words <= self.max_words_per_rank
@@ -187,12 +188,19 @@ def build_tp_lamport_ar_sm90(
     ring = _build_ring(mapping, world * max_words, device)
     if ring is None:
         return None
+    nvls = None
+    try:
+        from .tp_nvls_sm90 import build_tp_nvls_ar_sm90
+
+        nvls = build_tp_nvls_ar_sm90(mapping, max_rows=96, max_hidden=8192, max_latent=1024, device=device)
+    except Exception as exc:
+        logger.warning("SM90 NVLS init skipped: %s", exc)
     logger.info(
         f"Nemotron Shortcut SM90 TP{world} Lamport AllReduce IPC active "
-        f"(rank={mapping.tp_rank}, max_words={max_words}, slots={SLOTS})"
+        f"(rank={mapping.tp_rank}, max_words={max_words}, slots={SLOTS}, nvls={nvls is not None})"
     )
     return TpLamportArSm90(
-        rank=mapping.tp_rank, world=world, max_words_per_rank=max_words, ring=ring
+        rank=mapping.tp_rank, world=world, max_words_per_rank=max_words, ring=ring, nvls=nvls
     )
 
 
@@ -1460,6 +1468,12 @@ def _tp_lamport_ar_rmsnorm_kernel(
 def tp_lamport_ar_rmsnorm_sm90(
     mixed_local: torch.Tensor, norm_weight: torch.Tensor, eps: float, ar: TpLamportArSm90
 ) -> torch.Tensor:
+    if ar.nvls is not None and mixed_local.ndim == 2 and mixed_local.shape[0] <= 4:
+        from .tp_nvls_sm90 import tp_nvls_ar_rmsnorm_sm90
+
+        nvls_out = tp_nvls_ar_rmsnorm_sm90(mixed_local, norm_weight, eps, ar.nvls)
+        if nvls_out is not None:
+            return nvls_out
     rows, L = mixed_local.shape
     xc = mixed_local.contiguous()
     dst = torch.empty((rows, L), dtype=norm_weight.dtype, device=xc.device)
@@ -1661,6 +1675,22 @@ def tp_lamport_ar_wide_residual_sm90(
     store_streams: bool = True,
 ) -> tuple[torch.Tensor, list[torch.Tensor]] | None:
     """Fused TP Lamport BF16 AllReduce (+ optional replicated add) + S=3 WideResidual + 1-2 RMSNorm reads."""
+    if ar.nvls is not None and u_local.ndim == 2 and u_local.shape[0] <= 16:
+        from .tp_nvls_sm90 import tp_nvls_ar_wide_residual_sm90
+
+        nvls_out = tp_nvls_ar_wide_residual_sm90(
+            u_local,
+            streams,
+            write_f,
+            retain_f,
+            reads,
+            eps,
+            ar.nvls,
+            add_replicated=add_replicated,
+            store_streams=store_streams,
+        )
+        if nvls_out is not None:
+            return nvls_out
     if (
         not streams.is_cuda
         or streams.ndim != 3
@@ -1874,6 +1904,20 @@ def tp_lamport_ar_add_rmsnorm_sm90(
     store_x: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Fused TP Lamport BF16 AllReduce (+ optional add_replicated) + residual add + RMSNorm."""
+    if ar.nvls is not None and u_local.ndim == 2 and u_local.shape[0] <= 4:
+        from .tp_nvls_sm90 import tp_nvls_ar_add_rmsnorm_sm90
+
+        nvls_out = tp_nvls_ar_add_rmsnorm_sm90(
+            u_local,
+            x_res,
+            norm_weight,
+            eps,
+            ar.nvls,
+            add_replicated=add_replicated,
+            store_x=store_x,
+        )
+        if nvls_out is not None:
+            return nvls_out
     if (
         not u_local.is_cuda
         or u_local.dtype != torch.bfloat16
