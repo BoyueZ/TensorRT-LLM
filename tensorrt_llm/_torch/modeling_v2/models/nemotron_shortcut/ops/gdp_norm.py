@@ -116,6 +116,58 @@ def _gated_rmsnorm_fp8_pair(
     tl.store(sa_ptr + pair.to(tl.int64) * m_pad + row, sc)
 
 
+@triton.jit
+def _gated_rmsnorm_fp8_pair_tiled(
+    x,
+    z,
+    weight,
+    aq_ptr,
+    sa_ptr,
+    M,
+    x_stride,
+    z_stride,
+    m_pad,
+    HEADS: tl.constexpr,
+    DV: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Tiled BLOCK_R x 2-head gated RMSNorm + 1x128 FP8 quant (reuses weights & coalesces sa writes)."""
+    r0 = tl.program_id(0).to(tl.int64) * BLOCK_R
+    pair = tl.program_id(1)
+    h0 = pair * 2
+    h1 = h0 + 1
+    rows = r0 + tl.arange(0, BLOCK_R)
+    r_mask = rows < M
+    col = tl.arange(0, DV)
+
+    c0 = h0 * DV + col
+    w0 = tl.load(weight + c0).to(tl.float32)
+    v0 = tl.load(x + rows[:, None] * x_stride + c0[None, :], mask=r_mask[:, None], other=0.0).to(tl.float32)
+    g0 = tl.load(z + rows[:, None] * z_stride + c0[None, :], mask=r_mask[:, None], other=0.0).to(tl.float32)
+    gated0 = v0 * tl.div_rn(g0, 1.0 + libdevice.exp(-g0))
+    sq0 = tl.sum(gated0 * gated0, axis=1, keep_dims=True)
+    y0 = (gated0 * libdevice.rsqrt(sq0 * (1.0 / DV) + EPS) * w0[None, :]).to(tl.bfloat16).to(tl.float32)
+
+    c1 = h1 * DV + col
+    w1 = tl.load(weight + c1).to(tl.float32)
+    v1 = tl.load(x + rows[:, None] * x_stride + c1[None, :], mask=r_mask[:, None], other=0.0).to(tl.float32)
+    g1 = tl.load(z + rows[:, None] * z_stride + c1[None, :], mask=r_mask[:, None], other=0.0).to(tl.float32)
+    gated1 = v1 * tl.div_rn(g1, 1.0 + libdevice.exp(-g1))
+    sq1 = tl.sum(gated1 * gated1, axis=1, keep_dims=True)
+    y1 = (gated1 * libdevice.rsqrt(sq1 * (1.0 / DV) + EPS) * w1[None, :]).to(tl.bfloat16).to(tl.float32)
+
+    amax = tl.maximum(tl.maximum(tl.max(tl.abs(y0), axis=1), tl.max(tl.abs(y1), axis=1)), 1e-12)
+    sc = amax * (1.0 / 448.0)
+    inv_sc = tl.div_rn(448.0, amax)[:, None]
+    q0 = (y0 * inv_sc).to(tl.float8e4nv)
+    q1 = (y1 * inv_sc).to(tl.float8e4nv)
+    base_out = aq_ptr + rows[:, None] * (HEADS * DV)
+    tl.store(base_out + c0[None, :], q0, mask=r_mask[:, None])
+    tl.store(base_out + c1[None, :], q1, mask=r_mask[:, None])
+    tl.store(sa_ptr + pair.to(tl.int64) * m_pad + rows, sc, mask=r_mask)
+
+
 def gated_rmsnorm_fp8_sm90(
     x: torch.Tensor,
     z: torch.Tensor,
@@ -133,22 +185,41 @@ def gated_rmsnorm_fp8_sm90(
     dev = x.device
     aq = torch.empty((rows, H), dtype=torch.float8_e4m3fn, device=dev)
     sa = torch.empty((H // 128, m_pad), dtype=torch.float32, device=dev)
-    _gated_rmsnorm_fp8_pair[(rows, heads // 2)](
-        x,
-        z,
-        weight,
-        aq,
-        sa,
-        x.stride(0),
-        z.stride(0),
-        m_pad,
-        HEADS=heads,
-        DV=dv,
-        LEVELS=dv.bit_length() - 1,
-        EPS=float(eps),
-        num_warps=2,
-        enable_fp_fusion=False,
-    )
+    if rows >= 64:
+        br = 8
+        _gated_rmsnorm_fp8_pair_tiled[(triton.cdiv(rows, br), heads // 2)](
+            x,
+            z,
+            weight,
+            aq,
+            sa,
+            rows,
+            x.stride(0),
+            z.stride(0),
+            m_pad,
+            HEADS=heads,
+            DV=dv,
+            EPS=float(eps),
+            BLOCK_R=br,
+            num_warps=4,
+        )
+    else:
+        _gated_rmsnorm_fp8_pair[(rows, heads // 2)](
+            x,
+            z,
+            weight,
+            aq,
+            sa,
+            x.stride(0),
+            z.stride(0),
+            m_pad,
+            HEADS=heads,
+            DV=dv,
+            LEVELS=dv.bit_length() - 1,
+            EPS=float(eps),
+            num_warps=2,
+            enable_fp_fusion=False,
+        )
     return aq, sa
 
 

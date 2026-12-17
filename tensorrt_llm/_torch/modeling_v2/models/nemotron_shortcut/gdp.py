@@ -18,6 +18,7 @@ from .ops.ssm.causal_conv import causal_conv_prefill, causal_conv_update
 from .ops.ssm.gdp import gdp_decode, gdp_recurrent
 from .ops.ssm.gdp_conv_prefill_sm90 import fast_causal_conv1d_fwd_sm90
 from .ops.ssm.gdp_sm90 import (
+    can_chunked_gdp_prefill_sm90,
     chunked_gdp_prefill_sm90,
     fused_decay_beta,
     fused_verify_conv_sm90,
@@ -104,6 +105,7 @@ class GdpStep:
     intermediate_rows: torch.Tensor | None
     longest_context: int = 0
     virt_bounds: torch.Tensor | None = None
+    fla_chunk_indices: torch.Tensor | None = None
 
 
 def prepare_gdp_step(md: Any, n_rows: int, m: int = 1) -> GdpStep:
@@ -114,9 +116,20 @@ def prepare_gdp_step(md: Any, n_rows: int, m: int = 1) -> GdpStep:
     slots = meta.state_indices[: md.seq_lens.shape[0]]
     decodes = slots.shape[0] - contexts
     width = generation_width(n_rows - ctx_tokens, decodes)
-    longest = int(md.seq_lens[:contexts].max()) if contexts else 0
+    ctx_lens = md.seq_lens[:contexts] if contexts else None
+    longest = int(ctx_lens.max()) if contexts else 0
     long_bounds = meta.query_start_loc_long[: contexts + 1] if contexts else None
     virt_bounds = (long_bounds * m) if (long_bounds is not None and m > 1) else long_bounds
+    fla_chunk_indices = None
+    if contexts and long_bounds is not None and longest >= 128 and not torch.cuda.is_current_stream_capturing():
+        lens_list = ctx_lens.tolist() if hasattr(ctx_lens, "tolist") else [int(x) for x in ctx_lens]
+        pairs = []
+        for req_i, seq_len in enumerate(lens_list):
+            n_chunks = (int(seq_len) * m + 63) // 64
+            for chunk_i in range(n_chunks):
+                pairs.append((req_i, chunk_i))
+        if pairs:
+            fla_chunk_indices = torch.tensor(pairs, dtype=torch.long, device=long_bounds.device)
     return GdpStep(
         contexts,
         ctx_tokens,
@@ -129,6 +142,7 @@ def prepare_gdp_step(md: Any, n_rows: int, m: int = 1) -> GdpStep:
         md.kv_cache_manager.intermediate_state_indices[:decodes] if decodes and width > 1 else None,
         longest,
         virt_bounds,
+        fla_chunk_indices,
     )
 
 
@@ -276,21 +290,29 @@ def gdp_mixer(
 
         inline_dec_db = (
             not core.batch_invariant
-            and contexts == 0
             and 0 < decodes <= 32
             and time.is_cuda
             and time.stride(-1) == 1
             and beta.stride(-1) == 1
         )
-        log_decay = g_lin = None
-        if not inline_dec_db:
+        inline_ctx_db = (
+            not core.batch_invariant
+            and contexts > 0
+            and time.is_cuda
+            and time.stride(-1) == 1
+            and beta.stride(-1) == 1
+            and can_chunked_gdp_prefill_sm90(convolved.dtype, dk, dv, cache.temporal, step.longest_context)
+        )
+        log_decay = g_lin = beta_proc = None
+        log_decay_d = g_lin_d = beta_d = None
+        if not inline_ctx_db and (not inline_dec_db or contexts > 0):
             if (
                 not core.batch_invariant
                 and time.is_cuda
                 and time.stride(-1) == 1
                 and beta.stride(-1) == 1
             ):
-                log_decay, g_lin, beta = fused_decay_beta(
+                log_decay, g_lin, beta_proc = fused_decay_beta(
                     time, beta, layer["gdp_a_log"], layer["gdp_dt_bias"], core.gdp_g_clamp_value, m, h
                 )
             else:
@@ -298,12 +320,21 @@ def gdp_mixer(
                     time.float() + layer["gdp_dt_bias"]
                 )
                 log_decay = log_decay.clamp_min(-core.gdp_g_clamp_value)
-                beta = beta.sigmoid().view(-1, m, h)
+                beta_proc = beta.sigmoid().view(-1, m, h)
+        elif inline_ctx_db and decodes > 0 and not inline_dec_db:
+            log_decay_d, g_lin_d, beta_d = fused_decay_beta(
+                time[ctx_tokens:],
+                beta[ctx_tokens:],
+                layer["gdp_a_log"],
+                layer["gdp_dt_bias"],
+                core.gdp_g_clamp_value,
+                m,
+                h,
+            )
 
         out = None if (contexts and not decodes) else projection.new_empty((rows, h, dv))
         if contexts:
             assert convolved is not None
-            assert log_decay is not None
             vc, kc, qc = convolved.split((m * h * dv, m * h * dk, h * dk), dim=-1)
             vc, kc, qc = vc.reshape(-1, m, h, dv), kc.reshape(-1, m, h, dk), qc.reshape(-1, h, dk)
             prefilled = None
@@ -312,8 +343,8 @@ def gdp_mixer(
                     qc,
                     kc,
                     vc,
-                    log_decay[:ctx_tokens],
-                    beta[:ctx_tokens],
+                    None if inline_ctx_db else log_decay[:ctx_tokens],
+                    None if inline_ctx_db else beta_proc[:ctx_tokens],
                     cache.temporal,
                     slots[:contexts],
                     resumed,
@@ -321,9 +352,19 @@ def gdp_mixer(
                     step.longest_context,
                     virt_bounds=step.virt_bounds,
                     out_buf=out[:ctx_tokens] if out is not None else None,
+                    raw_time=time[:ctx_tokens] if inline_ctx_db else None,
+                    raw_beta=beta[:ctx_tokens] if inline_ctx_db else None,
+                    a_log=layer["gdp_a_log"] if inline_ctx_db else None,
+                    dt_bias=layer["gdp_dt_bias"] if inline_ctx_db else None,
+                    g_clamp=core.gdp_g_clamp_value,
+                    chunk_indices=step.fla_chunk_indices,
                 )
             if prefilled is None:
-                ctx_args = (qc, kc, vc, log_decay[:ctx_tokens], beta[:ctx_tokens], cache.temporal)
+                if log_decay is None:
+                    log_decay, g_lin, beta_proc = fused_decay_beta(
+                        time, beta, layer["gdp_a_log"], layer["gdp_dt_bias"], core.gdp_g_clamp_value, m, h
+                    )
+                ctx_args = (qc, kc, vc, log_decay[:ctx_tokens], beta_proc[:ctx_tokens], cache.temporal)
                 if not core.batch_invariant and supports_ordered_prefill(*ctx_args):
                     prefilled = ordered_prefill(
                         *ctx_args, slots[:contexts].long(), resumed, step.long_bounds
@@ -348,8 +389,8 @@ def gdp_mixer(
                     qd,
                     kd,
                     vd,
-                    time,
-                    beta,
+                    time[ctx_tokens:],
+                    beta[ctx_tokens:],
                     layer["gdp_a_log"],
                     layer["gdp_dt_bias"],
                     core.gdp_g_clamp_value,
@@ -361,13 +402,17 @@ def gdp_mixer(
                     tokens_per_decode,
                 )
             elif not core.batch_invariant and qd.is_cuda:
-                g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp().contiguous()
+                if g_lin_d is not None:
+                    g_dec, b_dec = g_lin_d, beta_d
+                else:
+                    g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp().contiguous()
+                    b_dec = beta_proc[ctx_tokens:]
                 gdp_decode_strided(
                     qd,
                     kd,
                     vd,
                     g_dec,
-                    beta[ctx_tokens:],
+                    b_dec,
                     state,
                     slots[contexts:],
                     out[ctx_tokens:],
@@ -377,12 +422,13 @@ def gdp_mixer(
                 )
             else:
                 g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp().contiguous()
+                b_dec = beta_proc[ctx_tokens:] if beta_proc is not None else beta[ctx_tokens:]
                 gdp_decode(
                     qd.contiguous(),
                     kd.contiguous(),
                     vd.contiguous(),
                     g_dec.contiguous(),
-                    beta[ctx_tokens:].contiguous(),
+                    b_dec.contiguous(),
                     state,
                     slots[contexts:],
                     out[ctx_tokens:],

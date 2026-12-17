@@ -340,22 +340,6 @@ def wide_residual_norm_reads_fp8_sm90(
     if rows == 0 or H > 8192 or (H % 128) != 0:
         return None
     h_pad = triton.next_power_of_2(H)
-    if h_pad > H and rows >= 128:
-        from .gemm.mxfp8_sm90 import mxfp8_sm90_quant_1x128_colmajor
-
-        out_s, bf_list = wide_residual_norm_reads_sm90(
-            streams,
-            pending,
-            reads,
-            eps,
-            store_streams=store_streams,
-        )
-        bf_outs_fb: list[torch.Tensor | None] = []
-        fp8_outs_fb: list[tuple[torch.Tensor, torch.Tensor] | None] = []
-        for idx, y_bf in enumerate(bf_list):
-            bf_outs_fb.append(y_bf if write_bf16[idx] else None)
-            fp8_outs_fb.append(mxfp8_sm90_quant_1x128_colmajor(y_bf) if write_fp8[idx] else None)
-        return out_s, bf_outs_fb, fp8_outs_fb
     has_write = pending is not None
     broadcast = streams.stride(1) == 0
     dev = streams.device

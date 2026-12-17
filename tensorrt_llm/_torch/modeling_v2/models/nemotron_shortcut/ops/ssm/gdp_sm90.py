@@ -731,12 +731,71 @@ def _chunk_fwd_o_last_m_sm90_kernel(
     )
 
 
+@triton.jit
+def _chunk_cumsum_gb_raw_sm90_kernel(
+    time_ptr,
+    beta_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    g_cumsum_ptr,
+    b_out_ptr,
+    cu_seqlens_ptr,
+    chunk_indices_ptr,
+    time_stride,
+    beta_stride,
+    g_clamp,
+    H: tl.constexpr,
+    M: tl.constexpr,
+    H_PAD: tl.constexpr,
+    BT: tl.constexpr,
+):
+    """Single-launch fused decay/beta + monotonic chunk cumsum directly from raw time/beta projections."""
+    i_tg = tl.program_id(0)
+    i_n = tl.load(chunk_indices_ptr + i_tg * 2).to(tl.int32)
+    i_t = tl.load(chunk_indices_ptr + i_tg * 2 + 1).to(tl.int32)
+    bos = tl.load(cu_seqlens_ptr + i_n).to(tl.int64)
+    eos = tl.load(cu_seqlens_ptr + i_n + 1).to(tl.int64)
+    c0 = bos + i_t.to(tl.int64) * BT
+
+    vt = c0 + tl.arange(0, BT)
+    vt_mask = vt < eos
+    tok = vt // M
+    sub = vt % M
+    h = tl.arange(0, H_PAD)
+    h_mask = h < H
+    mask = vt_mask[:, None] & h_mask[None, :]
+
+    a = tl.exp(tl.load(a_log_ptr + h, mask=h_mask, other=0.0).to(tl.float32))
+    dt_b = tl.load(dt_bias_ptr + h, mask=h_mask, other=0.0).to(tl.float32)
+
+    is_first = (sub == 0) & vt_mask
+    tm = tl.load(
+        time_ptr + tok[:, None] * time_stride + h[None, :],
+        mask=is_first[:, None] & h_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    z = tm + dt_b[None, :]
+    sp = tl.where(z > 20.0, z, tl.log(1.0 + tl.exp(z)))
+    ld = tl.maximum(-a[None, :] * sp, -g_clamp)
+    g_val = tl.where(is_first[:, None] & h_mask[None, :], ld, 0.0)
+    g_cs = tl.cumsum(g_val, axis=0)
+    tl.store(g_cumsum_ptr + vt[:, None] * H + h[None, :], g_cs, mask=mask)
+
+    bv = tl.load(
+        beta_ptr + tok[:, None] * beta_stride + sub[:, None] * H + h[None, :],
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    bs = tl.div_rn(1.0, 1.0 + libdevice.exp(-bv)).to(tl.bfloat16).to(tl.float32)
+    tl.store(b_out_ptr + vt[:, None] * H + h[None, :], bs, mask=mask)
+
+
 def _run_fla_chunked_gdr_monotonic(
     ops,
     q_in: torch.Tensor,
     k_pack: torch.Tensor,
     v_pack: torch.Tensor,
-    g_pack: torch.Tensor,
+    g_pack: torch.Tensor | None,
     b_pack: torch.Tensor,
     scale: float,
     pool: torch.Tensor,
@@ -744,6 +803,9 @@ def _run_fla_chunked_gdr_monotonic(
     cu: torch.Tensor,
     out_buf: torch.Tensor,
     M: int,
+    *,
+    g_cumsum: torch.Tensor | None = None,
+    chunk_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     (
         prepare_chunk_indices,
@@ -754,22 +816,25 @@ def _run_fla_chunked_gdr_monotonic(
         _chunk_fwd_o,
     ) = ops
     bt = 64
-    h = g_pack.shape[-1]
+    h = b_pack.shape[-1]
     dk = k_pack.shape[-1]
     dv = v_pack.shape[-1]
     h_pad = triton.next_power_of_2(max(h, 16))
-    chunk_indices = prepare_chunk_indices(cu, bt)
-    g_cumsum = torch.empty_like(g_pack)
-    _monotonic_chunk_cumsum_sm90_kernel[(len(chunk_indices),)](
-        g_pack,
-        g_cumsum,
-        cu,
-        chunk_indices,
-        H=h,
-        H_PAD=h_pad,
-        BT=bt,
-        num_warps=1,
-    )
+    if chunk_indices is None:
+        chunk_indices = prepare_chunk_indices(cu, bt)
+    if g_cumsum is None:
+        assert g_pack is not None
+        g_cumsum = torch.empty_like(g_pack)
+        _monotonic_chunk_cumsum_sm90_kernel[(len(chunk_indices),)](
+            g_pack,
+            g_cumsum,
+            cu,
+            chunk_indices,
+            H=h,
+            H_PAD=h_pad,
+            BT=bt,
+            num_warps=1,
+        )
     a_mat = chunk_scaled_dot_kkt_fwd(
         k=k_pack,
         beta=b_pack,
@@ -985,12 +1050,34 @@ def warm_chunked_gdp_sm90(
         logger.warning(f"Nemotron Shortcut SM90 FLA chunked GDP prefill disabled: {err}")
 
 
+def can_chunked_gdp_prefill_sm90(
+    q_dtype: torch.dtype,
+    dk: int,
+    dv: int,
+    pool: torch.Tensor,
+    longest_context: int,
+) -> bool:
+    """Return True when SM90 FLA chunked GDP prefill is eligible for this step."""
+    if _FLA_STATE["disabled"] or longest_context < _CHUNKED_MIN_TOKENS:
+        return False
+    if _fla_chunk_ops() is None:
+        return False
+    return (
+        dk == 128
+        and dv == 64
+        and q_dtype == torch.bfloat16
+        and pool.stride(1) == dv * dk
+        and pool.stride(2) == dk
+        and pool.stride(3) == 1
+    )
+
+
 def chunked_gdp_prefill_sm90(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    log_decay: torch.Tensor,
-    beta: torch.Tensor,
+    log_decay: torch.Tensor | None,
+    beta: torch.Tensor | None,
     pool: torch.Tensor,
     slots: torch.Tensor,
     resumed: torch.Tensor,
@@ -998,6 +1085,13 @@ def chunked_gdp_prefill_sm90(
     longest_context: int,
     virt_bounds: torch.Tensor | None = None,
     out_buf: torch.Tensor | None = None,
+    *,
+    raw_time: torch.Tensor | None = None,
+    raw_beta: torch.Tensor | None = None,
+    a_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    g_clamp: float = 10.0,
+    chunk_indices: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Run Hopper SM90 Tensor-Core chunked GDP prefill via vendored FLA stages with monotonic cumsum."""
     if _FLA_STATE["disabled"]:
@@ -1022,7 +1116,6 @@ def chunked_gdp_prefill_sm90(
     VT = T * M
     k_pack = torch.empty((1, VT, H, DK), dtype=torch.bfloat16, device=dev)
     v_pack = torch.empty((1, VT, H, DV), dtype=torch.bfloat16, device=dev)
-    g_pack = torch.empty((1, VT, H), dtype=torch.float32, device=dev)
     b_pack = torch.empty((1, VT, H), dtype=torch.float32, device=dev)
 
     kv_bt = 8 if T >= 256 else 4
@@ -1041,24 +1134,60 @@ def chunked_gdp_prefill_sm90(
         BLOCK_T=kv_bt,
         num_warps=2,
     )
-    gb_bt = 32
-    _pack_gdp_gb_sm90_kernel[(triton.cdiv(T, gb_bt),)](
-        log_decay,
-        beta,
-        g_pack,
-        b_pack,
-        T,
-        log_decay.stride(0),
-        beta.stride(0),
-        H=H,
-        M=M,
-        BLOCK_T=gb_bt,
-        H_PAD=triton.next_power_of_2(max(H, 16)),
-        num_warps=4,
-    )
+
+    cu = virt_bounds if virt_bounds is not None else (long_bounds * M)
+    if chunk_indices is None:
+        chunk_indices = ops[0](cu, 64)
+
+    g_pack: torch.Tensor | None = None
+    g_cumsum: torch.Tensor | None = None
+    if (
+        raw_time is not None
+        and raw_beta is not None
+        and a_log is not None
+        and dt_bias is not None
+        and raw_time.stride(-1) == 1
+        and raw_beta.stride(-1) == 1
+    ):
+        g_cumsum = torch.empty((1, VT, H), dtype=torch.float32, device=dev)
+        _chunk_cumsum_gb_raw_sm90_kernel[(len(chunk_indices),)](
+            raw_time,
+            raw_beta,
+            a_log,
+            dt_bias,
+            g_cumsum,
+            b_pack,
+            cu,
+            chunk_indices,
+            raw_time.stride(0),
+            raw_beta.stride(0),
+            float(g_clamp),
+            H=H,
+            M=M,
+            H_PAD=triton.next_power_of_2(max(H, 16)),
+            BT=64,
+            num_warps=4,
+        )
+    else:
+        assert log_decay is not None and beta is not None
+        g_pack = torch.empty((1, VT, H), dtype=torch.float32, device=dev)
+        gb_bt = 32
+        _pack_gdp_gb_sm90_kernel[(triton.cdiv(T, gb_bt),)](
+            log_decay,
+            beta,
+            g_pack,
+            b_pack,
+            T,
+            log_decay.stride(0),
+            beta.stride(0),
+            H=H,
+            M=M,
+            BLOCK_T=gb_bt,
+            H_PAD=triton.next_power_of_2(max(H, 16)),
+            num_warps=4,
+        )
 
     _zero_fresh_states(pool, slots, resumed)
-    cu = virt_bounds if virt_bounds is not None else (long_bounds * M)
     dst = (
         out_buf
         if (out_buf is not None and out_buf.is_contiguous() and out_buf.dtype == q.dtype)
@@ -1066,7 +1195,20 @@ def chunked_gdp_prefill_sm90(
     )
     try:
         return _run_fla_chunked_gdr_monotonic(
-            ops, q, k_pack, v_pack, g_pack, b_pack, DK**-0.5, pool, slots, cu, dst, M
+            ops,
+            q,
+            k_pack,
+            v_pack,
+            g_pack,
+            b_pack,
+            DK**-0.5,
+            pool,
+            slots,
+            cu,
+            dst,
+            M,
+            g_cumsum=g_cumsum,
+            chunk_indices=chunk_indices,
         )
     except Exception as err:
         _FLA_STATE["disabled"] = True

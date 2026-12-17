@@ -248,6 +248,7 @@ def _masked_gather_sum_kernel(
     out_stride_t,
     TOPK: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    OUT_BF16: tl.constexpr = False,
 ):
     """Zero-atomic, zero-memset token-centric unpermute + sum across TOPK local experts."""
     tok = tl.program_id(0)
@@ -267,7 +268,8 @@ def _masked_gather_sum_kernel(
                 other=0.0,
             ).to(tl.float32)
             acc += val
-    tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, acc, mask=mask)
+    out_v = acc.to(tl.bfloat16) if OUT_BF16 else acc
+    tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, out_v, mask=mask)
 
 
 @triton.jit
@@ -411,6 +413,7 @@ def _masked_gather_sum_reset_kernel(
     TOPK: tl.constexpr,
     BLOCK_N: tl.constexpr,
     E_PAD: tl.constexpr,
+    OUT_BF16: tl.constexpr = False,
 ):
     """Token-centric unpermute + sum across TOPK local experts with inline masked_m zero-reset."""
     tok = tl.program_id(0)
@@ -434,7 +437,8 @@ def _masked_gather_sum_reset_kernel(
                 other=0.0,
             ).to(tl.float32)
             acc += val
-    tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, acc, mask=mask)
+    out_v = acc.to(tl.bfloat16) if OUT_BF16 else acc
+    tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, out_v, mask=mask)
 
 
 def _alloc_masked_entry(dev, E_loc, cap_m, latent, inter, cap_p, cap_t):
@@ -507,6 +511,7 @@ def deepgemm_moe_masked_sm90(
     num_experts: int | None = None,
     *,
     x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """100% CUDA-graph-safe masked DeepGEMM MoE (expert-centric v2 for DEP4/DEP8 E_loc<=64, v1 for E_loc>64)."""
     from tensorrt_llm import deep_gemm
@@ -516,7 +521,7 @@ def deepgemm_moe_masked_sm90(
     T, latent = ref.shape
     dev = ref.device
     if T == 0:
-        return torch.empty((0, latent), dtype=torch.float32, device=dev)
+        return torch.empty((0, latent), dtype=out_dtype, device=dev)
     topk = expert_ids.shape[1]
     n_pairs = T * topk
     E_loc, inter, _ = up_w_128.shape
@@ -612,7 +617,8 @@ def deepgemm_moe_masked_sm90(
         deep_gemm.m_grouped_fp8_gemm_nt_masked(
             (a2, sa2), (dn_w_128, dn_s_128), y2, masked_m, exp_m, disable_ue8m0_cast=True
         )
-        out = torch.empty((T, latent), dtype=torch.float32, device=dev)
+        out_bf16 = out_dtype == torch.bfloat16
+        out = torch.empty((T, latent), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=dev)
         _masked_gather_sum_reset_kernel[(T, triton.cdiv(latent, 256))](
             y2,
             pair_e,
@@ -628,6 +634,7 @@ def deepgemm_moe_masked_sm90(
             TOPK=topk,
             BLOCK_N=256,
             E_PAD=triton.next_power_of_2(max(E_loc, 16)),
+            OUT_BF16=out_bf16,
             num_warps=4,
         )
         return out
@@ -661,10 +668,11 @@ def deepgemm_moe_masked_sm90(
         (a2, sa2), (dn_w_128, dn_s_128), y2, masked_m, exp_m, disable_ue8m0_cast=True
     )
 
-    out = torch.empty((T, latent), dtype=torch.float32, device=dev)
+    out_bf16 = out_dtype == torch.bfloat16
+    out = torch.empty((T, latent), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=dev)
     _masked_gather_sum_kernel[(T, triton.cdiv(latent, 256))](
         y2, pair_e, pair_slot, out, T, latent, y2.stride(0), y2.stride(1), out.stride(0),
-        TOPK=topk, BLOCK_N=256, num_warps=4,
+        TOPK=topk, BLOCK_N=256, OUT_BF16=out_bf16, num_warps=4,
     )
     return out
 
@@ -807,7 +815,7 @@ def _contig_act_quant_linear_1x128_kernel(
 @triton.jit
 def _contig_gather_sum_kernel(
     y_ptr, pair_dst_ptr, out_ptr, T, N, y_stride_m, out_stride_t,
-    TOPK: tl.constexpr, BLOCK_N: tl.constexpr,
+    TOPK: tl.constexpr, BLOCK_N: tl.constexpr, OUT_BF16: tl.constexpr = False,
 ):
     """Zero-atomic, zero-memset token-centric gather + sum across TOPK routed experts."""
     tok = tl.program_id(0)
@@ -822,7 +830,8 @@ def _contig_gather_sum_kernel(
         if dst >= 0:
             val = tl.load(y_ptr + dst.to(tl.int64) * y_stride_m + n_offs, mask=mask, other=0.0).to(tl.float32)
             acc += val
-    tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, acc, mask=mask)
+    out_v = acc.to(tl.bfloat16) if OUT_BF16 else acc
+    tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, out_v, mask=mask)
 
 
 def _supports_contig_neg1(dev: torch.device) -> bool:
@@ -870,6 +879,7 @@ def _deepgemm_moe_contiguous_chunk(
     clamp: float,
     *,
     x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     from tensorrt_llm import deep_gemm
 
@@ -917,7 +927,7 @@ def _deepgemm_moe_contiguous_chunk(
     else:
         M_alloc = int(total_pad.item())
         if M_alloc == 0:
-            return torch.zeros((T, latent), dtype=torch.float32, device=dev)
+            return torch.zeros((T, latent), dtype=out_dtype, device=dev)
         m_ind = torch.empty((M_alloc,), dtype=torch.int32, device=dev)
         slot_tok = torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)
         slot_score = torch.zeros((M_alloc,), dtype=torch.float32, device=dev)
@@ -972,12 +982,13 @@ def _deepgemm_moe_contiguous_chunk(
     )
     del a2, sa2_cm, m_ind
 
-    # 3. Zero-atomic, zero-memset token-centric gather + sum
-    out = torch.empty((T, latent), dtype=torch.float32, device=dev)
+    # 3. Zero-atomic, zero-memset token-centric gather + sum (direct BF16 avoids extra cast + HBM round-trip)
+    out_bf16 = out_dtype == torch.bfloat16
+    out = torch.empty((T, latent), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=dev)
     bn_g = 512 if latent % 512 == 0 else 256
     _contig_gather_sum_kernel[(T, triton.cdiv(latent, bn_g))](
         y2, pair_dst, out, T, latent, y2.stride(0), out.stride(0),
-        TOPK=topk, BLOCK_N=bn_g, num_warps=4,
+        TOPK=topk, BLOCK_N=bn_g, OUT_BF16=out_bf16, num_warps=4,
     )
     return out
 
@@ -994,6 +1005,7 @@ def deepgemm_moe_contiguous_sm90(
     clamp: float,
     *,
     x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Zero-argsort contiguous DeepGEMM MoE for prefill; sub-chunks large T to bound peak HBM."""
     from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
@@ -1017,9 +1029,19 @@ def deepgemm_moe_contiguous_sm90(
         chunk = 16384
     if T <= chunk:
         return _deepgemm_moe_contiguous_chunk(
-            x, expert_ids, scores, up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp, x_fp8=x_fp8
+            x,
+            expert_ids,
+            scores,
+            up_w_128,
+            up_s_128,
+            dn_w_128,
+            dn_s_128,
+            ep_rank,
+            clamp,
+            x_fp8=x_fp8,
+            out_dtype=out_dtype,
         )
-    out = torch.empty((T, latent), dtype=torch.float32, device=ref.device)
+    out = torch.empty((T, latent), dtype=out_dtype, device=ref.device)
     for t0 in range(0, T, chunk):
         t1 = min(t0 + chunk, T)
         chunk_fp8 = (x_fp8[0][t0:t1], x_fp8[1][:, t0:t1]) if x_fp8 is not None else None
@@ -1034,5 +1056,220 @@ def deepgemm_moe_contiguous_sm90(
             ep_rank,
             clamp,
             x_fp8=chunk_fp8,
+            out_dtype=out_dtype,
         )
     return out
+
+
+# ---------------------------------------------------------------------------
+# 3. Single-collective FP8-wire packed NCCL AllGather for DEP4/DEP8 prefill/BCG
+# ---------------------------------------------------------------------------
+@triton.jit
+def _pack_routed_ag_fp8_kernel(
+    x_ptr,
+    ids_ptr,
+    w_ptr,
+    packed_fp8_ptr,
+    packed_f32_ptr,
+    packed_i32_ptr,
+    packed_w_ptr,
+    T,
+    x_stride_t,
+    ids_stride_t,
+    w_stride_t,
+    row_bytes: tl.constexpr,
+    off_sx_f32: tl.constexpr,
+    off_ids_i32: tl.constexpr,
+    off_w_elem: tl.constexpr,
+    w_stride_row: tl.constexpr,
+    TOPK: tl.constexpr,
+    TOPK_PAD: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """Quantize local latent rows to 1x128 FP8 and pack (xq, sx, ids, weights) into 16B-aligned rows."""
+    t0 = tl.program_id(0) * BLOCK_T
+    kb = tl.program_id(1)
+    t_offs = t0 + tl.arange(0, BLOCK_T)
+    t_mask = t_offs < T
+    t64 = t_offs.to(tl.int64)
+    k_offs = kb * 128 + tl.arange(0, 128)
+    x = tl.load(
+        x_ptr + t64[:, None] * x_stride_t + k_offs[None, :],
+        mask=t_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-12)
+    sc = amax * (1.0 / 448.0)
+    q = (x * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv)
+    tl.store(
+        packed_fp8_ptr + t64[:, None] * row_bytes + k_offs[None, :],
+        q,
+        mask=t_mask[:, None],
+    )
+    tl.store(
+        packed_f32_ptr + t64 * (row_bytes // 4) + (off_sx_f32 + kb),
+        sc,
+        mask=t_mask,
+    )
+    if kb == 0:
+        tk = tl.arange(0, TOPK_PAD)
+        tk_m = t_mask[:, None] & (tk[None, :] < TOPK)
+        ids = tl.load(ids_ptr + t64[:, None] * ids_stride_t + tk[None, :], mask=tk_m, other=0)
+        tl.store(
+            packed_i32_ptr + t64[:, None] * (row_bytes // 4) + (off_ids_i32 + tk[None, :]),
+            ids,
+            mask=tk_m,
+        )
+        wv = tl.load(w_ptr + t64[:, None] * w_stride_t + tk[None, :], mask=tk_m, other=0)
+        tl.store(
+            packed_w_ptr + t64[:, None] * w_stride_row + (off_w_elem + tk[None, :]),
+            wv,
+            mask=tk_m,
+        )
+
+
+@triton.jit
+def _unpack_routed_ag_meta_kernel(
+    packed_f32_ptr,
+    packed_i32_ptr,
+    packed_w_ptr,
+    sx_cm_ptr,
+    ids_out_ptr,
+    w_out_ptr,
+    T,
+    row_bytes: tl.constexpr,
+    off_sx_f32: tl.constexpr,
+    off_ids_i32: tl.constexpr,
+    off_w_elem: tl.constexpr,
+    w_stride_row: tl.constexpr,
+    N_KB: tl.constexpr,
+    N_KB_PAD: tl.constexpr,
+    TOPK: tl.constexpr,
+    TOPK_PAD: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """Unpack column-major sx, ids, and weights from gathered 16B-aligned rows (xq stays zero-copy)."""
+    t0 = tl.program_id(0) * BLOCK_T
+    t_offs = t0 + tl.arange(0, BLOCK_T)
+    t_mask = t_offs < T
+    t64 = t_offs.to(tl.int64)
+
+    kb = tl.arange(0, N_KB_PAD)
+    kb_m = t_mask[:, None] & (kb[None, :] < N_KB)
+    sc = tl.load(
+        packed_f32_ptr + t64[:, None] * (row_bytes // 4) + (off_sx_f32 + kb[None, :]),
+        mask=kb_m,
+        other=0.0,
+    )
+    tl.store(sx_cm_ptr + kb[None, :].to(tl.int64) * T + t64[:, None], sc, mask=kb_m)
+
+    tk = tl.arange(0, TOPK_PAD)
+    tk_m = t_mask[:, None] & (tk[None, :] < TOPK)
+    ids = tl.load(
+        packed_i32_ptr + t64[:, None] * (row_bytes // 4) + (off_ids_i32 + tk[None, :]),
+        mask=tk_m,
+        other=0,
+    )
+    tl.store(ids_out_ptr + t64[:, None] * TOPK + tk[None, :], ids, mask=tk_m)
+
+    wv = tl.load(
+        packed_w_ptr + t64[:, None] * w_stride_row + (off_w_elem + tk[None, :]),
+        mask=tk_m,
+        other=0,
+    )
+    tl.store(w_out_ptr + t64[:, None] * TOPK + tk[None, :], wv, mask=tk_m)
+
+
+def _routed_ag_layout(K: int, topk: int, w_dtype: torch.dtype) -> tuple[int, int, int, int, int]:
+    w_eb = 2 if w_dtype == torch.bfloat16 else 4
+    n_kb = K // 128
+    off_sx = K
+    off_ids = off_sx + n_kb * 4
+    off_w = off_ids + topk * 4
+    row_bytes = ((off_w + topk * w_eb + 15) // 16) * 16
+    return row_bytes, off_sx // 4, off_ids // 4, off_w // w_eb, row_bytes // w_eb
+
+
+def pack_routed_ag_fp8_sm90(
+    latent: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+) -> torch.Tensor:
+    """Quantize local latent [T, K] to 1x128 FP8 and pack with (ids, weights) into [T, row_bytes] uint8."""
+    T, K = latent.shape
+    topk = ids.shape[1]
+    row_bytes, off_sx_f32, off_ids_i32, off_w_elem, w_stride_row = _routed_ag_layout(
+        K, topk, weights.dtype
+    )
+    packed = torch.empty((T, row_bytes), dtype=torch.uint8, device=latent.device)
+    if T == 0:
+        return packed
+    bt = 8 if T >= 64 else 4
+    _pack_routed_ag_fp8_kernel[(triton.cdiv(T, bt), K // 128)](
+        latent,
+        ids,
+        weights,
+        packed.view(torch.float8_e4m3fn),
+        packed.view(torch.float32),
+        packed.view(torch.int32),
+        packed.view(weights.dtype),
+        T,
+        latent.stride(0),
+        ids.stride(0),
+        weights.stride(0),
+        row_bytes=row_bytes,
+        off_sx_f32=off_sx_f32,
+        off_ids_i32=off_ids_i32,
+        off_w_elem=off_w_elem,
+        w_stride_row=w_stride_row,
+        TOPK=topk,
+        TOPK_PAD=triton.next_power_of_2(max(topk, 1)),
+        BLOCK_T=bt,
+        num_warps=4,
+    )
+    return packed
+
+
+def unpack_routed_ag_fp8_sm90(
+    packed_ag: torch.Tensor,
+    K: int,
+    topk: int,
+    w_dtype: torch.dtype,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
+    """Zero-copy xq view + coalesced meta unpack from gathered [T_ag, row_bytes] uint8 buffer."""
+    if not packed_ag.is_contiguous():
+        packed_ag = packed_ag.contiguous()
+    T_ag = packed_ag.shape[0]
+    dev = packed_ag.device
+    n_kb = K // 128
+    row_bytes, off_sx_f32, off_ids_i32, off_w_elem, w_stride_row = _routed_ag_layout(
+        K, topk, w_dtype
+    )
+    xq_ag = packed_ag[:, :K].view(torch.float8_e4m3fn)
+    sx_cm = torch.empty((n_kb, T_ag), dtype=torch.float32, device=dev)
+    ids_ag = torch.empty((T_ag, topk), dtype=torch.int32, device=dev)
+    w_ag = torch.empty((T_ag, topk), dtype=w_dtype, device=dev)
+    if T_ag == 0:
+        return (xq_ag, sx_cm), ids_ag, w_ag
+    bt = 32 if T_ag >= 128 else 8
+    _unpack_routed_ag_meta_kernel[(triton.cdiv(T_ag, bt),)](
+        packed_ag.view(torch.float32),
+        packed_ag.view(torch.int32),
+        packed_ag.view(w_dtype),
+        sx_cm,
+        ids_ag,
+        w_ag,
+        T_ag,
+        row_bytes=row_bytes,
+        off_sx_f32=off_sx_f32,
+        off_ids_i32=off_ids_i32,
+        off_w_elem=off_w_elem,
+        w_stride_row=w_stride_row,
+        N_KB=n_kb,
+        N_KB_PAD=triton.next_power_of_2(max(n_kb, 1)),
+        TOPK=topk,
+        TOPK_PAD=triton.next_power_of_2(max(topk, 1)),
+        BLOCK_T=bt,
+        num_warps=4,
+    )
+    return (xq_ag, sx_cm), ids_ag, w_ag

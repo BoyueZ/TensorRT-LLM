@@ -41,6 +41,10 @@ from .indexer import IndexPlan, IndexState
 from .lora import ShortcutLoraOwner
 from .moe import clamped_relu2, grouped_experts, routing_weights
 from .ops.clamped_relu2_triton import fused_clamped_relu2, fused_clamped_relu2_fp8_sm90
+from .ops.gemm.mxfp8_deepgemm_moe_sm90 import (
+    pack_routed_ag_fp8_sm90,
+    unpack_routed_ag_fp8_sm90,
+)
 from .ops.moe.dep_lamport_sm90 import (
     build_dep_lamport_sm90,
     build_dep_lmhead_lamport_sm90,
@@ -78,6 +82,7 @@ _USE_BREAKABLE_PREFILL = os.environ.get("TLLM_SHORTCUT_BREAKABLE_PREFILL", "1") 
 _USE_BCG_MOE_OVERLAP = os.environ.get("TLLM_SHORTCUT_BCG_MOE_OVERLAP", "1") != "0"
 _USE_SM90_PREQUANT_FP8 = os.environ.get("TLLM_SHORTCUT_SM90_PREQUANT_FP8", "1") != "0"
 _USE_SM90_COMM_FP8 = os.environ.get("TLLM_SHORTCUT_SM90_COMM_FP8", "1") != "0"
+_USE_SM90_NCCL_FP8_AG = os.environ.get("TLLM_SHORTCUT_SM90_NCCL_FP8_AG", "1") != "0"
 from .ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
     qsa_paged_kv_store_nvfp4_sm90,
@@ -1192,6 +1197,106 @@ class ShortcutDecoder(DecoderModel):
             return _apply_prequant_fp8(normed, p["fc2_latent"])
         return self.mm(normed, p["fc2_latent"])
 
+    def _moe_routed_dep_nccl_ag(
+        self,
+        p: Mapping[str, Any],
+        routed_in: torch.Tensor,
+        sizes: Sequence[int] | None = None,
+        *,
+        routed_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[Any, ...]:
+        """Async NCCL AllGather prologue for DEP routed branch (1-call FP8-wire packed when eligible)."""
+        latent, ids, weights = self._route_and_latent(p, routed_in, routed_fp8=routed_fp8)
+        if (
+            _USE_SM90_NCCL_FP8_AG
+            and not self.batch_invariant
+            and bool(getattr(p["expert_op"], "_accepts_x_fp8", False))
+            and latent.dtype == torch.bfloat16
+            and (latent.shape[1] % 128) == 0
+            and ids.dtype == torch.int32
+            and weights.dtype in (torch.bfloat16, torch.float32)
+        ):
+            packed = pack_routed_ag_fp8_sm90(latent, ids, weights)
+            packed_ag = allgather(packed, sizes, self.tp_group, self.process_group)
+            return ("fp8_packed", packed_ag, latent.shape[1], ids.shape[1], weights.dtype)
+        return (
+            "raw",
+            allgather(latent, sizes, self.tp_group, self.process_group),
+            allgather(ids, sizes, self.tp_group, self.process_group),
+            allgather(weights, sizes, self.tp_group, self.process_group),
+        )
+
+    def _moe_routed_dep_nccl_tail(
+        self,
+        p: Mapping[str, Any],
+        ag_state: tuple[Any, ...],
+        sizes: Sequence[int] | None = None,
+    ) -> torch.Tensor:
+        """EP routed MoE + direct BF16 wire ReduceScatter + fused RMSNorm+FP8 fc2_latent epilogue."""
+        use_bf16_out = (not self.batch_invariant) and bool(
+            getattr(p["expert_op"], "_accepts_out_dtype", False)
+        )
+        if ag_state[0] == "fp8_packed":
+            _, packed_ag, K, topk, w_dtype = ag_state
+            x_fp8, ids, weights = unpack_routed_ag_fp8_sm90(packed_ag, K, topk, w_dtype)
+            with eplb_call(p.get("placement"), ids) as (slot_ids, _):
+                mixed = (
+                    p["expert_op"](
+                        None,
+                        slot_ids,
+                        weights,
+                        p["experts_up"],
+                        p["experts_down"],
+                        self.moe_ep_rank,
+                        self.clamp,
+                        x_fp8=x_fp8,
+                        out_dtype=torch.bfloat16,
+                    )
+                    if use_bf16_out
+                    else p["expert_op"](
+                        None,
+                        slot_ids,
+                        weights,
+                        p["experts_up"],
+                        p["experts_down"],
+                        self.moe_ep_rank,
+                        self.clamp,
+                        x_fp8=x_fp8,
+                    )
+                )
+        else:
+            _, latent, ids, weights = ag_state
+            with eplb_call(p.get("placement"), ids) as (slot_ids, _):
+                mixed = (
+                    p["expert_op"](
+                        latent,
+                        slot_ids,
+                        weights,
+                        p["experts_up"],
+                        p["experts_down"],
+                        self.moe_ep_rank,
+                        self.clamp,
+                        out_dtype=torch.bfloat16,
+                    )
+                    if use_bf16_out
+                    else p["expert_op"](
+                        latent,
+                        slot_ids,
+                        weights,
+                        p["experts_up"],
+                        p["experts_down"],
+                        self.moe_ep_rank,
+                        self.clamp,
+                    )
+                )
+        rs_in = (
+            mixed.to(torch.bfloat16)
+            if (not self.batch_invariant and mixed.dtype == torch.float32)
+            else mixed
+        )
+        mixed = reducescatter(rs_in, sizes, self.tp_group, self.process_group)
+        return self._norm_mm_fp8(mixed, p["fc2_norm"], p["fc2_latent"])
+
     def _moe_routed_dep_nccl(
         self,
         p: Mapping[str, Any],
@@ -1201,23 +1306,8 @@ class ShortcutDecoder(DecoderModel):
         routed_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """DEP routed branch via NCCL AG/RS (BF16 RS wire) for overlap above Lamport max_rows."""
-        latent, ids, weights = self._route_and_latent(p, routed_in, routed_fp8=routed_fp8)
-        latent, ids, weights = [
-            allgather(x, sizes, self.tp_group, self.process_group) for x in (latent, ids, weights)
-        ]
-        with eplb_call(p.get("placement"), ids) as (slot_ids, _):
-            mixed = p["expert_op"](
-                latent,
-                slot_ids,
-                weights,
-                p["experts_up"],
-                p["experts_down"],
-                self.moe_ep_rank,
-                self.clamp,
-            )
-        rs_in = mixed.to(torch.bfloat16) if (not self.batch_invariant and mixed.dtype == torch.float32) else mixed
-        mixed = reducescatter(rs_in, sizes, self.tp_group, self.process_group)
-        return self._norm_mm_fp8(mixed, p["fc2_norm"], p["fc2_latent"])
+        ag_state = self._moe_routed_dep_nccl_ag(p, routed_in, sizes=sizes, routed_fp8=routed_fp8)
+        return self._moe_routed_dep_nccl_tail(p, ag_state, sizes=sizes)
 
     def _moe_routed_tp_local(
         self,
@@ -1260,12 +1350,12 @@ class ShortcutDecoder(DecoderModel):
             return routed + self._mlp(
                 shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
             )
-        latent, ids, weights = self._route_and_latent(p, routed_in, routed_fp8=routed_fp8)
         if self.attn_dp:
-            latent, ids, weights = [
-                allgather(x, sizes, self.tp_group, self.process_group)
-                for x in (latent, ids, weights)
-            ]
+            routed = self._moe_routed_dep_nccl(p, routed_in, sizes=sizes, routed_fp8=routed_fp8)
+            return routed + self._mlp(
+                shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
+            )
+        latent, ids, weights = self._route_and_latent(p, routed_in, routed_fp8=routed_fp8)
         with eplb_call(p.get("placement"), ids) as (slot_ids, _):
             mixed = p["expert_op"](
                 latent,
@@ -1276,12 +1366,7 @@ class ShortcutDecoder(DecoderModel):
                 self.moe_ep_rank,
                 self.clamp,
             )
-        if self.attn_dp:
-            rs_in = mixed.to(torch.bfloat16) if (not self.batch_invariant and mixed.dtype == torch.float32) else mixed
-            mixed = reducescatter(rs_in, sizes, self.tp_group, self.process_group)
-            routed = self._norm_mm_fp8(mixed, p["fc2_norm"], p["fc2_latent"])
-        else:
-            routed = self._tp_ar_norm_mm(mixed, p["fc2_norm"], p["fc2_latent"], tp_reduce)
+        routed = self._tp_ar_norm_mm(mixed, p["fc2_norm"], p["fc2_latent"], tp_reduce)
         return routed + self._mlp(
             shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
         )
@@ -1836,21 +1921,24 @@ class _DecoderTarget:
                         if routed_fp8 is not None:
                             routed_fp8[0].record_stream(moe_stream)
                             routed_fp8[1].record_stream(moe_stream)
-                    with torch.cuda.stream(moe_stream):
-                        routed = (
-                            core._moe_routed_dep_lamport(
+                    ag_state = None
+                    if dep_lam_ok:
+                        with torch.cuda.stream(moe_stream):
+                            routed = core._moe_routed_dep_lamport(
                                 p,
                                 routed_in,
                                 sizes=prepared.dp_sizes,
                                 overlapped=True,
                                 routed_fp8=routed_fp8,
                             )
-                            if dep_lam_ok
-                            else core._moe_routed_dep_nccl(
+                            join_evs[li].record(moe_stream)
+                    else:
+                        # Launch async NCCL AG first (zero host sync), enqueue main_stream mixer+shared
+                        # so GPU executes both streams concurrently even while eager MoE queries total_pad.
+                        with torch.cuda.stream(moe_stream):
+                            ag_state = core._moe_routed_dep_nccl_ag(
                                 p, routed_in, sizes=prepared.dp_sizes, routed_fp8=routed_fp8
                             )
-                        )
-                        join_evs[li].record(moe_stream)
                     if kind == _ATTN_MOE:
                         u = core.attention(
                             core._kv_layer[i],
@@ -1876,8 +1964,15 @@ class _DecoderTarget:
                     shared = core._mlp(
                         shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
                     )
+                    if ag_state is not None:
+                        with torch.cuda.stream(moe_stream):
+                            routed = core._moe_routed_dep_nccl_tail(
+                                p, ag_state, sizes=prepared.dp_sizes
+                            )
+                            join_evs[li].record(moe_stream)
                     main_stream.wait_event(join_evs[li])
-                    routed.record_stream(main_stream)
+                    if not torch.cuda.is_current_stream_capturing():
+                        routed.record_stream(main_stream)
                     u = routed + shared
                     pending = (u, p["moe_write"], p["moe_retain"])
                 elif tp_ovl:

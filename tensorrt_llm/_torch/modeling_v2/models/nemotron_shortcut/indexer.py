@@ -33,7 +33,13 @@ from .ops.attention.index_key_store import index_key_store
 from .ops.attention.index_pool_rows import index_pool_rows
 from .ops.attention.index_scores import index_scores
 from .ops.attention.index_topk_rows import _zero_row_starts, index_topk_rows
-from .ops.attention.index_union_sm90 import index_union_sm90, mtp_union_hash_sm90, mtp_union_smem_sm90
+from .ops.attention.index_union_sm90 import (
+    can_prefill_union_hash_sm90,
+    index_union_sm90,
+    mtp_union_hash_sm90,
+    mtp_union_smem_sm90,
+    prefill_union_hash_sm90,
+)
 from .ops.attention.qsa_sparse_gqa_sm90 import qsa_sparse_gqa_bf16_sm90
 from .ops.attention.union_sparse_attention_sm90 import (
     sm90_union_bq,
@@ -407,16 +413,26 @@ class IndexPlan:
             self._step_logits = torch.empty(
                 max_pass_rows, aligned_w, dtype=torch.float32, device=q.device
             )
+        allow_hash = can_prefill_union_hash_sm90(bq, self.topk)
+        bitmap_passes = [w for w in self.passes if not (allow_hash and w.width > 98304)]
+        if bitmap_passes:
+            bm_rows = max(w.end - w.start for w in bitmap_passes)
+            bm_tiles = max(w.attn_starts.numel() for w in bitmap_passes)
+            bm_words = triton.cdiv(max(w.width for w in bitmap_passes), 32)
+            if self._step_bits is None or self._step_bits.shape[0] < bm_rows or self._step_bits.shape[1] < bm_words:
+                self._step_bits = torch.empty(bm_rows, bm_words, dtype=torch.int32, device=q.device)
+            if self._step_scratch is None or self._step_scratch.shape[0] < bm_tiles or self._step_scratch.shape[1] < 2 * bm_words:
+                self._step_scratch = torch.empty(bm_tiles, 2 * bm_words, dtype=torch.int32, device=q.device)
         max_words = triton.cdiv(max_pass_width, 32)
-        if self._step_bits is None or self._step_bits.shape[0] < max_pass_rows or self._step_bits.shape[1] < max_words:
-            self._step_bits = torch.empty(max_pass_rows, max_words, dtype=torch.int32, device=q.device)
-        if self._step_scratch is None or self._step_scratch.shape[0] < max_pass_tiles or self._step_scratch.shape[1] < 2 * max_words:
-            self._step_scratch = torch.empty(max_pass_tiles, 2 * max_words, dtype=torch.int32, device=q.device)
         union_cap = min(max_words * 32, bq * self.topk)
         if self._step_union is None or self._step_union.shape[0] < max_pass_tiles or self._step_union.shape[1] < union_cap:
             self._step_union = torch.empty(max_pass_tiles, union_cap, dtype=torch.int32, device=q.device)
-        if getattr(self, "_step_union_mask", None) is None or self._step_union_mask.shape[0] < max_pass_tiles or self._step_union_mask.shape[1] < union_cap:
-            self._step_union_mask = torch.empty(max_pass_tiles, union_cap, dtype=torch.int32, device=q.device)
+        if bitmap_passes:
+            if getattr(self, "_step_union_mask", None) is None or self._step_union_mask.shape[0] < max_pass_tiles or self._step_union_mask.shape[1] < union_cap:
+                self._step_union_mask = torch.empty(max_pass_tiles, union_cap, dtype=torch.int32, device=q.device)
+        if allow_hash and any(w.width > 98304 for w in self.passes):
+            if getattr(self, "_step_union_mask_u8", None) is None or self._step_union_mask_u8.shape[0] < max_pass_tiles or self._step_union_mask_u8.shape[1] < union_cap:
+                self._step_union_mask_u8 = torch.empty(max_pass_tiles, union_cap, dtype=torch.uint8, device=q.device)
         if self._step_union_count is None or self._step_union_count.shape[0] < max_pass_tiles:
             self._step_union_count = torch.empty(max_pass_tiles, dtype=torch.int32, device=q.device)
 
@@ -455,25 +471,38 @@ class IndexPlan:
                     work.block_m,
                 )
             index_topk_rows(logits, self.lengths[rows], indices[rows], sort=False)
-            bits = self._step_bits[:nr, :words]
-            scratch = self._step_scratch[:nt, : 2 * words]
             ucap = min(words * 32, bq * self.topk)
             union = self._step_union[:nt, :ucap]
-            umask = self._step_union_mask[:nt, :ucap]
             ucount = self._step_union_count[:nt]
-            index_union_sm90(
-                indices[rows],
-                self.lengths[rows],
-                work.attn_starts,
-                work.attn_sizes,
-                bits,
-                scratch,
-                union,
-                ucount,
-                union_mask=umask,
-                expand=(work.width <= 8192),
-                row_programs=bq if bq >= 8 else 0,
-            )
+            if allow_hash and work.width > 98304:
+                umask = self._step_union_mask_u8[:nt, :ucap]
+                prefill_union_hash_sm90(
+                    indices[rows],
+                    self.lengths[rows],
+                    work.attn_starts,
+                    work.attn_sizes,
+                    union,
+                    umask,
+                    ucount,
+                    bq,
+                )
+            else:
+                bits = self._step_bits[:nr, :words]
+                scratch = self._step_scratch[:nt, : 2 * words]
+                umask = self._step_union_mask[:nt, :ucap]
+                index_union_sm90(
+                    indices[rows],
+                    self.lengths[rows],
+                    work.attn_starts,
+                    work.attn_sizes,
+                    bits,
+                    scratch,
+                    union,
+                    ucount,
+                    union_mask=umask,
+                    expand=(work.width <= 8192),
+                    row_programs=bq if bq >= 8 else 0,
+                )
             union_sparse_attention_bf16_sm90(
                 q[rows],
                 k_cache,
