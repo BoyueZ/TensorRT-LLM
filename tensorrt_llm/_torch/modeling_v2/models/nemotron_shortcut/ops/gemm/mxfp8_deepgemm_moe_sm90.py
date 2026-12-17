@@ -438,6 +438,10 @@ def _masked_gather_sum_reset_kernel(
 
 
 def _alloc_masked_entry(dev, E_loc, cap_m, latent, inter, cap_p, cap_t):
+    d_max = max(latent, inter)
+    # Strict sequential liveness: a1 -> h1 -> a2 -> y2 (a1/a2 and h1/y2 never overlap).
+    a_pool = torch.empty((E_loc * cap_m * d_max,), dtype=torch.float8_e4m3fn, device=dev)
+    h_pool = torch.empty((E_loc * cap_m * d_max,), dtype=torch.bfloat16, device=dev)
     return dict(
         cap_m=cap_m,
         cap_p=cap_p,
@@ -449,12 +453,12 @@ def _alloc_masked_entry(dev, E_loc, cap_m, latent, inter, cap_p, cap_t):
         slot_score=torch.empty((E_loc * cap_m,), dtype=torch.float32, device=dev),
         xq_flat=torch.empty((cap_t * latent,), dtype=torch.float8_e4m3fn, device=dev),
         sx_flat=torch.empty(((latent // 128) * cap_t,), dtype=torch.float32, device=dev),
-        a1_flat=torch.empty((E_loc * cap_m * latent,), dtype=torch.float8_e4m3fn, device=dev),
+        a1_flat=a_pool,
         sa1_flat=torch.empty((E_loc * (latent // 128) * cap_m,), dtype=torch.float32, device=dev),
-        h1_flat=torch.empty((E_loc * cap_m * inter,), dtype=torch.bfloat16, device=dev),
-        a2_flat=torch.empty((E_loc * cap_m * inter,), dtype=torch.float8_e4m3fn, device=dev),
+        h1_flat=h_pool,
+        a2_flat=a_pool,
         sa2_flat=torch.empty((E_loc * (inter // 128) * cap_m,), dtype=torch.float32, device=dev),
-        y2_flat=torch.empty((E_loc * cap_m * latent,), dtype=torch.bfloat16, device=dev),
+        y2_flat=h_pool,
     )
 
 
@@ -521,8 +525,9 @@ def deepgemm_moe_masked_sm90(
 
     exp_m = max(1, (n_pairs + E_tot - 1) // E_tot)
     # Top-k experts per token are distinct, so no local expert can ever receive more than T tokens.
-    # Sizing max_m = align64(T) for T <= 512 makes slot overflow and adjacent-expert corruption impossible.
-    max_m = max(64, ((min(T, 512) + 63) // 64) * 64)
+    # Sizing max_m = align64(T) up to 1024 (E_loc<=64) / 512 (E_loc>64) guarantees zero overflow.
+    max_t_cap = 1024 if E_loc <= 64 else 512
+    max_m = max(64, ((min(T, max_t_cap) + 63) // 64) * 64)
     b = _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T)
     masked_m = b["masked_m"]
     pair_e, pair_slot = b["pair_e"], b["pair_slot"]
@@ -702,8 +707,8 @@ def _contig_fill_mind_kernel(counts_ptr, offsets_ptr, m_ind_ptr, num_local):
 
 @triton.jit
 def _contig_scatter_slots_kernel(
-    expert_ids_ptr, scores_ptr, offsets_ptr, cursor_ptr, pair_dst_ptr, slot_score_ptr,
-    n_pairs, ep_start, num_local, BLOCK: tl.constexpr,
+    expert_ids_ptr, scores_ptr, offsets_ptr, cursor_ptr, pair_dst_ptr, slot_tok_ptr, slot_score_ptr,
+    n_pairs, ep_start, num_local, TOPK: tl.constexpr, BLOCK: tl.constexpr,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_pairs
@@ -713,35 +718,47 @@ def _contig_scatter_slots_kernel(
     local_pos = tl.atomic_add(cursor_ptr + e_safe, 1, mask=valid)
     base = tl.load(offsets_ptr + e_safe, mask=valid, other=0)
     dst = base + local_pos
+    dst_safe = tl.where(valid, dst, 0)
     tl.store(pair_dst_ptr + offs, tl.where(valid, dst, -1), mask=mask)
+    tl.store(slot_tok_ptr + dst_safe, offs // TOPK, mask=valid)
     sc = tl.load(scores_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    tl.store(slot_score_ptr + tl.where(valid, dst, 0), sc, mask=valid)
+    tl.store(slot_score_ptr + dst_safe, sc, mask=valid)
 
 
 @triton.jit
-def _contig_scatter_fp8_kernel(
-    xq_ptr, sx_ptr, pair_dst_ptr, a_out_ptr, sa_out_ptr,
-    n_pairs, xq_stride_t, sx_stride_k, a_stride_m, sa_stride_k,
-    TOPK: tl.constexpr, BLOCK_P: tl.constexpr,
+def _contig_scatter_fp8_linear_kernel(
+    xq_ptr, sx_ptr, slot_tok_ptr, m_ind_ptr, a_out_ptr, sa_out_ptr,
+    M_alloc, xq_stride_t, sx_stride_k, a_stride_m, sa_stride_k,
+    BLOCK_M: tl.constexpr,
 ):
-    """Copy pre-quantized FP8 x[tok] and scale into contiguous DeepGEMM slots (zero quant math)."""
-    p0 = tl.program_id(0) * BLOCK_P
+    """Linear coalesced scatter of pre-quantized FP8 x[tok] into contiguous DeepGEMM rows (skips m_ind < 0)."""
+    m0 = tl.program_id(0) * BLOCK_M
     kb = tl.program_id(1)
+    if tl.load(m_ind_ptr + m0) < 0:
+        return
+    m_offs = m0 + tl.arange(0, BLOCK_M)
+    m_mask = m_offs < M_alloc
+    tok = tl.load(slot_tok_ptr + m_offs, mask=m_mask, other=-1)
+    valid = m_mask & (tok >= 0)
+    tok64 = tl.where(valid, tok, 0).to(tl.int64)
     k_offs = kb * 128 + tl.arange(0, 128)
     kb64 = kb.to(tl.int64)
-    sx_base = sx_ptr + kb64 * sx_stride_k
-    sa_base = sa_out_ptr + kb64 * sa_stride_k
-    for i in tl.static_range(BLOCK_P):
-        p = p0 + i
-        if p < n_pairs:
-            dst = tl.load(pair_dst_ptr + p)
-            if dst >= 0:
-                tok = (p // TOPK).to(tl.int64)
-                dst64 = dst.to(tl.int64)
-                q = tl.load(xq_ptr + tok * xq_stride_t + k_offs)
-                s = tl.load(sx_base + tok)
-                tl.store(a_out_ptr + dst64 * a_stride_m + k_offs, q)
-                tl.store(sa_base + dst64, s)
+    q = tl.load(
+        xq_ptr + tok64[:, None] * xq_stride_t + k_offs[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    )
+    s = tl.load(sx_ptr + kb64 * sx_stride_k + tok64, mask=valid, other=0.0)
+    tl.store(
+        a_out_ptr + m_offs[:, None].to(tl.int64) * a_stride_m + k_offs[None, :],
+        q,
+        mask=m_mask[:, None],
+    )
+    tl.store(
+        sa_out_ptr + kb64 * sa_stride_k + m_offs.to(tl.int64),
+        s,
+        mask=m_mask,
+    )
 
 
 @triton.jit
@@ -890,10 +907,11 @@ def _deepgemm_moe_contiguous_chunk(
     if zero_sync:
         M_alloc = m_cap
         m_ind = torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)
+        slot_tok = torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)
         slot_score = torch.zeros((M_alloc,), dtype=torch.float32, device=dev)
         _contig_scatter_slots_kernel[(triton.cdiv(n_pairs, 256),)](
-            expert_ids, scores, offsets, cursor, pair_dst, slot_score,
-            n_pairs, ep_start, E_loc, BLOCK=256, num_warps=4,
+            expert_ids, scores, offsets, cursor, pair_dst, slot_tok, slot_score,
+            n_pairs, ep_start, E_loc, TOPK=topk, BLOCK=256, num_warps=4,
         )
         _contig_fill_mind_kernel[(E_loc,)](counts, offsets, m_ind, E_loc, num_warps=4)
     else:
@@ -901,10 +919,11 @@ def _deepgemm_moe_contiguous_chunk(
         if M_alloc == 0:
             return torch.zeros((T, latent), dtype=torch.float32, device=dev)
         m_ind = torch.empty((M_alloc,), dtype=torch.int32, device=dev)
+        slot_tok = torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)
         slot_score = torch.zeros((M_alloc,), dtype=torch.float32, device=dev)
         _contig_scatter_slots_kernel[(triton.cdiv(n_pairs, 256),)](
-            expert_ids, scores, offsets, cursor, pair_dst, slot_score,
-            n_pairs, ep_start, E_loc, BLOCK=256, num_warps=4,
+            expert_ids, scores, offsets, cursor, pair_dst, slot_tok, slot_score,
+            n_pairs, ep_start, E_loc, TOPK=topk, BLOCK=256, num_warps=4,
         )
         _contig_fill_mind_kernel[(E_loc,)](counts, offsets, m_ind, E_loc, num_warps=4)
 
@@ -920,14 +939,15 @@ def _deepgemm_moe_contiguous_chunk(
             x, xq, sx, T, x.stride(0), xq.stride(0), sx.stride(0), BLOCK_T=bt, num_warps=4
         )
 
-    bp = 8
     a1 = torch.empty((M_alloc, latent), dtype=torch.float8_e4m3fn, device=dev)
     sa1_cm = torch.empty((latent // 128, M_alloc), dtype=torch.float32, device=dev)
-    _contig_scatter_fp8_kernel[(triton.cdiv(n_pairs, bp), latent // 128)](
-        xq, sx, pair_dst, a1, sa1_cm, n_pairs,
+    bm_scat = 16
+    _contig_scatter_fp8_linear_kernel[(triton.cdiv(M_alloc, bm_scat), latent // 128)](
+        xq, sx, slot_tok, m_ind, a1, sa1_cm, M_alloc,
         xq.stride(0), sx.stride(0), a1.stride(0), sa1_cm.stride(0),
-        TOPK=topk, BLOCK_P=bp, num_warps=4,
+        BLOCK_M=bm_scat, num_warps=4,
     )
+    del slot_tok
     if x_fp8 is None:
         del xq, sx
     h1 = torch.empty((M_alloc, inter), dtype=torch.bfloat16, device=dev)
@@ -954,9 +974,10 @@ def _deepgemm_moe_contiguous_chunk(
 
     # 3. Zero-atomic, zero-memset token-centric gather + sum
     out = torch.empty((T, latent), dtype=torch.float32, device=dev)
-    _contig_gather_sum_kernel[(T, triton.cdiv(latent, 256))](
+    bn_g = 512 if latent % 512 == 0 else 256
+    _contig_gather_sum_kernel[(T, triton.cdiv(latent, bn_g))](
         y2, pair_dst, out, T, latent, y2.stride(0), out.stride(0),
-        TOPK=topk, BLOCK_N=256, num_warps=4,
+        TOPK=topk, BLOCK_N=bn_g, num_warps=4,
     )
     return out
 

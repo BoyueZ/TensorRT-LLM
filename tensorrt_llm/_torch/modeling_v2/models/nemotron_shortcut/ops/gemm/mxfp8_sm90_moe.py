@@ -1082,7 +1082,8 @@ def mxfp8_sm90_fused_experts(
     #   small-T: Pair128; DEP4/DEP8 32..512 (and TP4 384..512): overflow-free DG_Masked (max_m=align64(T));
     #   TP4 mid-T (49..383): Triton; prefill T > 512: DG_Contig (zero-sync when capturing via m_ind=-1).
     if use_128 and use_atomic and force_mode is None and inter_dim % 128 == 0 and latent % 128 == 0:
-        if T > 512:
+        masked_max_t = 1024 if num_local <= 64 else 512
+        if T > masked_max_t:
             from .mxfp8_deepgemm_moe_sm90 import (
                 _supports_contig_neg1,
                 deepgemm_moe_contiguous_sm90,
@@ -1108,7 +1109,7 @@ def mxfp8_sm90_fused_experts(
                 )
         else:
             masked_min_t = 17 if inter_dim >= 2048 else 288
-            if masked_min_t <= T <= 512:
+            if masked_min_t <= T <= masked_max_t:
                 from .mxfp8_deepgemm_moe_sm90 import deepgemm_moe_masked_sm90
 
                 return deepgemm_moe_masked_sm90(

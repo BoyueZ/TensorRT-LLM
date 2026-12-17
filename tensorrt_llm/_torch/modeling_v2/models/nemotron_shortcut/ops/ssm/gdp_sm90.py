@@ -556,9 +556,184 @@ def _monotonic_chunk_cumsum_sm90_kernel(
         tl.store(g_out_ptr + row, acc, mask=h_mask)
 
 
+@triton.jit
+def _pack_gdp_kv_sm90_kernel(
+    k_in_ptr,
+    v_in_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    T,
+    k_stride_t,
+    v_stride_t,
+    H: tl.constexpr,
+    M: tl.constexpr,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """Coalesced 2D pack of K (with L2-norm) and V into [1, T*M, H, D] for FLA chunked GDR."""
+    t_offs = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+    j = tl.program_id(1)
+    h = tl.program_id(2)
+    t_mask = t_offs < T
+    k_offs = tl.arange(0, DK)
+    v_offs = tl.arange(0, DV)
+    vt_h = (t_offs * M + j) * H + h
+
+    k_val = tl.load(
+        k_in_ptr + t_offs[:, None] * k_stride_t + (j * H + h) * DK + k_offs[None, :],
+        mask=t_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    k_norm = (k_val * tl.rsqrt(tl.sum(k_val * k_val, axis=1, keep_dims=True) + 1e-6)).to(tl.bfloat16)
+    tl.store(
+        k_out_ptr + vt_h[:, None] * DK + k_offs[None, :],
+        k_norm,
+        mask=t_mask[:, None],
+    )
+
+    v_val = tl.load(
+        v_in_ptr + t_offs[:, None] * v_stride_t + (j * H + h) * DV + v_offs[None, :],
+        mask=t_mask[:, None],
+        other=0.0,
+    )
+    tl.store(
+        v_out_ptr + vt_h[:, None] * DV + v_offs[None, :],
+        v_val,
+        mask=t_mask[:, None],
+    )
+
+
+@triton.jit
+def _pack_gdp_gb_sm90_kernel(
+    ld_in_ptr,
+    beta_in_ptr,
+    g_out_ptr,
+    b_out_ptr,
+    T,
+    ld_stride_t,
+    b_stride_t,
+    H: tl.constexpr,
+    M: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    H_PAD: tl.constexpr,
+):
+    """Coalesced across-H pack of log_decay and beta into [1, T*M, H] fp32."""
+    t_offs = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_mask = t_offs < T
+    h_offs = tl.arange(0, H_PAD)
+    h_mask = h_offs < H
+    mask = t_mask[:, None] & h_mask[None, :]
+
+    ld_val = tl.load(
+        ld_in_ptr + t_offs[:, None] * ld_stride_t + h_offs[None, :],
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    zeros = tl.zeros((BLOCK_T, H_PAD), dtype=tl.float32)
+    for j in tl.static_range(0, M):
+        out_off = (t_offs[:, None] * M + j) * H + h_offs[None, :]
+        tl.store(g_out_ptr + out_off, ld_val if j == 0 else zeros, mask=mask)
+        bv = tl.load(
+            beta_in_ptr + t_offs[:, None] * b_stride_t + j * H + h_offs[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        tl.store(b_out_ptr + out_off, bv, mask=mask)
+
+
+@triton.jit
+def _chunk_fwd_o_last_m_sm90_kernel(
+    q_in_ptr,
+    k_pack_ptr,
+    v_new_ptr,
+    h_ptr,
+    g_cumsum_ptr,
+    out_ptr,
+    cu_seqlens_ptr,
+    chunk_indices_ptr,
+    q_stride_t,
+    out_stride_t,
+    scale,
+    H: tl.constexpr,
+    M: tl.constexpr,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    BT: tl.constexpr,
+    BQ: tl.constexpr,
+):
+    """Compute FLA chunk_fwd_o directly for last Householder sub-step m=M-1 with inline Q L2-norm."""
+    i_tg = tl.program_id(0)
+    i_h = tl.program_id(1)
+
+    i_n = tl.load(chunk_indices_ptr + i_tg * 2).to(tl.int32)
+    i_t = tl.load(chunk_indices_ptr + i_tg * 2 + 1).to(tl.int32)
+    bos = tl.load(cu_seqlens_ptr + i_n).to(tl.int64)
+    eos = tl.load(cu_seqlens_ptr + i_n + 1).to(tl.int64)
+    seq_v = eos - bos
+    c0 = i_t.to(tl.int64) * BT
+    c1 = tl.minimum(c0 + BT, seq_v)
+
+    # Real tokens r with virtual index vt = r * M + (M - 1) in [c0, c1) start at r0 = c0 // M.
+    bos_r = bos // M
+    r0 = c0 // M
+    r_offs = r0 + tl.arange(0, BQ)
+    vt_q = r_offs * M + (M - 1)
+    q_mask = (vt_q >= c0) & (vt_q < c1)
+
+    vt_k = c0 + tl.arange(0, BT)
+    k_mask = vt_k < seq_v
+
+    k_offs = tl.arange(0, DK)
+    v_offs = tl.arange(0, DV)
+
+    q_raw = tl.load(
+        q_in_ptr + (bos_r + r_offs)[:, None] * q_stride_t + i_h * DK + k_offs[None, :],
+        mask=q_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    q_norm = (q_raw * tl.rsqrt(tl.sum(q_raw * q_raw, axis=1, keep_dims=True) + 1e-6)).to(tl.bfloat16)
+    b_q = tl.where(q_mask[:, None], q_norm, 0.0).to(tl.bfloat16)
+
+    h_base = h_ptr + (i_tg.to(tl.int64) * H + i_h) * (DK * DV)
+    b_h = tl.load(h_base + k_offs[:, None] * DV + v_offs[None, :]).to(tl.bfloat16)
+
+    k_base = k_pack_ptr + (bos * H + i_h) * DK
+    b_k = tl.load(
+        k_base + k_offs[:, None] + vt_k[None, :] * (H * DK),
+        mask=k_mask[None, :],
+        other=0.0,
+    ).to(tl.bfloat16)
+
+    b_o = tl.dot(b_q, b_h)
+    b_A = tl.dot(b_q, b_k)
+
+    g_base = g_cumsum_ptr + bos * H + i_h
+    b_gq = tl.load(g_base + vt_q * H, mask=q_mask, other=0.0).to(tl.float32)
+    b_gk = tl.load(g_base + vt_k * H, mask=k_mask, other=0.0).to(tl.float32)
+    b_o = b_o * tl.exp(b_gq)[:, None]
+
+    m_A = (vt_q[:, None] >= vt_k[None, :]) & q_mask[:, None] & k_mask[None, :]
+    g_diff = b_gq[:, None] - b_gk[None, :]
+    b_A = tl.where(m_A, b_A * tl.where(g_diff <= 0.0, tl.exp(tl.minimum(g_diff, 0.0)), 0.0), 0.0)
+
+    v_base = v_new_ptr + (bos * H + i_h) * DV
+    b_v = tl.load(
+        v_base + vt_k[:, None] * (H * DV) + v_offs[None, :],
+        mask=k_mask[:, None],
+        other=0.0,
+    )
+    b_o = (b_o + tl.dot(b_A.to(b_v.dtype), b_v)) * scale
+    tl.store(
+        out_ptr + (bos_r + r_offs)[:, None] * out_stride_t + i_h * DV + v_offs[None, :],
+        b_o.to(out_ptr.dtype.element_ty),
+        mask=q_mask[:, None],
+    )
+
+
 def _run_fla_chunked_gdr_monotonic(
     ops,
-    q_pack: torch.Tensor,
+    q_in: torch.Tensor,
     k_pack: torch.Tensor,
     v_pack: torch.Tensor,
     g_pack: torch.Tensor,
@@ -567,6 +742,8 @@ def _run_fla_chunked_gdr_monotonic(
     pool: torch.Tensor,
     slots: torch.Tensor,
     cu: torch.Tensor,
+    out_buf: torch.Tensor,
+    M: int,
 ) -> torch.Tensor:
     (
         prepare_chunk_indices,
@@ -574,10 +751,12 @@ def _run_fla_chunked_gdr_monotonic(
         solve_tril,
         recompute_w_u_fwd,
         chunk_gated_delta_rule_fwd_h,
-        chunk_fwd_o,
+        _chunk_fwd_o,
     ) = ops
     bt = 64
     h = g_pack.shape[-1]
+    dk = k_pack.shape[-1]
+    dv = v_pack.shape[-1]
     h_pad = triton.next_power_of_2(max(h, 16))
     chunk_indices = prepare_chunk_indices(cu, bt)
     g_cumsum = torch.empty_like(g_pack)
@@ -618,16 +797,29 @@ def _run_fla_chunked_gdr_monotonic(
         inplace_indexed_state_update=True,
         cu_seqlens=cu,
     )
-    o_pack = chunk_fwd_o(
-        q=q_pack,
-        k=k_pack,
-        v=v_new,
-        h=h_chunks,
-        g=g_cumsum,
-        scale=scale,
-        cu_seqlens=cu,
+    bq = 32 if M >= 2 else 64
+    _chunk_fwd_o_last_m_sm90_kernel[(len(chunk_indices), h)](
+        q_in,
+        k_pack,
+        v_new,
+        h_chunks,
+        g_cumsum,
+        out_buf,
+        cu,
+        chunk_indices,
+        q_in.stride(0),
+        out_buf.stride(0),
+        scale,
+        H=h,
+        M=M,
+        DK=dk,
+        DV=dv,
+        BT=bt,
+        BQ=bq,
+        num_warps=4,
+        num_stages=2,
     )
-    return o_pack.to(q_pack.dtype)
+    return out_buf
 
 
 @triton.jit
@@ -774,7 +966,7 @@ def warm_chunked_gdp_sm90(
     warmed.add(key)
     try:
         vt = 64 * m
-        q = torch.zeros((1, vt, h, dk), dtype=torch.bfloat16, device=device)
+        q = torch.zeros((64, h, dk), dtype=torch.bfloat16, device=device)
         k = torch.zeros((1, vt, h, dk), dtype=torch.bfloat16, device=device)
         v = torch.zeros((1, vt, h, dv), dtype=torch.bfloat16, device=device)
         g = torch.zeros((1, vt, h), dtype=torch.float32, device=device)
@@ -782,7 +974,8 @@ def warm_chunked_gdp_sm90(
         pool = torch.zeros((2, h, dv, dk), dtype=pool_dtype, device=device)
         slots = torch.zeros((1,), dtype=torch.int32, device=device)
         cu = torch.tensor([0, vt], dtype=torch.long, device=device)
-        _run_fla_chunked_gdr_monotonic(ops, q, k, v, g, b, dk**-0.5, pool, slots, cu)
+        out_w = torch.empty((64, h, dv), dtype=torch.bfloat16, device=device)
+        _run_fla_chunked_gdr_monotonic(ops, q, k, v, g, b, dk**-0.5, pool, slots, cu, out_w, m)
         torch.cuda.synchronize(device)
         logger.info(
             f"Nemotron Shortcut SM90 FLA chunked GDP prefill warmed (H={h}, M={m}, pool={pool_dtype})"
@@ -827,61 +1020,58 @@ def chunked_gdp_prefill_sm90(
 
     dev = q.device
     VT = T * M
-    q_pack = torch.empty((1, VT, H, DK), dtype=torch.bfloat16, device=dev)
     k_pack = torch.empty((1, VT, H, DK), dtype=torch.bfloat16, device=dev)
     v_pack = torch.empty((1, VT, H, DV), dtype=torch.bfloat16, device=dev)
     g_pack = torch.empty((1, VT, H), dtype=torch.float32, device=dev)
     b_pack = torch.empty((1, VT, H), dtype=torch.float32, device=dev)
 
-    block_t = 4 if T >= 256 else 1
-    _pack_gdp_for_fla_kernel[(triton.cdiv(T, block_t), H)](
-        q,
+    kv_bt = 8 if T >= 256 else 4
+    _pack_gdp_kv_sm90_kernel[(triton.cdiv(T, kv_bt), M, H)](
         k,
         v,
-        log_decay,
-        beta,
-        q_pack,
         k_pack,
         v_pack,
-        g_pack,
-        b_pack,
         T,
-        q.stride(0),
         k.stride(0),
         v.stride(0),
-        log_decay.stride(0),
-        beta.stride(0),
         H=H,
         M=M,
         DK=DK,
         DV=DV,
-        BLOCK_T=block_t,
+        BLOCK_T=kv_bt,
+        num_warps=2,
+    )
+    gb_bt = 32
+    _pack_gdp_gb_sm90_kernel[(triton.cdiv(T, gb_bt),)](
+        log_decay,
+        beta,
+        g_pack,
+        b_pack,
+        T,
+        log_decay.stride(0),
+        beta.stride(0),
+        H=H,
+        M=M,
+        BLOCK_T=gb_bt,
+        H_PAD=triton.next_power_of_2(max(H, 16)),
         num_warps=4,
     )
 
     _zero_fresh_states(pool, slots, resumed)
     cu = virt_bounds if virt_bounds is not None else (long_bounds * M)
+    dst = (
+        out_buf
+        if (out_buf is not None and out_buf.is_contiguous() and out_buf.dtype == q.dtype)
+        else torch.empty((T, H, DV), dtype=q.dtype, device=dev)
+    )
     try:
-        o_pack = _run_fla_chunked_gdr_monotonic(
-            ops, q_pack, k_pack, v_pack, g_pack, b_pack, DK**-0.5, pool, slots, cu
+        return _run_fla_chunked_gdr_monotonic(
+            ops, q, k_pack, v_pack, g_pack, b_pack, DK**-0.5, pool, slots, cu, dst, M
         )
     except Exception as err:
         _FLA_STATE["disabled"] = True
         logger.warning(f"Nemotron Shortcut SM90 FLA chunked GDP prefill disabled: {err}")
         return None
-    if out_buf is not None and out_buf.is_contiguous() and out_buf.dtype == o_pack.dtype:
-        _extract_last_m_kernel[(triton.cdiv(T, block_t), H)](
-            o_pack,
-            out_buf,
-            T,
-            H=H,
-            M=M,
-            DV=DV,
-            BLOCK_T=block_t,
-            num_warps=4,
-        )
-        return out_buf
-    return o_pack.squeeze(0).view(T, M, H, DV)[:, -1].contiguous()
 
 
 # ---------------------------------------------------------------------------

@@ -10,14 +10,19 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 
 _ZERO_STARTS: dict[torch.device, torch.Tensor] = {}
+_ZERO_STARTS_FIXED = 32768
 
 
 def _zero_row_starts(n: int, device: torch.device) -> torch.Tensor:
     buf = _ZERO_STARTS.get(device)
-    if buf is None or buf.numel() < n:
-        buf = torch.zeros(max(n, 2048), dtype=torch.int32, device=device)
+    if buf is None:
+        if torch.cuda.is_current_stream_capturing():
+            return torch.zeros(n, dtype=torch.int32, device=device)
+        buf = torch.zeros(max(n, _ZERO_STARTS_FIXED), dtype=torch.int32, device=device)
         _ZERO_STARTS[device] = buf
-    return buf[:n]
+    if n <= buf.numel():
+        return buf[:n]
+    return torch.zeros(n, dtype=torch.int32, device=device)
 
 
 class IndexTopkRows(OpWrapper):

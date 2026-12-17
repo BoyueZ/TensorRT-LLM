@@ -1196,13 +1196,14 @@ class ShortcutDecoder(DecoderModel):
         self,
         p: Mapping[str, Any],
         routed_in: torch.Tensor,
+        sizes: Sequence[int] | None = None,
         *,
         routed_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Uniform DEP routed branch via NCCL AG/RS for in-graph overlap above Lamport max_rows."""
+        """DEP routed branch via NCCL AG/RS (BF16 RS wire) for overlap above Lamport max_rows."""
         latent, ids, weights = self._route_and_latent(p, routed_in, routed_fp8=routed_fp8)
         latent, ids, weights = [
-            allgather(x, None, self.tp_group, self.process_group) for x in (latent, ids, weights)
+            allgather(x, sizes, self.tp_group, self.process_group) for x in (latent, ids, weights)
         ]
         with eplb_call(p.get("placement"), ids) as (slot_ids, _):
             mixed = p["expert_op"](
@@ -1214,7 +1215,8 @@ class ShortcutDecoder(DecoderModel):
                 self.moe_ep_rank,
                 self.clamp,
             )
-        mixed = reducescatter(mixed, None, self.tp_group, self.process_group)
+        rs_in = mixed.to(torch.bfloat16) if (not self.batch_invariant and mixed.dtype == torch.float32) else mixed
+        mixed = reducescatter(rs_in, sizes, self.tp_group, self.process_group)
         return self._norm_mm_fp8(mixed, p["fc2_norm"], p["fc2_latent"])
 
     def _moe_routed_tp_local(
@@ -1275,7 +1277,8 @@ class ShortcutDecoder(DecoderModel):
                 self.clamp,
             )
         if self.attn_dp:
-            mixed = reducescatter(mixed, sizes, self.tp_group, self.process_group)
+            rs_in = mixed.to(torch.bfloat16) if (not self.batch_invariant and mixed.dtype == torch.float32) else mixed
+            mixed = reducescatter(rs_in, sizes, self.tp_group, self.process_group)
             routed = self._norm_mm_fp8(mixed, p["fc2_norm"], p["fc2_latent"])
         else:
             routed = self._tp_ar_norm_mm(mixed, p["fc2_norm"], p["fc2_latent"], tp_reduce)
@@ -1455,14 +1458,21 @@ class _DecoderTarget:
         read_streams, tp_reduce = prepared.read_streams, prepared.tp_reduce
         n_rows = streams.shape[0]
         in_bcg = not self.decode and is_in_breakable_cuda_graph()
+        dep_lam_ok = core._dep_lam is not None and (
+            (prepared.dp_sizes is None and core._dep_lam.fits_rows(n_rows))
+            or (prepared.dp_sizes is not None and core._dep_lam.fits_ragged(prepared.dp_sizes))
+        )
         dep_ovl = (
             not in_bcg
             and core._moe_stream is not None
             and core.attn_dp
-            and core._dep_lam is not None
+            and n_rows > 0
             and (
-                (prepared.dp_sizes is None and core._dep_lam.fits_rows(n_rows))
-                or (prepared.dp_sizes is not None and core._dep_lam.fits_ragged(prepared.dp_sizes))
+                dep_lam_ok
+                or (
+                    not torch.cuda.is_current_stream_capturing()
+                    and (prepared.dp_sizes is None or all(s > 0 for s in prepared.dp_sizes))
+                )
             )
         )
         tp_ovl = not in_bcg and core._moe_stream is not None and not core.attn_dp and n_rows > 0
@@ -1820,16 +1830,25 @@ class _DecoderTarget:
                 elif dep_ovl:
                     fork_evs[li].record(main_stream)
                     moe_stream.wait_event(fork_evs[li])
-                    if routed_fp8 is not None and not torch.cuda.is_current_stream_capturing():
-                        routed_fp8[0].record_stream(moe_stream)
-                        routed_fp8[1].record_stream(moe_stream)
+                    if not torch.cuda.is_current_stream_capturing():
+                        if routed_in is not None:
+                            routed_in.record_stream(moe_stream)
+                        if routed_fp8 is not None:
+                            routed_fp8[0].record_stream(moe_stream)
+                            routed_fp8[1].record_stream(moe_stream)
                     with torch.cuda.stream(moe_stream):
-                        routed = core._moe_routed_dep_lamport(
-                            p,
-                            routed_in,
-                            sizes=prepared.dp_sizes,
-                            overlapped=True,
-                            routed_fp8=routed_fp8,
+                        routed = (
+                            core._moe_routed_dep_lamport(
+                                p,
+                                routed_in,
+                                sizes=prepared.dp_sizes,
+                                overlapped=True,
+                                routed_fp8=routed_fp8,
+                            )
+                            if dep_lam_ok
+                            else core._moe_routed_dep_nccl(
+                                p, routed_in, sizes=prepared.dp_sizes, routed_fp8=routed_fp8
+                            )
                         )
                         join_evs[li].record(moe_stream)
                     if kind == _ATTN_MOE:
