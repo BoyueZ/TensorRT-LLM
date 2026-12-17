@@ -701,7 +701,9 @@ def _contig_prefix_128_kernel(counts_ptr, offsets_ptr, total_pad_ptr, num_local,
 
 
 @triton.jit
-def _contig_fill_mind_kernel(counts_ptr, offsets_ptr, m_ind_ptr, num_local):
+def _contig_fill_mind_kernel(
+    counts_ptr, offsets_ptr, m_ind_ptr, slot_tok_ptr, slot_score_ptr, num_local
+):
     e = tl.program_id(0)
     c = tl.load(counts_ptr + e)
     if c == 0:
@@ -711,6 +713,10 @@ def _contig_fill_mind_kernel(counts_ptr, offsets_ptr, m_ind_ptr, num_local):
     r = tl.arange(0, 128)
     for b in range(0, pad_c, 128):
         tl.store(m_ind_ptr + off + b + r, e)
+    tail_pos = c + r
+    tail_mask = tail_pos < pad_c
+    tl.store(slot_tok_ptr + off + tail_pos, -1, mask=tail_mask)
+    tl.store(slot_score_ptr + off + tail_pos, 0.0, mask=tail_mask)
 
 
 @triton.jit
@@ -892,9 +898,10 @@ def _deepgemm_moe_contiguous_chunk(
     ep_start = ep_rank * E_loc
     dev = ref.device
 
-    counts = torch.zeros((E_loc,), dtype=torch.int32, device=dev)
+    cc = torch.zeros((2, E_loc), dtype=torch.int32, device=dev)
+    counts = cc[0]
+    cursor = cc[1]
     offsets = torch.empty((E_loc,), dtype=torch.int32, device=dev)
-    cursor = torch.zeros((E_loc,), dtype=torch.int32, device=dev)
     total_pad = torch.empty((1,), dtype=torch.int32, device=dev)
     pair_dst = torch.empty((n_pairs,), dtype=torch.int32, device=dev)
 
@@ -917,25 +924,20 @@ def _deepgemm_moe_contiguous_chunk(
     if zero_sync:
         M_alloc = m_cap
         m_ind = torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)
-        slot_tok = torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)
-        slot_score = torch.zeros((M_alloc,), dtype=torch.float32, device=dev)
-        _contig_scatter_slots_kernel[(triton.cdiv(n_pairs, 256),)](
-            expert_ids, scores, offsets, cursor, pair_dst, slot_tok, slot_score,
-            n_pairs, ep_start, E_loc, TOPK=topk, BLOCK=256, num_warps=4,
-        )
-        _contig_fill_mind_kernel[(E_loc,)](counts, offsets, m_ind, E_loc, num_warps=4)
     else:
         M_alloc = int(total_pad.item())
         if M_alloc == 0:
             return torch.zeros((T, latent), dtype=out_dtype, device=dev)
         m_ind = torch.empty((M_alloc,), dtype=torch.int32, device=dev)
-        slot_tok = torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)
-        slot_score = torch.zeros((M_alloc,), dtype=torch.float32, device=dev)
-        _contig_scatter_slots_kernel[(triton.cdiv(n_pairs, 256),)](
-            expert_ids, scores, offsets, cursor, pair_dst, slot_tok, slot_score,
-            n_pairs, ep_start, E_loc, TOPK=topk, BLOCK=256, num_warps=4,
-        )
-        _contig_fill_mind_kernel[(E_loc,)](counts, offsets, m_ind, E_loc, num_warps=4)
+    slot_tok = torch.empty((M_alloc,), dtype=torch.int32, device=dev)
+    slot_score = torch.empty((M_alloc,), dtype=torch.float32, device=dev)
+    _contig_scatter_slots_kernel[(triton.cdiv(n_pairs, 256),)](
+        expert_ids, scores, offsets, cursor, pair_dst, slot_tok, slot_score,
+        n_pairs, ep_start, E_loc, TOPK=topk, BLOCK=256, num_warps=4,
+    )
+    _contig_fill_mind_kernel[(E_loc,)](
+        counts, offsets, m_ind, slot_tok, slot_score, E_loc, num_warps=4
+    )
 
     # 1. Use pre-quantized (xq, sx) if provided, else quantize x once (T rows instead of 10*T rows)
     if x_fp8 is not None:

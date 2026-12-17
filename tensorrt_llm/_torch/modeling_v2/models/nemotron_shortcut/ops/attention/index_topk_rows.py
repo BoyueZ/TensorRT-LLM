@@ -47,16 +47,20 @@ class IndexTopkRows(OpWrapper):
         indices: torch.Tensor,
         *,
         sort: bool = True,
+        deterministic: bool = True,
     ) -> torch.Tensor:
         from tensorrt_llm._torch.kernels.blackwell.top_k import selfsampling_topk_run_prefill
 
+        is_16bit = logits.dtype in (torch.bfloat16, torch.float16)
+        det = False if is_16bit else deterministic
+        sorting = "ascending" if (sort and det) else None
         selfsampling_topk_run_prefill(
             logits,
             _zero_row_starts(lengths.numel(), lengths.device),
             lengths,
             indices,
-            deterministic=True,
-            sorting="ascending" if sort else None,
+            deterministic=det,
+            sorting=sorting,
         )
         return indices
 
@@ -84,12 +88,38 @@ class IndexTopkRows(OpWrapper):
         lengths: torch.Tensor,
         indices: torch.Tensor,
     ) -> None:
-        assert logits.dtype == torch.float32 and logits.stride(1) == 1
-        assert logits.stride(0) % 4 == 0, "Top-k scores require 16-byte-aligned rows"
+        assert logits.dtype in (torch.float32, torch.bfloat16, torch.float16) and logits.stride(1) == 1
+        align = 4 if logits.dtype == torch.float32 else 8
+        assert logits.stride(0) % align == 0, "Top-k scores require 16-byte-aligned rows"
         assert lengths.dtype == torch.int32 and lengths.is_contiguous()
         assert indices.dtype == torch.int32 and indices.is_contiguous()
         assert indices.shape[0] == logits.shape[0] == lengths.numel()
         assert indices.shape[1] % 4 == 0 and indices.shape[1] <= logits.shape[1]
+
+
+def index_topk_decode_varlen(
+    logits: torch.Tensor,
+    kv_lens: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    next_n: int = 1,
+    max_seq_len: int | None = None,
+    deterministic: bool = False,
+) -> torch.Tensor:
+    """Hint-free self-sampling Top-K decode using per-request kv_lens (FP32 or 16-bit)."""
+    from tensorrt_llm._torch.kernels.blackwell.top_k import selfsampling_topk_run_varlen
+
+    is_16bit = logits.dtype in (torch.bfloat16, torch.float16)
+    selfsampling_topk_run_varlen(
+        logits,
+        kv_lens,
+        indices,
+        next_n=next_n,
+        compress_ratio=1,
+        max_seq_len=max_seq_len,
+        deterministic=False if is_16bit else deterministic,
+    )
+    return indices
 
 
 index_topk_rows = IndexTopkRows()

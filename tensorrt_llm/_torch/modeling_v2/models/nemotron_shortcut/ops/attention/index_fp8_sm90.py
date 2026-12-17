@@ -88,14 +88,24 @@ def _index_scores_fp8_sm90_kernel(
     D: tl.constexpr,
     SCALE_OFF_F32: tl.constexpr,
     USE_UNSCALED_BT: tl.constexpr,
+    OUT_BF16: tl.constexpr,
+    CONTIG_SPLIT: tl.constexpr,
 ):
     t = tl.program_id(0)
     split = tl.program_id(1)
     row0 = tl.load(tile_row0 + t)
     nrows = tl.load(tile_rows + t)
     extent = tl.load(row_len + row0 + nrows - 1)
-    if split > 0 and split >= tl.cdiv(extent, BN):
-        return
+    n_tiles = tl.cdiv(extent, BN)
+    if CONTIG_SPLIT:
+        tps = tl.cdiv(n_tiles, num_splits)
+        kt0 = split * tps
+        if kt0 >= n_tiles:
+            return
+        kt1 = tl.minimum(n_tiles, kt0 + tps)
+    else:
+        if split > 0 and split >= n_tiles:
+            return
     rows = row0 + tl.arange(0, BM)
     row_ok = tl.arange(0, BM) < nrows
     b = tl.load(row_req + row0).to(tl.int64)
@@ -112,39 +122,102 @@ def _index_scores_fp8_sm90_kernel(
 
     n_local = tl.arange(0, BN)
     bt_row = offsets + b * offsets_stride
-    for kt in range(split, tl.cdiv(extent, BN), num_splits):
-        n0 = kt * BN
-        if LOG2_TPB >= 0:
+    if CONTIG_SPLIT:
+        min_len = tl.min(tl.where(row_ok, lens, extent), axis=0)
+        full_tiles = (min_len // BN) if LOG2_TPB >= 0 else 0
+        full_end = tl.minimum(kt1, full_tiles)
+        for kt in range(kt0, full_end):
+            n0 = kt * BN
             page_idx = n0 >> LOG2_TPB
             tok0 = n0 & (TPB - 1)
-        else:
-            page_idx = n0 // TPB
-            tok0 = n0 % TPB
-        page_offset = tl.load(bt_row + page_idx)
-        slot = (
-            page_offset.to(tl.int64)
-            if USE_UNSCALED_BT
-            else (page_offset // slot_scale).to(tl.int64)
-        )
-        cols = n0 + n_local
-        col_ok = cols < extent
-        k_fp8 = tl.load(
-            cache_fp8 + slot * slot_fp8_stride + (tok0 + n_local)[:, None] * D + d[None, :],
-            mask=col_ok[:, None],
-            other=0.0,
-        )
-        k_scale = tl.load(
-            cache_f32 + slot * slot_f32_stride + SCALE_OFF_F32 + tok0 + n_local,
-            mask=col_ok,
-            other=0.0,
-        )
-        s = tl.dot(qt, tl.trans(k_fp8), out_dtype=tl.float32)
-        s = s * (q_scale[:, None] * k_scale[None, :])
-        tl.store(
-            logits + rows[:, None].to(tl.int64) * logits_stride + cols[None, :],
-            s,
-            mask=row_ok[:, None] & (cols[None, :] < lens[:, None]),
-        )
+            page_offset = tl.load(bt_row + page_idx)
+            slot = (
+                page_offset.to(tl.int64)
+                if USE_UNSCALED_BT
+                else (page_offset // slot_scale).to(tl.int64)
+            )
+            k_fp8 = tl.load(
+                cache_fp8 + slot * slot_fp8_stride + (tok0 + n_local)[:, None] * D + d[None, :]
+            )
+            k_scale = tl.load(cache_f32 + slot * slot_f32_stride + SCALE_OFF_F32 + tok0 + n_local)
+            s = tl.dot(qt, tl.trans(k_fp8), out_dtype=tl.float32)
+            s = s * (q_scale[:, None] * k_scale[None, :])
+            out_s = s.to(tl.bfloat16) if OUT_BF16 else s
+            tl.store(
+                logits + rows[:, None].to(tl.int64) * logits_stride + (n0 + n_local)[None, :],
+                out_s,
+                mask=row_ok[:, None],
+            )
+        tail_start = tl.maximum(kt0, full_end)
+        for kt in range(tail_start, kt1):
+            n0 = kt * BN
+            if LOG2_TPB >= 0:
+                page_idx = n0 >> LOG2_TPB
+                tok0 = n0 & (TPB - 1)
+            else:
+                page_idx = n0 // TPB
+                tok0 = n0 % TPB
+            page_offset = tl.load(bt_row + page_idx)
+            slot = (
+                page_offset.to(tl.int64)
+                if USE_UNSCALED_BT
+                else (page_offset // slot_scale).to(tl.int64)
+            )
+            cols = n0 + n_local
+            col_ok = cols < extent
+            k_fp8 = tl.load(
+                cache_fp8 + slot * slot_fp8_stride + (tok0 + n_local)[:, None] * D + d[None, :],
+                mask=col_ok[:, None],
+                other=0.0,
+            )
+            k_scale = tl.load(
+                cache_f32 + slot * slot_f32_stride + SCALE_OFF_F32 + tok0 + n_local,
+                mask=col_ok,
+                other=0.0,
+            )
+            s = tl.dot(qt, tl.trans(k_fp8), out_dtype=tl.float32)
+            s = s * (q_scale[:, None] * k_scale[None, :])
+            out_s = s.to(tl.bfloat16) if OUT_BF16 else s
+            tl.store(
+                logits + rows[:, None].to(tl.int64) * logits_stride + cols[None, :],
+                out_s,
+                mask=row_ok[:, None] & (cols[None, :] < lens[:, None]),
+            )
+    else:
+        for kt in range(split, n_tiles, num_splits):
+            n0 = kt * BN
+            if LOG2_TPB >= 0:
+                page_idx = n0 >> LOG2_TPB
+                tok0 = n0 & (TPB - 1)
+            else:
+                page_idx = n0 // TPB
+                tok0 = n0 % TPB
+            page_offset = tl.load(bt_row + page_idx)
+            slot = (
+                page_offset.to(tl.int64)
+                if USE_UNSCALED_BT
+                else (page_offset // slot_scale).to(tl.int64)
+            )
+            cols = n0 + n_local
+            col_ok = cols < extent
+            k_fp8 = tl.load(
+                cache_fp8 + slot * slot_fp8_stride + (tok0 + n_local)[:, None] * D + d[None, :],
+                mask=col_ok[:, None],
+                other=0.0,
+            )
+            k_scale = tl.load(
+                cache_f32 + slot * slot_f32_stride + SCALE_OFF_F32 + tok0 + n_local,
+                mask=col_ok,
+                other=0.0,
+            )
+            s = tl.dot(qt, tl.trans(k_fp8), out_dtype=tl.float32)
+            s = s * (q_scale[:, None] * k_scale[None, :])
+            out_s = s.to(tl.bfloat16) if OUT_BF16 else s
+            tl.store(
+                logits + rows[:, None].to(tl.int64) * logits_stride + cols[None, :],
+                out_s,
+                mask=row_ok[:, None] & (cols[None, :] < lens[:, None]),
+            )
 
 
 def _check_fp8_page_cache(cache: torch.Tensor, head_dim: int) -> tuple[torch.Tensor, torch.Tensor, int, int]:
@@ -219,6 +292,8 @@ def index_scores_fp8_sm90(
     unscaled_bt: bool = False,
     num_stages: int | None = None,
     decode_max_rows: int = 0,
+    contig_split: bool = True,
+    force_splits: bool = False,
 ) -> torch.Tensor:
     """Score causal index keys over page-half FP8 cache using SM90 FP8 Tensor Cores."""
     num_tiles = tile_row0.numel()
@@ -228,16 +303,25 @@ def index_scores_fp8_sm90(
     tpb = cache.shape[1]
     cache_fp8, cache_f32, scale_off_f32, log2_tpb = _check_fp8_page_cache(cache, d)
     bn = min(tpb, 64)
+    out_bf16 = logits.dtype == torch.bfloat16
     if 1 <= decode_max_rows <= 4:
         # Use SM90 FP8 Tensor Cores (BM=16, zero register spill) with >=4 SM waves (528 CTAs).
         eff_bm = 16
-        eff_splits = max(int(splits), min(264, triton.cdiv(528, max(1, num_tiles))))
+        eff_splits = (
+            max(1, int(splits))
+            if force_splits
+            else max(int(splits), min(264, triton.cdiv(528, max(1, num_tiles))))
+        )
         warps = 4
         stages = 3 if num_stages is None else num_stages
     else:
         eff_bm = block_m
         # Keep 132 H200 SMs saturated (>=2 full waves) even when BM=64/128 reduces num_tiles.
-        eff_splits = max(int(splits), min(64, triton.cdiv(264, max(1, num_tiles))))
+        eff_splits = (
+            max(1, int(splits))
+            if force_splits
+            else max(int(splits), min(64, triton.cdiv(264, max(1, num_tiles))))
+        )
         warps = 8 if eff_bm >= 128 else 4
         stages = (3 if eff_bm <= 64 else 4) if num_stages is None else num_stages
     _index_scores_fp8_sm90_kernel[(num_tiles, eff_splits)](
@@ -264,6 +348,8 @@ def index_scores_fp8_sm90(
         D=d,
         SCALE_OFF_F32=scale_off_f32,
         USE_UNSCALED_BT=unscaled_bt,
+        OUT_BF16=out_bf16,
+        CONTIG_SPLIT=contig_split,
         num_warps=warps,
         num_stages=stages,
     )

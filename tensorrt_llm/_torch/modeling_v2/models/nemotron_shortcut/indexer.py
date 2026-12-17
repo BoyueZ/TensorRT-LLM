@@ -32,7 +32,11 @@ from .ops.attention.index_fp8_sm90 import index_key_store_fp8_sm90, index_scores
 from .ops.attention.index_key_store import index_key_store
 from .ops.attention.index_pool_rows import index_pool_rows
 from .ops.attention.index_scores import index_scores
-from .ops.attention.index_topk_rows import _zero_row_starts, index_topk_rows
+from .ops.attention.index_topk_rows import (
+    _zero_row_starts,
+    index_topk_decode_varlen,
+    index_topk_rows,
+)
 from .ops.attention.index_union_sm90 import (
     can_prefill_union_hash_sm90,
     index_union_sm90,
@@ -54,6 +58,8 @@ _DECODE_SCORE_BYTES = 1400 * (1 << 20)
 _SM90_BF16_UNION_PREFILL = os.environ.get("TLLM_SHORTCUT_SM90_BF16_UNION_PREFILL", "1") != "0"
 _SM90_BF16_UNION_MTP_DECODE = os.environ.get("TLLM_SHORTCUT_SM90_BF16_UNION_MTP_DECODE", "0") == "1"
 _SM90_FP8_INDEX_KEY = os.environ.get("TLLM_SHORTCUT_SM90_FP8_INDEX_KEY", "1") != "0"
+_SM90_BF16_INDEX_LOGITS = os.environ.get("TLLM_SHORTCUT_SM90_BF16_INDEX_LOGITS", "1") != "0"
+_VARLEN_MAX_REQS = 8
 
 
 def _union_splits(num_tiles: int, num_sms: int, max_splits: int = 8) -> int:
@@ -148,6 +154,7 @@ class _DecodeBuffers:
     pool_rows: torch.Tensor | None
     logits: torch.Tensor
     mtp_union: _MtpUnionBuffers | None = None
+    logits_full: torch.Tensor | None = None
 
 
 class IndexPlan:
@@ -172,6 +179,8 @@ class IndexPlan:
         bf16_causal_tiles: tuple[torch.Tensor, torch.Tensor, int] | None = None,
         decode_tiles: tuple[torch.Tensor, torch.Tensor] | None = None,
         mtp_splits: int = 1,
+        kv_lens: torch.Tensor | None = None,
+        varlen_ok: bool = False,
     ) -> None:
         self.layout = layout
         self.offsets = offsets
@@ -190,6 +199,14 @@ class IndexPlan:
         self.bf16_causal_tiles = bf16_causal_tiles if (bf16_union_bq > 0 and not passes) else None
         self.decode_tiles = decode_tiles
         self.mtp_splits = mtp_splits
+        self.kv_lens = kv_lens
+        self.varlen_ok = varlen_ok
+        self.use_bf16_logits = (
+            _SM90_FP8_INDEX_KEY
+            and _SM90_BF16_INDEX_LOGITS
+            and not batch_invariant
+            and bool(layout.nvfp4_planes or getattr(layout, "bf16_planes", None))
+        )
         self.causal_indices = None
         self._step_indices: torch.Tensor | None = None
         self._step_logits: torch.Tensor | None = None
@@ -258,26 +275,39 @@ class IndexPlan:
             indices = self._step_indices[:n]
             max_pass_rows = max((w.end - w.start for w in self.passes), default=0)
             max_pass_width = max((w.width for w in self.passes), default=0)
-            aligned_w = triton.cdiv(max_pass_width, 4) * 4
+            logit_dtype = torch.bfloat16 if self.use_bf16_logits else torch.float32
+            col_align = 8 if self.use_bf16_logits else 4
+            aligned_w = triton.cdiv(max_pass_width, col_align) * col_align
             if max_pass_rows > 0 and (
                 self._step_logits is None
+                or self._step_logits.dtype != logit_dtype
                 or self._step_logits.shape[0] < max_pass_rows
                 or self._step_logits.shape[1] < aligned_w
             ):
                 self._step_logits = torch.empty(
-                    max_pass_rows, aligned_w, dtype=torch.float32, device=q.device
+                    max_pass_rows, aligned_w, dtype=logit_dtype, device=q.device
                 )
         else:
             if not logical:
                 out = self.buffers.pool_rows[:, :n]
             indices = self.buffers.indices[:n]
         need_sort = self.batch_invariant or not logical
+        use_varlen = (
+            self.buffers is not None
+            and self.use_bf16_logits
+            and self.varlen_ok
+            and self.kv_lens is not None
+            and len(self.passes) == 1
+            and not need_sort
+            and self.buffers.logits_full is not None
+        )
         for work in self.passes:
             rows = slice(work.start, work.end)
+            nr = work.end - work.start
             if self.buffers is None:
-                logits = self._step_logits[: work.end - work.start, : work.width]
+                logits = self._step_logits[:nr, : work.width]
             else:
-                logits = self.buffers.logits[: work.end - work.start]
+                logits = self.buffers.logits[:nr]
             if _SM90_FP8_INDEX_KEY and not self.batch_invariant:
                 dec_r = (
                     self.verify_width
@@ -297,6 +327,8 @@ class IndexPlan:
                     work.splits,
                     work.block_m,
                     decode_max_rows=dec_r,
+                    contig_split=True,
+                    force_splits=self.use_bf16_logits,
                 )
             else:
                 index_scores(
@@ -312,7 +344,22 @@ class IndexPlan:
                     work.splits,
                     work.block_m,
                 )
-            index_topk_rows(logits, self.lengths[rows], indices[rows], sort=need_sort)
+            if use_varlen:
+                index_topk_decode_varlen(
+                    self.buffers.logits_full[:nr],
+                    self.kv_lens,
+                    indices[rows],
+                    next_n=self.verify_width,
+                    max_seq_len=work.width,
+                )
+            else:
+                index_topk_rows(
+                    logits,
+                    self.lengths[rows],
+                    indices[rows],
+                    sort=need_sort,
+                    deterministic=not self.use_bf16_logits,
+                )
             if out is not None:
                 index_pool_rows(
                     indices[rows],
@@ -404,14 +451,17 @@ class IndexPlan:
         max_pass_rows = max((w.end - w.start for w in self.passes), default=0)
         max_pass_width = max((w.width for w in self.passes), default=0)
         max_pass_tiles = max((w.attn_starts.numel() for w in self.passes), default=0)
-        aligned_w = triton.cdiv(max_pass_width, 4) * 4
+        logit_dtype = torch.bfloat16 if self.use_bf16_logits else torch.float32
+        col_align = 8 if self.use_bf16_logits else 4
+        aligned_w = triton.cdiv(max_pass_width, col_align) * col_align
         if max_pass_rows > 0 and (
             self._step_logits is None
+            or self._step_logits.dtype != logit_dtype
             or self._step_logits.shape[0] < max_pass_rows
             or self._step_logits.shape[1] < aligned_w
         ):
             self._step_logits = torch.empty(
-                max_pass_rows, aligned_w, dtype=torch.float32, device=q.device
+                max_pass_rows, aligned_w, dtype=logit_dtype, device=q.device
             )
         allow_hash = can_prefill_union_hash_sm90(bq, self.topk)
         bitmap_passes = [w for w in self.passes if not (allow_hash and w.width > 98304)]
@@ -455,6 +505,8 @@ class IndexPlan:
                     logits,
                     work.splits,
                     work.block_m,
+                    contig_split=True,
+                    force_splits=self.use_bf16_logits,
                 )
             else:
                 index_scores(
@@ -470,7 +522,13 @@ class IndexPlan:
                     work.splits,
                     work.block_m,
                 )
-            index_topk_rows(logits, self.lengths[rows], indices[rows], sort=False)
+            index_topk_rows(
+                logits,
+                self.lengths[rows],
+                indices[rows],
+                sort=False,
+                deterministic=not self.use_bf16_logits,
+            )
             ucap = min(words * 32, bq * self.topk)
             union = self._step_union[:nt, :ucap]
             ucount = self._step_union_count[:nt]
@@ -741,6 +799,16 @@ class IndexState:
         self._decode_tiles: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._width = 0
         self._buffers: _DecodeBuffers | None = None
+        self._varlen_warmed: tuple[set[int], int, int] | None = None
+
+    @property
+    def _use_bf16_logits(self) -> bool:
+        return (
+            _SM90_FP8_INDEX_KEY
+            and _SM90_BF16_INDEX_LOGITS
+            and not self.batch_invariant
+            and (self.nvfp4_kv or self.bf16_triton_kv)
+        )
 
     def bind(self, md: Any, device: torch.device) -> None:
         """Allocate decode buffers during profiling so KV-cache sizing accounts for the memory."""
@@ -757,17 +825,41 @@ class IndexState:
         }
         _zero_row_starts(rows, device)
         self._width = width
+        self._varlen_warmed = None
         if width <= self.topk:
             self._buffers = None
             return
-        score_rows = max(1, min(rows, _DECODE_SCORE_BYTES // (4 * width)))
+        use_bf16 = self._use_bf16_logits
+        elem_bytes = 2 if use_bf16 else 4
+        col_align = 8 if use_bf16 else 4
+        aligned_w = triton.cdiv(width, col_align) * col_align
+        score_rows = max(1, min(rows, _DECODE_SCORE_BYTES // (elem_bytes * aligned_w)))
         from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host import (
             warmup_prefill,
+            warmup_varlen,
         )
 
-        # Decode uses the same per-row selection rule as prefill. Compile the
-        # deterministic engine before a decode step can enter CUDA graph capture.
-        warmup_prefill(self.topk, width, deterministic=True)
+        # Compile top-k engines before any decode step can enter CUDA graph capture.
+        if use_bf16:
+            warmup_prefill(self.topk, width, deterministic=False, dtype=torch.bfloat16)
+            max_v_reqs = min(_VARLEN_MAX_REQS, md.max_num_sequences)
+            warm_ws = {1, max_width}
+            for w in sorted(warm_ws):
+                row_list = [r * w for r in range(1, max_v_reqs + 1) if r * w <= score_rows]
+                if row_list:
+                    warmup_varlen(
+                        self.topk,
+                        width,
+                        compress_ratio=1,
+                        next_n=w,
+                        num_rows_list=row_list,
+                        row_stride=aligned_w,
+                        deterministic=False,
+                        dtype=torch.bfloat16,
+                    )
+            self._varlen_warmed = (warm_ws, max_v_reqs, aligned_w)
+        else:
+            warmup_prefill(self.topk, width, deterministic=True)
         mtp_union = None
         if (
             self.bf16_triton_kv
@@ -796,15 +888,16 @@ class IndexState:
                 max_m_active=max_m_active,
                 head_dim=head_dim,
             )
+        logit_dtype = torch.bfloat16 if use_bf16 else torch.float32
+        logits_full = torch.empty(score_rows, aligned_w, dtype=logit_dtype, device=device)
         self._buffers = _DecodeBuffers(
             torch.empty(rows, self.topk, dtype=torch.int32, device=device),
             None
             if (self.nvfp4_kv or self.bf16_triton_kv)
             else torch.empty(1, rows, 2, self.topk, dtype=torch.int32, device=device),
-            torch.empty(score_rows, triton.cdiv(width, 4) * 4, dtype=torch.float32, device=device)[
-                :, :width
-            ],
+            logits_full[:, :width],
             mtp_union=mtp_union,
+            logits_full=logits_full,
         )
 
     def _cache_layout(self, md: Any) -> _Layout:
@@ -850,7 +943,9 @@ class IndexState:
             for row in range(0, length, tile_rows):
                 tiles.append((offset + row, min(tile_rows, length - row)))
             offset += length
-        budget = max(tile_rows, _PREFILL_SCORE_BYTES // (4 * width))
+        use_bf16 = self._use_bf16_logits
+        elem_bytes = 2 if use_bf16 else 4
+        budget = max(tile_rows, _PREFILL_SCORE_BYTES // (elem_bytes * width))
         use_union = self.union_bq > 0 and _SM90_BF16_UNION_PREFILL
         bq = self.union_bq
         passes = []
@@ -867,8 +962,13 @@ class IndexState:
                     dtype=torch.int32,
                 )
             ).to(device, non_blocking=True)
-            target_mult = 26 if width >= 65536 else 2
-            splits = min(triton.cdiv(target_mult * self.num_sms, len(group)), triton.cdiv(width, _SCORE_COLS))
+            if use_bf16:
+                target_mult = 16 if width >= 65536 else 8
+            else:
+                target_mult = 26 if width >= 65536 else 2
+            splits = max(
+                1, min(triton.cdiv(target_mult * self.num_sms, len(group)), triton.cdiv(width, _SCORE_COLS))
+            )
             attn_starts = attn_sizes = None
             attn_splits = 1
             if use_union:
@@ -983,17 +1083,24 @@ class IndexState:
             and decode_tiles is not None
             and (n_rows % width_per_request == 0)
         )
+        use_bf16 = self._use_bf16_logits
+        varlen_ok = False
+        kv_lens_slice = md.kv_lens_cuda_runtime[: md.num_seqs]
         if buffers is not None:
             group_size, width = buffers.logits.shape
+            dec_cta = (8 if width >= 131072 else 4) * self.num_sms if use_bf16 else 32 * self.num_sms
             if grouped_scores:
                 group_size = max(width_per_request, (group_size // width_per_request) * width_per_request)
                 d_starts, d_sizes = decode_tiles
                 for start in range(0, n_rows, group_size):
                     end = min(n_rows, start + group_size)
                     num_reqs = (end - start) // width_per_request
-                    splits = min(
-                        triton.cdiv(32 * self.num_sms, max(1, num_reqs)),
-                        triton.cdiv(width, _SCORE_COLS),
+                    splits = max(
+                        1,
+                        min(
+                            triton.cdiv(dec_cta, max(1, num_reqs)),
+                            triton.cdiv(width, _SCORE_COLS),
+                        ),
                     )
                     passes.append(
                         _Pass(
@@ -1013,8 +1120,8 @@ class IndexState:
                 for start in range(0, n_rows, group_size):
                     end = min(n_rows, start + group_size)
                     size = end - start
-                    splits = min(
-                        triton.cdiv(32 * self.num_sms, size), triton.cdiv(width, _SCORE_COLS)
+                    splits = max(
+                        1, min(triton.cdiv(dec_cta, size), triton.cdiv(width, _SCORE_COLS))
                     )
                     passes.append(
                         _Pass(
@@ -1027,6 +1134,21 @@ class IndexState:
                             _DECODE_ROWS,
                         )
                     )
+            if (
+                use_bf16
+                and self._varlen_warmed is not None
+                and len(passes) == 1
+                and n_rows > 0
+                and n_rows == md.num_seqs * width_per_request
+            ):
+                warm_ws, max_v_reqs, warm_stride = self._varlen_warmed
+                if (
+                    width_per_request in warm_ws
+                    and 1 <= md.num_seqs <= max_v_reqs
+                    and buffers.logits_full is not None
+                    and buffers.logits_full.stride(0) == warm_stride
+                ):
+                    varlen_ok = True
         mtp_splits = (
             _union_splits(md.num_seqs * self.num_kv_heads, self.num_sms, max_splits=8)
             if (width_per_request >= 2 and buffers is not None and buffers.mtp_union is not None)
@@ -1048,4 +1170,6 @@ class IndexState:
             bf16_union_bq=self.union_bq,
             decode_tiles=decode_tiles,
             mtp_splits=mtp_splits,
+            kv_lens=kv_lens_slice,
+            varlen_ok=varlen_ok,
         )
