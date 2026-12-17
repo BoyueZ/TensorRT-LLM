@@ -31,7 +31,7 @@ def clamped_relu2(x: torch.Tensor, clamp: float) -> torch.Tensor:
     return limited.relu().square()
 
 
-def grouped_experts(
+def _grouped_experts_chunk(
     x: torch.Tensor,
     expert_ids: torch.Tensor,
     scores: torch.Tensor,
@@ -40,7 +40,6 @@ def grouped_experts(
     ep_rank: int,
     clamp: float,
 ) -> torch.Tensor:
-    """Apply the routing weight before the down projection and sum slots in FP32."""
     num_local = up.shape[0]
     local = expert_ids.flatten() - ep_rank * num_local
     # Remote experts sort after the last local group. Keep a fixed number of rows
@@ -53,12 +52,37 @@ def grouped_experts(
     # grouped_mm permits an unused suffix. Retain one spare row even on EP1.
     rows = F.pad(x[tokens], (0, 0, 0, 1))
     hidden = F.grouped_mm(rows, up.transpose(1, 2), offs=ends)
+    del rows
     scale = F.pad(scores.flatten()[perm], (0, 1))
     hidden = fused_clamped_relu2_scaled_inplace(hidden, scale, clamp)
     result = F.grouped_mm(hidden, down.transpose(1, 2), offs=ends)[:-1]
+    del hidden
     result = torch.where((ordered < num_local)[:, None], result, 0)
     slots = torch.empty_like(result).index_copy_(0, perm, result)
-    return slots.view(x.shape[0], expert_ids.shape[1], x.shape[1]).float().sum(1)
+    del result
+    return slots.view(x.shape[0], expert_ids.shape[1], x.shape[1]).sum(dim=1, dtype=torch.float32)
+
+
+def grouped_experts(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    ep_rank: int,
+    clamp: float,
+) -> torch.Tensor:
+    """Apply the routing weight before the down projection and sum slots in FP32."""
+    T = x.shape[0]
+    if T <= 4096:
+        return _grouped_experts_chunk(x, expert_ids, scores, up, down, ep_rank, clamp)
+    out = torch.empty((T, x.shape[1]), dtype=torch.float32, device=x.device)
+    for t0 in range(0, T, 4096):
+        t1 = min(t0 + 4096, T)
+        out[t0:t1] = _grouped_experts_chunk(
+            x[t0:t1], expert_ids[t0:t1], scores[t0:t1], up, down, ep_rank, clamp
+        )
+    return out
 
 
 def grouped_chunked_experts(

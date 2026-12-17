@@ -988,11 +988,11 @@ def mxfp8_sm90_fused_experts(
     ep_size = max(1, e_tot // num_local)
     exp_local_pairs = n_pairs / ep_size
 
-    # Pair-grid zero-binning CuTe DSL fast path bounded by verified H200 CUDA-Graph Zipf Pareto:
-    #   TP4 (I=512): T<=36 (T=48..287 -> W8A16, T=288..512 -> DG_Masked);
+    # Pair-grid zero-binning CuTe DSL fast path bounded by verified H200 CUDA-Graph E2E Pareto:
+    #   cap=131_072 keeps TP4 c1 (T=3) on Pair128 while routing TP4 c4 (T=12) to grouped W8A16;
     #   DEP4/DEP8 (I>=2048): T<=16 (T=17..512 -> DG_Masked with pre-quantized FP8 AG).
     pair128_max_t = 16 if inter_dim >= 2048 else 36
-    pair128_cap = 131_072 if inter_dim >= 2048 else 262_144
+    pair128_cap = 131_072
     if (
         x is not None
         and force_mode is None

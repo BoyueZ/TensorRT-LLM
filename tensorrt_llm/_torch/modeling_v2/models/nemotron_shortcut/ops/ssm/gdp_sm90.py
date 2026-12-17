@@ -882,3 +882,323 @@ def chunked_gdp_prefill_sm90(
         )
         return out_buf
     return o_pack.squeeze(0).view(T, M, H, DV)[:, -1].contiguous()
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 23C: Fused Conv1d(K=4) + Inline Decay/Beta + GDP Decode (+ Optional GatedRMSNorm + FP8)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _conv_step_k4_inline(
+    x_in,
+    w0,
+    w1,
+    w2,
+    w3,
+    h0,
+    h1,
+    h2,
+    active,
+):
+    x_f = x_in.to(tl.float32)
+    acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x_f
+    silu = tl.div_rn(acc, 1.0 + libdevice.exp(-acc))
+    out_bf16 = tl.where(active, silu.to(tl.bfloat16), x_in)
+    return out_bf16.to(tl.float32), h1, h2, x_f
+
+
+@triton.jit
+def _gdp_conv_decode_sm90_kernel(
+    RAW,
+    CONV_W,
+    CONV_POOL,
+    INTER_CONV,
+    RAW_TIME,
+    RAW_BETA,
+    A_LOG,
+    DT_BIAS,
+    POOL,
+    SLOTS,
+    OUT,
+    INTERMEDIATE,
+    ROWS,
+    RAW_ROW_STRIDE,
+    W_STRIDE_C,
+    CPOOL_STRIDE_S,
+    CPOOL_STRIDE_C,
+    ICONV_STRIDE_R,
+    ICONV_STRIDE_W,
+    ICONV_STRIDE_C,
+    TIME_ROW_STRIDE,
+    BETA_ROW_STRIDE,
+    G_CLAMP,
+    SLOT_STRIDE: tl.constexpr,
+    HEAD_STRIDE: tl.constexpr,
+    INTER_ROW_STRIDE: tl.constexpr,
+    INTER_TOKEN_STRIDE: tl.constexpr,
+    TOKENS: tl.constexpr,
+    M: tl.constexpr,
+    H: tl.constexpr,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Fused 2-in-1: K=4 causal_conv1d + inline decay/beta + strided GDP decode (zero tail HBM)."""
+    seq, head, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    slot = tl.load(SLOTS + seq).to(tl.int64)
+    active = slot >= 0
+    k_col = tl.arange(0, DK)
+    v_row = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+    v_ok = v_row < DV
+    live = active & v_ok
+
+    address = POOL + slot * SLOT_STRIDE + head * HEAD_STRIDE + v_row[:, None] * DK + k_col[None, :]
+    state = tl.load(address, mask=live[:, None], other=0.0).to(tl.float32)
+
+    neg_exp_a = -libdevice.exp(tl.load(A_LOG + head).to(tl.float32))
+    dt_b = tl.load(DT_BIAS + head).to(tl.float32)
+
+    inter_row = tl.load(ROWS + seq).to(tl.int64) if TOKENS > 1 else slot
+    if TOKENS > 1:
+        scratch = INTERMEDIATE + inter_row * INTER_ROW_STRIDE + head * DV * DK
+        scratch += v_row[:, None] * DK + k_col[None, :]
+
+    write_qk_conv = tile == 0
+    cpool_s = CONV_POOL + slot * CPOOL_STRIDE_S
+    iconv_r = INTER_CONV + inter_row * ICONV_STRIDE_R
+
+    # Preload Q conv weights & history taps
+    cq = (M * H * (DV + DK) + head * DK + k_col).to(tl.int64)
+    qw0 = tl.load(CONV_W + cq * W_STRIDE_C + 0).to(tl.float32)
+    qw1 = tl.load(CONV_W + cq * W_STRIDE_C + 1).to(tl.float32)
+    qw2 = tl.load(CONV_W + cq * W_STRIDE_C + 2).to(tl.float32)
+    qw3 = tl.load(CONV_W + cq * W_STRIDE_C + 3).to(tl.float32)
+    qh0 = tl.load(cpool_s + cq * CPOOL_STRIDE_C + 0, mask=active, other=0.0).to(tl.float32)
+    qh1 = tl.load(cpool_s + cq * CPOOL_STRIDE_C + 1, mask=active, other=0.0).to(tl.float32)
+    qh2 = tl.load(cpool_s + cq * CPOOL_STRIDE_C + 2, mask=active, other=0.0).to(tl.float32)
+
+    # Preload j=0 K and V conv weights & history taps
+    ck0 = (M * H * DV + head * DK + k_col).to(tl.int64)
+    kw0_0 = tl.load(CONV_W + ck0 * W_STRIDE_C + 0).to(tl.float32)
+    kw0_1 = tl.load(CONV_W + ck0 * W_STRIDE_C + 1).to(tl.float32)
+    kw0_2 = tl.load(CONV_W + ck0 * W_STRIDE_C + 2).to(tl.float32)
+    kw0_3 = tl.load(CONV_W + ck0 * W_STRIDE_C + 3).to(tl.float32)
+    kh0_0 = tl.load(cpool_s + ck0 * CPOOL_STRIDE_C + 0, mask=active, other=0.0).to(tl.float32)
+    kh0_1 = tl.load(cpool_s + ck0 * CPOOL_STRIDE_C + 1, mask=active, other=0.0).to(tl.float32)
+    kh0_2 = tl.load(cpool_s + ck0 * CPOOL_STRIDE_C + 2, mask=active, other=0.0).to(tl.float32)
+
+    cv0 = (head * DV + v_row).to(tl.int64)
+    vw0_0 = tl.load(CONV_W + cv0 * W_STRIDE_C + 0, mask=v_ok, other=0.0).to(tl.float32)
+    vw0_1 = tl.load(CONV_W + cv0 * W_STRIDE_C + 1, mask=v_ok, other=0.0).to(tl.float32)
+    vw0_2 = tl.load(CONV_W + cv0 * W_STRIDE_C + 2, mask=v_ok, other=0.0).to(tl.float32)
+    vw0_3 = tl.load(CONV_W + cv0 * W_STRIDE_C + 3, mask=v_ok, other=0.0).to(tl.float32)
+    vh0_0 = tl.load(cpool_s + cv0 * CPOOL_STRIDE_C + 0, mask=live, other=0.0).to(tl.float32)
+    vh0_1 = tl.load(cpool_s + cv0 * CPOOL_STRIDE_C + 1, mask=live, other=0.0).to(tl.float32)
+    vh0_2 = tl.load(cpool_s + cv0 * CPOOL_STRIDE_C + 2, mask=live, other=0.0).to(tl.float32)
+
+    if M == 2:
+        ck1 = (M * H * DV + (H + head) * DK + k_col).to(tl.int64)
+        kw1_0 = tl.load(CONV_W + ck1 * W_STRIDE_C + 0).to(tl.float32)
+        kw1_1 = tl.load(CONV_W + ck1 * W_STRIDE_C + 1).to(tl.float32)
+        kw1_2 = tl.load(CONV_W + ck1 * W_STRIDE_C + 2).to(tl.float32)
+        kw1_3 = tl.load(CONV_W + ck1 * W_STRIDE_C + 3).to(tl.float32)
+        kh1_0 = tl.load(cpool_s + ck1 * CPOOL_STRIDE_C + 0, mask=active, other=0.0).to(tl.float32)
+        kh1_1 = tl.load(cpool_s + ck1 * CPOOL_STRIDE_C + 1, mask=active, other=0.0).to(tl.float32)
+        kh1_2 = tl.load(cpool_s + ck1 * CPOOL_STRIDE_C + 2, mask=active, other=0.0).to(tl.float32)
+
+        cv1 = ((H + head) * DV + v_row).to(tl.int64)
+        vw1_0 = tl.load(CONV_W + cv1 * W_STRIDE_C + 0, mask=v_ok, other=0.0).to(tl.float32)
+        vw1_1 = tl.load(CONV_W + cv1 * W_STRIDE_C + 1, mask=v_ok, other=0.0).to(tl.float32)
+        vw1_2 = tl.load(CONV_W + cv1 * W_STRIDE_C + 2, mask=v_ok, other=0.0).to(tl.float32)
+        vw1_3 = tl.load(CONV_W + cv1 * W_STRIDE_C + 3, mask=v_ok, other=0.0).to(tl.float32)
+        vh1_0 = tl.load(cpool_s + cv1 * CPOOL_STRIDE_C + 0, mask=live, other=0.0).to(tl.float32)
+        vh1_1 = tl.load(cpool_s + cv1 * CPOOL_STRIDE_C + 1, mask=live, other=0.0).to(tl.float32)
+        vh1_2 = tl.load(cpool_s + cv1 * CPOOL_STRIDE_C + 2, mask=live, other=0.0).to(tl.float32)
+
+    for t in tl.static_range(TOKENS):
+        tok_idx = (seq * TOKENS + t).to(tl.int64)
+        token_head = tok_idx * H + head
+        raw_row = RAW + tok_idx * RAW_ROW_STRIDE
+
+        tv = tl.load(RAW_TIME + tok_idx * TIME_ROW_STRIDE + head).to(tl.float32) + dt_b
+        sp = tl.where(tv > 20.0, tv, libdevice.log1p(libdevice.exp(tv)))
+        g_lin = libdevice.exp(tl.maximum(neg_exp_a * sp, -G_CLAMP))
+        state *= g_lin
+        b_tok_ptr = RAW_BETA + tok_idx * BETA_ROW_STRIDE
+
+        # Householder update j=0
+        xk0 = tl.load(raw_row + ck0)
+        key0, kh0_0, kh0_1, kh0_2 = _conv_step_k4_inline(
+            xk0, kw0_0, kw0_1, kw0_2, kw0_3, kh0_0, kh0_1, kh0_2, active
+        )
+        xv0 = tl.load(raw_row + cv0, mask=v_ok, other=0.0)
+        val0, vh0_0, vh0_1, vh0_2 = _conv_step_k4_inline(
+            xv0, vw0_0, vw0_1, vw0_2, vw0_3, vh0_0, vh0_1, vh0_2, active
+        )
+        if TOKENS > 1:
+            ic_v0 = iconv_r + t * ICONV_STRIDE_W + cv0 * ICONV_STRIDE_C
+            tl.store(ic_v0 + 0, vh0_0.to(tl.bfloat16), mask=live)
+            tl.store(ic_v0 + 1, vh0_1.to(tl.bfloat16), mask=live)
+            tl.store(ic_v0 + 2, xv0, mask=live)
+            if write_qk_conv:
+                ic_k0 = iconv_r + t * ICONV_STRIDE_W + ck0 * ICONV_STRIDE_C
+                tl.store(ic_k0 + 0, kh0_0.to(tl.bfloat16), mask=active)
+                tl.store(ic_k0 + 1, kh0_1.to(tl.bfloat16), mask=active)
+                tl.store(ic_k0 + 2, xk0, mask=active)
+        else:
+            tl.store(cpool_s + cv0 * CPOOL_STRIDE_C + 0, vh0_0.to(tl.bfloat16), mask=live)
+            tl.store(cpool_s + cv0 * CPOOL_STRIDE_C + 1, vh0_1.to(tl.bfloat16), mask=live)
+            tl.store(cpool_s + cv0 * CPOOL_STRIDE_C + 2, xv0, mask=live)
+            if write_qk_conv:
+                tl.store(cpool_s + ck0 * CPOOL_STRIDE_C + 0, kh0_0.to(tl.bfloat16), mask=active)
+                tl.store(cpool_s + ck0 * CPOOL_STRIDE_C + 1, kh0_1.to(tl.bfloat16), mask=active)
+                tl.store(cpool_s + ck0 * CPOOL_STRIDE_C + 2, xk0, mask=active)
+
+        key0 *= tl.rsqrt(tl.sum(key0 * key0, axis=0) + 1e-6)
+        bv0 = tl.load(b_tok_ptr + head).to(tl.float32)
+        beta0 = tl.div_rn(1.0, 1.0 + libdevice.exp(-bv0)).to(tl.bfloat16).to(tl.float32)
+        delta0 = (val0 - tl.sum(state * key0[None, :], axis=1)) * beta0
+        state += delta0[:, None] * key0[None, :]
+
+        # Householder update j=1 (when M == 2)
+        if M == 2:
+            xk1 = tl.load(raw_row + ck1)
+            key1, kh1_0, kh1_1, kh1_2 = _conv_step_k4_inline(
+                xk1, kw1_0, kw1_1, kw1_2, kw1_3, kh1_0, kh1_1, kh1_2, active
+            )
+            xv1 = tl.load(raw_row + cv1, mask=v_ok, other=0.0)
+            val1, vh1_0, vh1_1, vh1_2 = _conv_step_k4_inline(
+                xv1, vw1_0, vw1_1, vw1_2, vw1_3, vh1_0, vh1_1, vh1_2, active
+            )
+            if TOKENS > 1:
+                ic_v1 = iconv_r + t * ICONV_STRIDE_W + cv1 * ICONV_STRIDE_C
+                tl.store(ic_v1 + 0, vh1_0.to(tl.bfloat16), mask=live)
+                tl.store(ic_v1 + 1, vh1_1.to(tl.bfloat16), mask=live)
+                tl.store(ic_v1 + 2, xv1, mask=live)
+                if write_qk_conv:
+                    ic_k1 = iconv_r + t * ICONV_STRIDE_W + ck1 * ICONV_STRIDE_C
+                    tl.store(ic_k1 + 0, kh1_0.to(tl.bfloat16), mask=active)
+                    tl.store(ic_k1 + 1, kh1_1.to(tl.bfloat16), mask=active)
+                    tl.store(ic_k1 + 2, xk1, mask=active)
+            else:
+                tl.store(cpool_s + cv1 * CPOOL_STRIDE_C + 0, vh1_0.to(tl.bfloat16), mask=live)
+                tl.store(cpool_s + cv1 * CPOOL_STRIDE_C + 1, vh1_1.to(tl.bfloat16), mask=live)
+                tl.store(cpool_s + cv1 * CPOOL_STRIDE_C + 2, xv1, mask=live)
+                if write_qk_conv:
+                    tl.store(cpool_s + ck1 * CPOOL_STRIDE_C + 0, kh1_0.to(tl.bfloat16), mask=active)
+                    tl.store(cpool_s + ck1 * CPOOL_STRIDE_C + 1, kh1_1.to(tl.bfloat16), mask=active)
+                    tl.store(cpool_s + ck1 * CPOOL_STRIDE_C + 2, xk1, mask=active)
+
+            key1 *= tl.rsqrt(tl.sum(key1 * key1, axis=0) + 1e-6)
+            bv1 = tl.load(b_tok_ptr + H + head).to(tl.float32)
+            beta1 = tl.div_rn(1.0, 1.0 + libdevice.exp(-bv1)).to(tl.bfloat16).to(tl.float32)
+            delta1 = (val1 - tl.sum(state * key1[None, :], axis=1)) * beta1
+            state += delta1[:, None] * key1[None, :]
+
+        if TOKENS > 1:
+            tl.store(scratch + t * INTER_TOKEN_STRIDE, state, mask=live[:, None])
+        else:
+            tl.store(address, state, mask=live[:, None])
+
+        # Query conv + readout
+        xq = tl.load(raw_row + cq)
+        query, qh0, qh1, qh2 = _conv_step_k4_inline(
+            xq, qw0, qw1, qw2, qw3, qh0, qh1, qh2, active
+        )
+        if write_qk_conv:
+            if TOKENS > 1:
+                ic_q = iconv_r + t * ICONV_STRIDE_W + cq * ICONV_STRIDE_C
+                tl.store(ic_q + 0, qh0.to(tl.bfloat16), mask=active)
+                tl.store(ic_q + 1, qh1.to(tl.bfloat16), mask=active)
+                tl.store(ic_q + 2, xq, mask=active)
+            else:
+                tl.store(cpool_s + cq * CPOOL_STRIDE_C + 0, qh0.to(tl.bfloat16), mask=active)
+                tl.store(cpool_s + cq * CPOOL_STRIDE_C + 1, qh1.to(tl.bfloat16), mask=active)
+                tl.store(cpool_s + cq * CPOOL_STRIDE_C + 2, xq, mask=active)
+
+        query *= tl.rsqrt(tl.sum(query * query, axis=0) + 1e-6) * (DK**-0.5)
+        value = tl.sum(state * query[None, :], axis=1)
+        tl.store(OUT + token_head * DV + v_row, value.to(tl.bfloat16), mask=v_ok)
+
+
+def gdp_conv_decode_sm90(
+    raw: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_pool: torch.Tensor,
+    inter_conv: torch.Tensor | None,
+    raw_time: torch.Tensor,
+    raw_beta: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    g_clamp: float,
+    state: torch.Tensor,
+    slots: torch.Tensor,
+    out: torch.Tensor,
+    intermediate: torch.Tensor | None,
+    intermediate_rows: torch.Tensor | None,
+    tokens_per_decode: int,
+    m: int,
+    h: int,
+    dk: int,
+    dv: int,
+    *,
+    block_v: int | None = None,
+) -> bool:
+    """Fused 2-in-1 K=4 causal_conv1d + inline decay/beta + GDP decode (returns False if unsupported)."""
+    if (
+        m not in (1, 2)
+        or conv_weight.shape[-1] != 4
+        or not (1 <= tokens_per_decode <= 4)
+        or not raw.is_cuda
+        or raw.dtype != torch.bfloat16
+        or raw.stride(-1) != 1
+        or conv_weight.stride(-1) != 1
+        or conv_pool.stride(-1) != 1
+        or raw_time.stride(-1) != 1
+        or raw_beta.stride(-1) != 1
+    ):
+        return False
+    if tokens_per_decode > 1 and (
+        inter_conv is None or intermediate is None or intermediate_rows is None or inter_conv.stride(-1) != 1
+    ):
+        return False
+    decodes = slots.numel()
+    bv = (16 if decodes * h >= 64 else 8) if block_v is None else int(block_v)
+    ic_ref = inter_conv if inter_conv is not None else conv_pool
+    _gdp_conv_decode_sm90_kernel[(decodes, h, triton.cdiv(dv, bv))](
+        raw,
+        conv_weight,
+        conv_pool,
+        ic_ref,
+        raw_time,
+        raw_beta,
+        a_log,
+        dt_bias,
+        state,
+        slots,
+        out,
+        intermediate if intermediate is not None else state,
+        intermediate_rows if intermediate_rows is not None else slots,
+        raw.stride(0),
+        conv_weight.stride(0),
+        conv_pool.stride(0),
+        conv_pool.stride(1),
+        ic_ref.stride(0),
+        ic_ref.stride(1) if tokens_per_decode > 1 else 0,
+        ic_ref.stride(2) if tokens_per_decode > 1 else ic_ref.stride(1),
+        raw_time.stride(0),
+        raw_beta.stride(0),
+        float(g_clamp),
+        SLOT_STRIDE=state.stride(0),
+        HEAD_STRIDE=state.stride(1),
+        INTER_ROW_STRIDE=intermediate.stride(0) if intermediate is not None else 0,
+        INTER_TOKEN_STRIDE=intermediate.stride(1) if intermediate is not None else 0,
+        TOKENS=tokens_per_decode,
+        M=m,
+        H=h,
+        DK=dk,
+        DV=dv,
+        BLOCK_V=bv,
+        num_warps=4,
+    )
+    return True
+

@@ -936,6 +936,18 @@ class ShortcutDecoder(DecoderModel):
             else:
                 iq, ik = self.mm(x, p["idx"]).split(self.index_dim, dim=-1)
             plan.store(layer, ik)
+        if (
+            plan is not None
+            and not lora_params
+            and not self.batch_invariant
+            and self._attend is self._attention_bf16_triton
+            and qkv.shape[0] >= 5
+            and _supports_prequant_fp8(p["o"])
+        ):
+            out = plan.attend_bf16(layer, qkv, iq, return_fp8=True)
+            if isinstance(out, tuple):
+                return tp_reduce(_apply_prequant_fp8(out, p["o"]))
+            return tp_reduce(self._adapted_mm(out, p["o"], "o", layer, lora_params))
         out = self._attend(local_layer, p, qkv, iq, step, md, plan, layer)
         return tp_reduce(self._adapted_mm(out, p["o"], "o", layer, lora_params))
 

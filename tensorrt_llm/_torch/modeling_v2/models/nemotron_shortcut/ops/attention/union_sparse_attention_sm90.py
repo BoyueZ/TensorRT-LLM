@@ -33,7 +33,7 @@ def sm90_union_bq(group_size: int, head_dim: int = 128) -> int:
     return max(1, 64 // group_size)
 
 
-@triton.jit(do_not_specialize=["softmax_scale", "num_splits"])
+@triton.jit(do_not_specialize=["softmax_scale", "num_splits", "m_pad"])
 def _union_sparse_attention_bf16_sm90_kernel(
     q,
     q_stride_r,
@@ -60,6 +60,10 @@ def _union_sparse_attention_bf16_sm90_kernel(
     out,
     out_stride_r,
     out_stride_h,
+    aq_ptr,
+    sa_ptr,
+    aq_stride_r,
+    m_pad,
     partial_out,
     po_stride_t,
     po_stride_h,
@@ -81,6 +85,7 @@ def _union_sparse_attention_bf16_sm90_kernel(
     SPLIT: tl.constexpr,
     CAUSAL: tl.constexpr,
     COMPACT_MASK: tl.constexpr,
+    WRITE_FP8: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     kv_head = tl.program_id(1).to(tl.int64)
@@ -200,6 +205,37 @@ def _union_sparse_attention_bf16_sm90_kernel(
         pl_base = partial_lse + t * pl_stride_t + kv_head * pl_stride_h + split * pl_stride_s
         tl.store(po_base + m[:, None] * po_stride_m + d[None, :], norm_acc, mask=row_ok[:, None])
         tl.store(pl_base + m, lse, mask=row_ok)
+    elif WRITE_FP8:
+        val = norm_acc.to(tl.bfloat16).to(tl.float32)
+        if HEAD_DIM == 128:
+            amax = tl.maximum(tl.max(tl.abs(val), axis=1), 1e-12)
+            sc = amax * (1.0 / 448.0)
+            inv_sc = tl.div_rn(448.0, amax)
+            q_fp8 = (val * inv_sc[:, None]).to(tl.float8e4nv)
+            tl.store(
+                aq_ptr + rows[:, None] * aq_stride_r + q_heads[:, None] * 128 + d[None, :],
+                q_fp8,
+                mask=row_ok[:, None],
+            )
+            tl.store(sa_ptr + q_heads.to(tl.int64) * m_pad + rows, sc, mask=row_ok)
+        else:
+            GROUPS_D: tl.constexpr = HEAD_DIM // 128
+            val3 = tl.reshape(val, (M_PAD, GROUPS_D, 128))
+            amax = tl.maximum(tl.max(tl.abs(val3), axis=2), 1e-12)
+            sc = amax * (1.0 / 448.0)
+            inv_sc = tl.div_rn(448.0, amax)
+            q_fp8 = tl.reshape((val3 * inv_sc[:, :, None]).to(tl.float8e4nv), (M_PAD, HEAD_DIM))
+            tl.store(
+                aq_ptr + rows[:, None] * aq_stride_r + q_heads[:, None] * HEAD_DIM + d[None, :],
+                q_fp8,
+                mask=row_ok[:, None],
+            )
+            g_offs = tl.arange(0, GROUPS_D)
+            tl.store(
+                sa_ptr + (q_heads[:, None] * GROUPS_D + g_offs[None, :]).to(tl.int64) * m_pad + rows[:, None],
+                sc,
+                mask=row_ok[:, None],
+            )
     else:
         tl.store(
             out + rows[:, None] * out_stride_r + q_heads[:, None] * out_stride_h + d[None, :],
@@ -208,7 +244,7 @@ def _union_sparse_attention_bf16_sm90_kernel(
         )
 
 
-@triton.jit(do_not_specialize=["num_splits"])
+@triton.jit(do_not_specialize=["num_splits", "m_pad"])
 def _merge_splits_bf16_sm90_kernel(
     tile_row0,
     tile_rows,
@@ -224,10 +260,15 @@ def _merge_splits_bf16_sm90_kernel(
     out,
     out_stride_r,
     out_stride_h,
+    aq_ptr,
+    sa_ptr,
+    aq_stride_r,
+    m_pad,
     num_splits,
     GROUP: tl.constexpr,
     BQ: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    WRITE_FP8: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     kv_head = tl.program_id(1).to(tl.int64)
@@ -260,7 +301,28 @@ def _merge_splits_bf16_sm90_kernel(
             acc += w * po
             denom += w
     inv = tl.where(denom > 0.0, 1.0 / denom, 0.0)
-    tl.store(out + row * out_stride_r + q_head * out_stride_h + d, (acc * inv).to(out.dtype.element_ty))
+    merged = acc * inv
+    if WRITE_FP8:
+        val = merged.to(tl.bfloat16).to(tl.float32)
+        if HEAD_DIM == 128:
+            amax = tl.maximum(tl.max(tl.abs(val), axis=0), 1e-12)
+            sc = amax * (1.0 / 448.0)
+            inv_sc = tl.div_rn(448.0, amax)
+            q_fp8 = (val * inv_sc).to(tl.float8e4nv)
+            tl.store(aq_ptr + row * aq_stride_r + q_head * 128 + d, q_fp8)
+            tl.store(sa_ptr + q_head * m_pad + row, sc)
+        else:
+            GROUPS_D: tl.constexpr = HEAD_DIM // 128
+            val2 = tl.reshape(val, (GROUPS_D, 128))
+            amax = tl.maximum(tl.max(tl.abs(val2), axis=1), 1e-12)
+            sc = amax * (1.0 / 448.0)
+            inv_sc = tl.div_rn(448.0, amax)
+            q_fp8 = tl.reshape((val2 * inv_sc[:, None]).to(tl.float8e4nv), (HEAD_DIM,))
+            tl.store(aq_ptr + row * aq_stride_r + q_head * HEAD_DIM + d, q_fp8)
+            g_offs = tl.arange(0, GROUPS_D)
+            tl.store(sa_ptr + (q_head * GROUPS_D + g_offs) * m_pad + row, sc)
+    else:
+        tl.store(out + row * out_stride_r + q_head * out_stride_h + d, merged.to(out.dtype.element_ty))
 
 
 
@@ -276,7 +338,7 @@ def union_sparse_attention_bf16_sm90(
     union: torch.Tensor | None,
     union_count: torch.Tensor | None,
     bits: torch.Tensor | None,
-    out: torch.Tensor,
+    out: torch.Tensor | None,
     tokens_per_block: int,
     softmax_scale: float,
     bq: int,
@@ -289,11 +351,13 @@ def union_sparse_attention_bf16_sm90(
     block_n: int | None = None,
     num_warps: int | None = None,
     num_stages: int | None = None,
-) -> torch.Tensor:
-    """Run SM90 BF16 tile-union sparse (or dense causal) paged GQA into ``out``."""
+    out_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Run SM90 BF16 tile-union sparse (or dense causal) paged GQA into ``out`` or inline FP8."""
     num_tiles = tile_row0.numel()
+    write_fp8 = out_fp8 is not None
     if num_tiles == 0:
-        return out
+        return out_fp8 if write_fp8 else out
     _, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     group = num_q_heads // num_kv_heads
@@ -310,6 +374,18 @@ def union_sparse_attention_bf16_sm90(
         if (tokens_per_block > 0 and (tokens_per_block & (tokens_per_block - 1)) == 0)
         else -1
     )
+
+    if write_fp8:
+        assert head_dim % 128 == 0
+        aq, sa = out_fp8
+        sa_m_pad = sa.stride(0)
+        out_t = q
+    else:
+        assert out is not None
+        aq = out
+        sa = out
+        sa_m_pad = 0
+        out_t = out
 
     use_split = splits > 1
     if use_split:
@@ -332,8 +408,8 @@ def union_sparse_attention_bf16_sm90(
         po = partial_out
         pl = partial_lse
     else:
-        po = out
-        pl = out
+        po = out_t
+        pl = out_t
 
     u_ptr = tile_row0 if union is None else union
     uc_ptr = tile_rows if union_count is None else union_count
@@ -364,9 +440,13 @@ def union_sparse_attention_bf16_sm90(
         uc_ptr,
         b_ptr,
         b_stride,
-        out,
-        out.stride(0),
-        out.stride(1),
+        out_t,
+        out_t.stride(0),
+        out_t.stride(1),
+        aq,
+        sa,
+        aq.stride(0) if write_fp8 else 0,
+        sa_m_pad,
         po,
         po.stride(0) if use_split else 0,
         po.stride(1) if use_split else 0,
@@ -388,6 +468,7 @@ def union_sparse_attention_bf16_sm90(
         SPLIT=use_split,
         CAUSAL=causal,
         COMPACT_MASK=compact_mask,
+        WRITE_FP8=write_fp8,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -404,13 +485,18 @@ def union_sparse_attention_bf16_sm90(
             pl.stride(0),
             pl.stride(1),
             pl.stride(2),
-            out,
-            out.stride(0),
-            out.stride(1),
+            out_t,
+            out_t.stride(0),
+            out_t.stride(1),
+            aq,
+            sa,
+            aq.stride(0) if write_fp8 else 0,
+            sa_m_pad,
             splits,
             GROUP=group,
             BQ=bq,
             HEAD_DIM=head_dim,
+            WRITE_FP8=write_fp8,
             num_warps=4,
         )
-    return out
+    return out_fp8 if write_fp8 else out

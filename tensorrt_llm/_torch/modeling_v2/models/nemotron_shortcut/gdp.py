@@ -21,6 +21,7 @@ from .ops.ssm.gdp_sm90 import (
     chunked_gdp_prefill_sm90,
     fused_decay_beta,
     fused_verify_conv_sm90,
+    gdp_conv_decode_sm90,
     gdp_decode_strided,
     gdp_decode_strided_inline_db_sm90,
 )
@@ -168,189 +169,224 @@ def gdp_mixer(
     cache = md.kv_cache_manager.mamba_layer_cache(layer_idx)
     convolved = None
     tail = None
-    if contexts:
-        offsets = step.bounds
-        resumed = step.resumed
-        raw_ctx = raw[:ctx_tokens]
-        conv_buf = getattr(core, "_gdp_conv_scratch", None)
-        if (
-            conv_buf is None
-            or conv_buf.device != raw_ctx.device
-            or conv_buf.dtype != raw_ctx.dtype
-            or conv_buf.shape[1] != raw_ctx.shape[1]
-            or conv_buf.shape[0] < ctx_tokens
-        ):
-            conv_buf = torch.empty_like(raw_ctx, memory_format=torch.contiguous_format)
-            core._gdp_conv_scratch = conv_buf
-        convolved = conv_buf[:ctx_tokens]
-        if core.batch_invariant or not fast_causal_conv1d_fwd_sm90(
-            raw_ctx,
+    h, m, dv, dk = core.gdp_heads, core.m, core.gdp_dv, core.gdp_dk
+    fused_conv_dec = False
+    out = None
+    if (
+        not core.batch_invariant
+        and contexts == 0
+        and decodes > 0
+        and decodes * h <= 64
+        and time.is_cuda
+        and time.stride(-1) == 1
+        and beta.stride(-1) == 1
+    ):
+        out = projection.new_empty((rows, h, dv))
+        fused_conv_dec = gdp_conv_decode_sm90(
+            raw,
             layer["gdp_conv"],
             cache.conv,
-            offsets,
-            slots[:contexts],
-            resumed,
-            convolved,
-            step.longest_context,
-        ):
-            causal_conv_prefill(
-                raw_ctx.T,
+            cache.intermediate_conv_window if tokens_per_decode > 1 else None,
+            time,
+            beta,
+            layer["gdp_a_log"],
+            layer["gdp_dt_bias"],
+            core.gdp_g_clamp_value,
+            cache.temporal,
+            slots,
+            out,
+            cache.intermediate_ssm if tokens_per_decode > 1 else None,
+            step.intermediate_rows if tokens_per_decode > 1 else None,
+            tokens_per_decode,
+            m,
+            h,
+            dk,
+            dv,
+        )
+
+    if not fused_conv_dec:
+        if contexts:
+            offsets = step.bounds
+            resumed = step.resumed
+            raw_ctx = raw[:ctx_tokens]
+            conv_buf = getattr(core, "_gdp_conv_scratch", None)
+            if (
+                conv_buf is None
+                or conv_buf.device != raw_ctx.device
+                or conv_buf.dtype != raw_ctx.dtype
+                or conv_buf.shape[1] != raw_ctx.shape[1]
+                or conv_buf.shape[0] < ctx_tokens
+            ):
+                conv_buf = torch.empty_like(raw_ctx, memory_format=torch.contiguous_format)
+                core._gdp_conv_scratch = conv_buf
+            convolved = conv_buf[:ctx_tokens]
+            if core.batch_invariant or not fast_causal_conv1d_fwd_sm90(
+                raw_ctx,
                 layer["gdp_conv"],
                 cache.conv,
                 offsets,
                 slots[:contexts],
                 resumed,
-                convolved.T,
-            )
-    if decodes:
-        tail = raw[ctx_tokens:]
-        if tokens_per_decode > 1:
-            intermediate_rows = step.intermediate_rows
-            fused = (
-                None
-                if core.batch_invariant
-                else fused_verify_conv_sm90(
-                    tail,
+                convolved,
+                step.longest_context,
+            ):
+                causal_conv_prefill(
+                    raw_ctx.T,
                     layer["gdp_conv"],
                     cache.conv,
-                    cache.intermediate_conv_window,
-                    slots[contexts:],
-                    intermediate_rows,
-                    tokens_per_decode,
+                    offsets,
+                    slots[:contexts],
+                    resumed,
+                    convolved.T,
                 )
-            )
-            tail = (
-                fused
-                if fused is not None
-                else _verify_conv(
-                    tail,
-                    layer["gdp_conv"],
-                    cache,
-                    slots[contexts:],
-                    intermediate_rows,
-                    tokens_per_decode,
+        if decodes:
+            tail = raw[ctx_tokens:]
+            if tokens_per_decode > 1:
+                intermediate_rows = step.intermediate_rows
+                fused = (
+                    None
+                    if core.batch_invariant
+                    else fused_verify_conv_sm90(
+                        tail,
+                        layer["gdp_conv"],
+                        cache.conv,
+                        cache.intermediate_conv_window,
+                        slots[contexts:],
+                        intermediate_rows,
+                        tokens_per_decode,
+                    )
                 )
-            )
-        else:
-            causal_conv_update(tail.unsqueeze(-1), layer["gdp_conv"], cache.conv, slots[contexts:])
+                tail = (
+                    fused
+                    if fused is not None
+                    else _verify_conv(
+                        tail,
+                        layer["gdp_conv"],
+                        cache,
+                        slots[contexts:],
+                        intermediate_rows,
+                        tokens_per_decode,
+                    )
+                )
+            else:
+                causal_conv_update(tail.unsqueeze(-1), layer["gdp_conv"], cache.conv, slots[contexts:])
 
-    h, m, dv, dk = core.gdp_heads, core.m, core.gdp_dv, core.gdp_dk
-    inline_dec_db = (
-        not core.batch_invariant
-        and contexts == 0
-        and 0 < decodes <= 32
-        and time.is_cuda
-        and time.stride(-1) == 1
-        and beta.stride(-1) == 1
-    )
-    log_decay = g_lin = None
-    if not inline_dec_db:
-        if (
+        inline_dec_db = (
             not core.batch_invariant
+            and contexts == 0
+            and 0 < decodes <= 32
             and time.is_cuda
             and time.stride(-1) == 1
             and beta.stride(-1) == 1
-        ):
-            log_decay, g_lin, beta = fused_decay_beta(
-                time, beta, layer["gdp_a_log"], layer["gdp_dt_bias"], core.gdp_g_clamp_value, m, h
-            )
-        else:
-            log_decay = -layer["gdp_a_log"].float().exp() * F.softplus(
-                time.float() + layer["gdp_dt_bias"]
-            )
-            log_decay = log_decay.clamp_min(-core.gdp_g_clamp_value)
-            beta = beta.sigmoid().view(-1, m, h)
-
-    out = None if (contexts and not decodes) else projection.new_empty((rows, h, dv))
-    if contexts:
-        assert convolved is not None
-        assert log_decay is not None
-        vc, kc, qc = convolved.split((m * h * dv, m * h * dk, h * dk), dim=-1)
-        vc, kc, qc = vc.reshape(-1, m, h, dv), kc.reshape(-1, m, h, dk), qc.reshape(-1, h, dk)
-        prefilled = None
-        if not core.batch_invariant:
-            prefilled = chunked_gdp_prefill_sm90(
-                qc,
-                kc,
-                vc,
-                log_decay[:ctx_tokens],
-                beta[:ctx_tokens],
-                cache.temporal,
-                slots[:contexts],
-                resumed,
-                step.long_bounds,
-                step.longest_context,
-                virt_bounds=step.virt_bounds,
-                out_buf=out[:ctx_tokens] if out is not None else None,
-            )
-        if prefilled is None:
-            ctx_args = (qc, kc, vc, log_decay[:ctx_tokens], beta[:ctx_tokens], cache.temporal)
-            if not core.batch_invariant and supports_ordered_prefill(*ctx_args):
-                prefilled = ordered_prefill(
-                    *ctx_args, slots[:contexts].long(), resumed, step.long_bounds
+        )
+        log_decay = g_lin = None
+        if not inline_dec_db:
+            if (
+                not core.batch_invariant
+                and time.is_cuda
+                and time.stride(-1) == 1
+                and beta.stride(-1) == 1
+            ):
+                log_decay, g_lin, beta = fused_decay_beta(
+                    time, beta, layer["gdp_a_log"], layer["gdp_dt_bias"], core.gdp_g_clamp_value, m, h
                 )
             else:
-                prefilled = _prefill(
-                    *ctx_args, slots[:contexts].long(), resumed, step.long_bounds
+                log_decay = -layer["gdp_a_log"].float().exp() * F.softplus(
+                    time.float() + layer["gdp_dt_bias"]
                 )
-        if out is None:
-            out = prefilled
-        elif prefilled.data_ptr() != out[:ctx_tokens].data_ptr():
-            out[:ctx_tokens] = prefilled
+                log_decay = log_decay.clamp_min(-core.gdp_g_clamp_value)
+                beta = beta.sigmoid().view(-1, m, h)
 
-    if decodes:
-        assert tail is not None
-        vd, kd, qd = tail.split((m * h * dv, m * h * dk, h * dk), dim=-1)
-        vd, kd, qd = vd.reshape(-1, m, h, dv), kd.reshape(-1, m, h, dk), qd.reshape(-1, h, dk)
-        state = cache.temporal
-        intermediate = cache.intermediate_ssm if tokens_per_decode > 1 else None
-        if inline_dec_db and qd.is_cuda:
-            gdp_decode_strided_inline_db_sm90(
-                qd,
-                kd,
-                vd,
-                time,
-                beta,
-                layer["gdp_a_log"],
-                layer["gdp_dt_bias"],
-                core.gdp_g_clamp_value,
-                state,
-                slots[contexts:],
-                out[ctx_tokens:],
-                intermediate,
-                step.intermediate_rows if tokens_per_decode > 1 else None,
-                tokens_per_decode,
-            )
-        elif not core.batch_invariant and qd.is_cuda:
-            g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp().contiguous()
-            gdp_decode_strided(
-                qd,
-                kd,
-                vd,
-                g_dec,
-                beta[ctx_tokens:],
-                state,
-                slots[contexts:],
-                out[ctx_tokens:],
-                intermediate,
-                step.intermediate_rows if tokens_per_decode > 1 else None,
-                tokens_per_decode,
-            )
-        else:
-            g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp().contiguous()
-            gdp_decode(
-                qd.contiguous(),
-                kd.contiguous(),
-                vd.contiguous(),
-                g_dec.contiguous(),
-                beta[ctx_tokens:].contiguous(),
-                state,
-                slots[contexts:],
-                out[ctx_tokens:],
-                intermediate,
-                step.intermediate_rows if tokens_per_decode > 1 else None,
-                tokens_per_decode,
-            )
+        out = None if (contexts and not decodes) else projection.new_empty((rows, h, dv))
+        if contexts:
+            assert convolved is not None
+            assert log_decay is not None
+            vc, kc, qc = convolved.split((m * h * dv, m * h * dk, h * dk), dim=-1)
+            vc, kc, qc = vc.reshape(-1, m, h, dv), kc.reshape(-1, m, h, dk), qc.reshape(-1, h, dk)
+            prefilled = None
+            if not core.batch_invariant:
+                prefilled = chunked_gdp_prefill_sm90(
+                    qc,
+                    kc,
+                    vc,
+                    log_decay[:ctx_tokens],
+                    beta[:ctx_tokens],
+                    cache.temporal,
+                    slots[:contexts],
+                    resumed,
+                    step.long_bounds,
+                    step.longest_context,
+                    virt_bounds=step.virt_bounds,
+                    out_buf=out[:ctx_tokens] if out is not None else None,
+                )
+            if prefilled is None:
+                ctx_args = (qc, kc, vc, log_decay[:ctx_tokens], beta[:ctx_tokens], cache.temporal)
+                if not core.batch_invariant and supports_ordered_prefill(*ctx_args):
+                    prefilled = ordered_prefill(
+                        *ctx_args, slots[:contexts].long(), resumed, step.long_bounds
+                    )
+                else:
+                    prefilled = _prefill(
+                        *ctx_args, slots[:contexts].long(), resumed, step.long_bounds
+                    )
+            if out is None:
+                out = prefilled
+            elif prefilled.data_ptr() != out[:ctx_tokens].data_ptr():
+                out[:ctx_tokens] = prefilled
+
+        if decodes:
+            assert tail is not None
+            vd, kd, qd = tail.split((m * h * dv, m * h * dk, h * dk), dim=-1)
+            vd, kd, qd = vd.reshape(-1, m, h, dv), kd.reshape(-1, m, h, dk), qd.reshape(-1, h, dk)
+            state = cache.temporal
+            intermediate = cache.intermediate_ssm if tokens_per_decode > 1 else None
+            if inline_dec_db and qd.is_cuda:
+                gdp_decode_strided_inline_db_sm90(
+                    qd,
+                    kd,
+                    vd,
+                    time,
+                    beta,
+                    layer["gdp_a_log"],
+                    layer["gdp_dt_bias"],
+                    core.gdp_g_clamp_value,
+                    state,
+                    slots[contexts:],
+                    out[ctx_tokens:],
+                    intermediate,
+                    step.intermediate_rows if tokens_per_decode > 1 else None,
+                    tokens_per_decode,
+                )
+            elif not core.batch_invariant and qd.is_cuda:
+                g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp().contiguous()
+                gdp_decode_strided(
+                    qd,
+                    kd,
+                    vd,
+                    g_dec,
+                    beta[ctx_tokens:],
+                    state,
+                    slots[contexts:],
+                    out[ctx_tokens:],
+                    intermediate,
+                    step.intermediate_rows if tokens_per_decode > 1 else None,
+                    tokens_per_decode,
+                )
+            else:
+                g_dec = g_lin[ctx_tokens:] if g_lin is not None else log_decay[ctx_tokens:].exp().contiguous()
+                gdp_decode(
+                    qd.contiguous(),
+                    kd.contiguous(),
+                    vd.contiguous(),
+                    g_dec.contiguous(),
+                    beta[ctx_tokens:].contiguous(),
+                    state,
+                    slots[contexts:],
+                    out[ctx_tokens:],
+                    intermediate,
+                    step.intermediate_rows if tokens_per_decode > 1 else None,
+                    tokens_per_decode,
+                )
 
     if not core.batch_invariant and supports_gated_rmsnorm(out, gate, layer["gdp_norm"]):
         if return_fp8 and out_buf is None:

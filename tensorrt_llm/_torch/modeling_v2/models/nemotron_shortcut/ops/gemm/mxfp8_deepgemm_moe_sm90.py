@@ -975,9 +975,9 @@ def deepgemm_moe_contiguous_sm90(
     e_tot = 512 if (512 % E_loc == 0 and E_loc <= 512) else E_loc
     ep_size = max(1, e_tot // E_loc)
     in_graph = torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph()
-    # Inside CUDA/breakable graphs, M_alloc uses worst-case m_cap in the private graph pool.
-    # Capping chunk to 4096 for ep_size>=4 bounds private-pool peak while keeping 128-row tile fill high.
-    chunk = 4096 if (in_graph and ep_size >= 4) else 16384
+    # Capping chunk to 4096 for ep_size>=4 bounds peak HBM both during eager profiling and BCG capture
+    # (critical for 8x H200 DEP8 MNT=4096 1M TB4.1) while keeping 128-row tile fill high.
+    chunk = 4096 if ep_size >= 4 else 16384
     if T <= chunk:
         return _deepgemm_moe_contiguous_chunk(
             x, expert_ids, scores, up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp, x_fp8=x_fp8

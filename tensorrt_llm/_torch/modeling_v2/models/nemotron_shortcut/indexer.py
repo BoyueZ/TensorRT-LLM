@@ -34,6 +34,7 @@ from .ops.attention.index_pool_rows import index_pool_rows
 from .ops.attention.index_scores import index_scores
 from .ops.attention.index_topk_rows import _zero_row_starts, index_topk_rows
 from .ops.attention.index_union_sm90 import index_union_sm90, mtp_union_hash_sm90, mtp_union_smem_sm90
+from .ops.attention.qsa_sparse_gqa_sm90 import qsa_sparse_gqa_bf16_sm90
 from .ops.attention.union_sparse_attention_sm90 import (
     sm90_union_bq,
     union_sparse_attention_bf16_sm90,
@@ -360,6 +361,15 @@ class IndexPlan:
             batch_invariant=self.batch_invariant,
         ).flatten(1)
 
+    @staticmethod
+    def _alloc_attn_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        rows, num_q_heads, head_dim = q.shape
+        hidden = num_q_heads * head_dim
+        m_pad = ((rows + 3) // 4) * 4
+        aq = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=q.device)
+        sa = torch.empty((hidden // 128, m_pad), dtype=torch.float32, device=q.device)
+        return aq, sa
+
     def _attend_bf16_union_prefill(
         self,
         layer: int,
@@ -369,11 +379,19 @@ class IndexPlan:
         v_cache: torch.Tensor,
         page_size: int,
         scale: float,
-    ) -> torch.Tensor:
+        *,
+        return_fp8: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Select per pass and attend over deduplicated per-tile unions on SM90."""
         n = q.shape[0]
         bq = self.bf16_union_bq
-        out = torch.empty_like(q)
+        use_fp8 = return_fp8 and (q.shape[2] % 128 == 0)
+        if use_fp8:
+            aq, sa = self._alloc_attn_fp8(q)
+            out = None
+        else:
+            aq = sa = None
+            out = torch.empty_like(q)
         if self._step_indices is None or self._step_indices.shape[0] < n:
             self._step_indices = torch.empty(n, self.topk, dtype=torch.int32, device=q.device)
         indices = self._step_indices[:n]
@@ -468,17 +486,25 @@ class IndexPlan:
                 union,
                 ucount,
                 umask,
-                out[rows],
+                None if use_fp8 else out[rows],
                 page_size,
                 scale,
                 bq=bq,
                 splits=work.attn_splits,
                 causal=False,
                 compact_mask=True,
+                out_fp8=(aq[rows], sa[:, rows]) if use_fp8 else None,
             )
-        return out
+        return (aq, sa) if use_fp8 else out.flatten(1)
 
-    def attend_bf16(self, layer: int, qkv: torch.Tensor, index_q: torch.Tensor) -> torch.Tensor:
+    def attend_bf16(
+        self,
+        layer: int,
+        qkv: torch.Tensor,
+        index_q: torch.Tensor,
+        *,
+        return_fp8: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Append BF16 K/V into HND pages and attend to the selected logical token indices."""
         k_cache, v_cache = self.layout.bf16_planes[layer]
         _, kv_heads, page_size, head_dim = k_cache.shape
@@ -495,10 +521,12 @@ class IndexPlan:
             page_size,
         )
         scale = head_dim**-0.5
+        want_fp8 = return_fp8 and not self.batch_invariant and (head_dim % 128 == 0)
         if self.bf16_causal_tiles is not None and not self.batch_invariant:
             c_starts, c_sizes, c_splits = self.bf16_causal_tiles
-            out = torch.empty_like(q)
-            union_sparse_attention_bf16_sm90(
+            fp8_pair = self._alloc_attn_fp8(q) if want_fp8 else None
+            out = None if want_fp8 else torch.empty_like(q)
+            res = union_sparse_attention_bf16_sm90(
                 q,
                 k_cache,
                 v_cache,
@@ -516,8 +544,9 @@ class IndexPlan:
                 bq=self.bf16_union_bq,
                 splits=c_splits,
                 causal=True,
+                out_fp8=fp8_pair,
             )
-            return out.flatten(1)
+            return res if want_fp8 else res.flatten(1)
         if (
             self.bf16_union_bq > 0
             and self.num_ctx_tokens > 0
@@ -526,8 +555,8 @@ class IndexPlan:
             and all(p.attn_starts is not None for p in self.passes)
         ):
             return self._attend_bf16_union_prefill(
-                layer, q, index_q, k_cache, v_cache, page_size, scale
-            ).flatten(1)
+                layer, q, index_q, k_cache, v_cache, page_size, scale, return_fp8=want_fp8
+            )
         if (
             self.num_ctx_tokens == 0
             and self.passes
@@ -551,7 +580,8 @@ class IndexPlan:
                     mtp.count[:n_reqs],
                     w,
                 )
-                out = torch.empty_like(q)
+                fp8_pair = self._alloc_attn_fp8(q) if want_fp8 else None
+                out = None if want_fp8 else torch.empty_like(q)
                 po = pl = None
                 splits = self.mtp_splits
                 if splits > 1:
@@ -565,7 +595,7 @@ class IndexPlan:
                         pl = mtp.split_pl_flat[:total_pl].view(n_reqs, kv_heads, splits, m_active)
                     else:
                         splits = 1
-                union_sparse_attention_bf16_sm90(
+                res = union_sparse_attention_bf16_sm90(
                     q,
                     k_cache,
                     v_cache,
@@ -586,9 +616,23 @@ class IndexPlan:
                     compact_mask=True,
                     partial_out=po,
                     partial_lse=pl,
+                    out_fp8=fp8_pair,
                 )
-                return out.flatten(1)
+                return res if want_fp8 else res.flatten(1)
         selected = self.select(layer, index_q)
+        if not self.batch_invariant and q.is_cuda and head_dim in (128, 256):
+            res = qsa_sparse_gqa_bf16_sm90(
+                q,
+                k_cache,
+                v_cache,
+                self.block_table,
+                selected,
+                self.requests,
+                page_size,
+                scale,
+                return_fp8=want_fp8,
+            )
+            return res if want_fp8 else res.flatten(1)
         return qsa_paged_sparse_gqa_bf16(
             q,
             k_cache,

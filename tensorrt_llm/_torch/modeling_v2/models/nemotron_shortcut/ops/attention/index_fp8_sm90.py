@@ -93,11 +93,13 @@ def _index_scores_fp8_sm90_kernel(
     split = tl.program_id(1)
     row0 = tl.load(tile_row0 + t)
     nrows = tl.load(tile_rows + t)
+    extent = tl.load(row_len + row0 + nrows - 1)
+    if split > 0 and split >= tl.cdiv(extent, BN):
+        return
     rows = row0 + tl.arange(0, BM)
     row_ok = tl.arange(0, BM) < nrows
     b = tl.load(row_req + row0).to(tl.int64)
     lens = tl.load(row_len + rows, mask=row_ok, other=0)
-    extent = tl.load(row_len + row0 + nrows - 1)
     d = tl.arange(0, D)
 
     qf = tl.load(

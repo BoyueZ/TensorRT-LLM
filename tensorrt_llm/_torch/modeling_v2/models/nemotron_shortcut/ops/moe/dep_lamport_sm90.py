@@ -659,14 +659,14 @@ def _dep_lamport_ag_fp8_kernel(
         wt_p = tl.where(v_wt == _SENTINEL_C, _FALLBACK_C, v_wt)
 
         row_base = slot_off + own0 + r64 * ROW_WORDS
-        for q in tl.static_range(WORLD):
-            if q != rank:
-                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
-                p_row = peer + row_base
-                tl.store(p_row + w_idx, pk_p)
-                tl.store(p_row + L_QUADS + nb_idx, sc_p)
-                tl.store(p_row + L_QUADS + NB + tk_idx, id_p, mask=tk_ok)
-                tl.store(p_row + L_QUADS + NB + TOPK + tk_idx, wt_p, mask=tk_ok)
+        for step in tl.static_range(1, WORLD):
+            q = (rank + step) % WORLD
+            peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+            p_row = peer + row_base
+            tl.store(p_row + w_idx, pk_p)
+            tl.store(p_row + L_QUADS + nb_idx, sc_p)
+            tl.store(p_row + L_QUADS + NB + tk_idx, id_p, mask=tk_ok)
+            tl.store(p_row + L_QUADS + NB + TOPK + tk_idx, wt_p, mask=tk_ok)
 
     # 2. Poll all (WORLD - 1) * m remote peer rows in parallel across SMs
     total_remote = (WORLD - 1) * m
@@ -823,14 +823,14 @@ def _dep_lamport_ag_ragged_fp8_kernel(
         wt_p = tl.where(v_wt == _SENTINEL_C, _FALLBACK_C, v_wt)
 
         row_base = slot_off + own0 + r64 * ROW_WORDS
-        for q in tl.static_range(WORLD):
-            if q != rank:
-                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
-                p_row = peer + row_base
-                tl.store(p_row + w_idx, pk_p)
-                tl.store(p_row + L_QUADS + nb_idx, sc_p)
-                tl.store(p_row + L_QUADS + NB + tk_idx, id_p, mask=tk_ok)
-                tl.store(p_row + L_QUADS + NB + TOPK + tk_idx, wt_p, mask=tk_ok)
+        for step in tl.static_range(1, WORLD):
+            q = (rank + step) % WORLD
+            peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+            p_row = peer + row_base
+            tl.store(p_row + w_idx, pk_p)
+            tl.store(p_row + L_QUADS + nb_idx, sc_p)
+            tl.store(p_row + L_QUADS + NB + tk_idx, id_p, mask=tk_ok)
+            tl.store(p_row + L_QUADS + NB + TOPK + tk_idx, wt_p, mask=tk_ok)
 
     # 2. Poll every remote peer row
     for q in tl.static_range(WORLD):
@@ -1087,6 +1087,7 @@ def _dep_lamport_rs_rmsnorm_kernel(
     norm_w,
     dst_bf16,
     aq_ptr,
+    aq_i16,
     sa_ptr,
     args,
     state,
@@ -1099,6 +1100,7 @@ def _dep_lamport_rs_rmsnorm_kernel(
     L: tl.constexpr,
     L_PAD: tl.constexpr,
     WORLD: tl.constexpr,
+    WIRE_BF16: tl.constexpr,
     WRITE_FP8: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -1115,49 +1117,132 @@ def _dep_lamport_rs_rmsnorm_kernel(
     rank_stride = (slot_words // WORLD).to(tl.int64)
     own_off = rank.to(tl.int64) * rank_stride
 
-    # 1. Push each peer's rows
+    L_HALF: tl.constexpr = L // 2
+    H_PAD: tl.constexpr = L_PAD // 2
+    hcols = tl.arange(0, H_PAD)
+    h_ok = hcols < L_HALF
+    ev = hcols * 2
+    od = ev + 1
+    ev_ok = ev < L
+    od_ok = od < L
+
+    # 1. Push each peer's rows in rotated ring order (eliminates NVSwitch3 incast)
     for r in range(pid, rows, nprog):
-        row_off = r.to(tl.int64) * L + cols
-        for q in tl.static_range(WORLD):
-            if q != rank:
-                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
-                v = tl.load(src_f32 + q * share64 + row_off, mask=col_ok, other=0)
+        r64 = r.to(tl.int64)
+        for step in tl.static_range(1, WORLD):
+            q = (rank + step) % WORLD
+            peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+            if WIRE_BF16:
+                row_base = q.to(tl.int64) * share64 + r64 * L
+                v0 = (
+                    tl.load(src_f32 + row_base + ev, mask=ev_ok, other=0)
+                    .to(tl.float32, bitcast=True)
+                    .to(tl.bfloat16)
+                    .to(tl.uint16, bitcast=True)
+                    .to(tl.int32)
+                )
+                v1 = (
+                    tl.load(src_f32 + row_base + od, mask=od_ok, other=0)
+                    .to(tl.float32, bitcast=True)
+                    .to(tl.bfloat16)
+                    .to(tl.uint16, bitcast=True)
+                    .to(tl.int32)
+                )
+                pk = v0 | (v1 << 16)
+                vp = tl.where(pk == _SENTINEL_C, _FALLBACK_BF16_C, pk)
+                dst_off = r64 * L_HALF + hcols
+                tl.store(peer + slot_off + own_off + dst_off, vp, mask=h_ok)
+            else:
+                row_off = r64 * L + cols
+                v = tl.load(src_f32 + q.to(tl.int64) * share64 + row_off, mask=col_ok, other=0)
                 vp = tl.where(v == _SENTINEL_C, _FALLBACK_C, v)
                 tl.store(peer + slot_off + own_off + row_off, vp, mask=col_ok)
 
     # 2. Poll peers, sum in deterministic rank order, apply RMSNorm -> BF16 or inline 1x128 FP8
-    nw = tl.load(norm_w + cols, mask=col_ok, other=0.0).to(tl.float32)
-    NB: tl.constexpr = L_PAD // 128
-    nb_idx = tl.arange(0, NB)
-    for r in range(pid, rows, nprog):
-        r64 = r.to(tl.int64)
-        row_off = r64 * L + cols
-        acc = tl.zeros([L_PAD], dtype=tl.float32)
-        for q in tl.static_range(WORLD):
-            if q == rank:
-                vq = tl.load(src_f32 + rank.to(tl.int64) * share64 + row_off, mask=col_ok, other=0)
+    if WIRE_BF16:
+        nw0 = tl.load(norm_w + ev, mask=ev_ok, other=0.0).to(tl.float32)
+        nw1 = tl.load(norm_w + od, mask=od_ok, other=0.0).to(tl.float32)
+        for r in range(pid, rows, nprog):
+            r64 = r.to(tl.int64)
+            w_off = r64 * L_HALF + hcols
+            row_base = rank.to(tl.int64) * share64 + r64 * L
+            acc0 = tl.zeros([H_PAD], dtype=tl.float32)
+            acc1 = tl.zeros([H_PAD], dtype=tl.float32)
+            for q in tl.static_range(WORLD):
+                if q == rank:
+                    acc0 += tl.load(src_f32 + row_base + ev, mask=ev_ok, other=0).to(
+                        tl.float32, bitcast=True
+                    )
+                    acc1 += tl.load(src_f32 + row_base + od, mask=od_ok, other=0).to(
+                        tl.float32, bitcast=True
+                    )
+                else:
+                    q_ptr = local + slot_off + q * rank_stride + w_off
+                    pk = tl.load(q_ptr, mask=h_ok, other=0, volatile=True)
+                    pending = tl.sum(((pk == _SENTINEL_C) & h_ok).to(tl.int32), axis=0)
+                    while pending > 0:
+                        pk = tl.load(q_ptr, mask=h_ok, other=0, volatile=True)
+                        pending = tl.sum(((pk == _SENTINEL_C) & h_ok).to(tl.int32), axis=0)
+                    lo = (pk & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+                    hi = ((pk >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+                    acc0 += lo
+                    acc1 += hi
+            x0 = tl.where(ev_ok, acc0.to(tl.bfloat16).to(tl.float32), 0.0)
+            x1 = tl.where(od_ok, acc1.to(tl.bfloat16).to(tl.float32), 0.0)
+            ss = tl.sum(x0 * x0 + x1 * x1, axis=0)
+            inv = tl.math.rsqrt(ss * (1.0 / L) + eps)
+            dst_base = r64 * L
+            y0_bf = ((x0 * inv) * nw0).to(tl.bfloat16)
+            y1_bf = ((x1 * inv) * nw1).to(tl.bfloat16)
+            if WRITE_FP8:
+                NB_H: tl.constexpr = H_PAD // 64
+                y0_2 = tl.reshape(y0_bf.to(tl.float32), [NB_H, 64])
+                y1_2 = tl.reshape(y1_bf.to(tl.float32), [NB_H, 64])
+                amax = tl.maximum(tl.max(tl.maximum(tl.abs(y0_2), tl.abs(y1_2)), axis=1), 1e-12)
+                sc = amax * (1.0 / 448.0)
+                inv_s = tl.div_rn(448.0, amax)[:, None]
+                q0 = (y0_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+                q1 = (y1_2 * inv_s).to(tl.float8e4nv).to(tl.uint8, bitcast=True).to(tl.int32)
+                q16 = tl.reshape((q0 | (q1 << 8)).to(tl.int16), [H_PAD])
+                tl.store(aq_i16 + w_off, q16, mask=h_ok)
+                nb_i = tl.arange(0, NB_H)
+                tl.store(sa_ptr + nb_i.to(tl.int64) * m_pad + r64, sc, mask=nb_i < (L // 128))
             else:
-                q_ptr = local + slot_off + q * rank_stride + row_off
-                vq = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
-                pending = tl.sum(((vq == _SENTINEL_C) & col_ok).to(tl.int32), axis=0)
-                while pending > 0:
+                tl.store(dst_bf16 + dst_base + ev, y0_bf, mask=ev_ok)
+                tl.store(dst_bf16 + dst_base + od, y1_bf, mask=od_ok)
+    else:
+        nw = tl.load(norm_w + cols, mask=col_ok, other=0.0).to(tl.float32)
+        NB: tl.constexpr = L_PAD // 128
+        nb_idx = tl.arange(0, NB)
+        for r in range(pid, rows, nprog):
+            r64 = r.to(tl.int64)
+            row_off = r64 * L + cols
+            acc = tl.zeros([L_PAD], dtype=tl.float32)
+            for q in tl.static_range(WORLD):
+                if q == rank:
+                    vq = tl.load(src_f32 + rank.to(tl.int64) * share64 + row_off, mask=col_ok, other=0)
+                else:
+                    q_ptr = local + slot_off + q * rank_stride + row_off
                     vq = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
                     pending = tl.sum(((vq == _SENTINEL_C) & col_ok).to(tl.int32), axis=0)
-            acc += vq.to(tl.float32, bitcast=True)
-        x_f = tl.where(col_ok, acc.to(tl.bfloat16).to(tl.float32), 0.0)
-        inv = tl.math.rsqrt(tl.sum(x_f * x_f, axis=0) * (1.0 / L) + eps)
-        out_bf = ((x_f * inv) * nw).to(tl.bfloat16)
-        if WRITE_FP8:
-            y_2d = tl.reshape(out_bf.to(tl.float32), [NB, 128])
-            amax = tl.maximum(tl.max(tl.abs(y_2d), axis=1), 1e-12)
-            sc = amax * (1.0 / 448.0)
-            q_1d = tl.reshape((y_2d * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv), [L_PAD])
-            tl.store(aq_ptr + row_off, q_1d, mask=col_ok)
-            tl.store(sa_ptr + nb_idx.to(tl.int64) * m_pad + r64, sc, mask=nb_idx < (L // 128))
-        else:
-            tl.store(dst_bf16 + row_off, out_bf, mask=col_ok)
+                    while pending > 0:
+                        vq = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
+                        pending = tl.sum(((vq == _SENTINEL_C) & col_ok).to(tl.int32), axis=0)
+                acc += vq.to(tl.float32, bitcast=True)
+            x_f = tl.where(col_ok, acc.to(tl.bfloat16).to(tl.float32), 0.0)
+            inv = tl.math.rsqrt(tl.sum(x_f * x_f, axis=0) * (1.0 / L) + eps)
+            out_bf = ((x_f * inv) * nw).to(tl.bfloat16)
+            if WRITE_FP8:
+                y_2d = tl.reshape(out_bf.to(tl.float32), [NB, 128])
+                amax = tl.maximum(tl.max(tl.abs(y_2d), axis=1), 1e-12)
+                sc = amax * (1.0 / 448.0)
+                q_1d = tl.reshape((y_2d * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv), [L_PAD])
+                tl.store(aq_ptr + row_off, q_1d, mask=col_ok)
+                tl.store(sa_ptr + nb_idx.to(tl.int64) * m_pad + r64, sc, mask=nb_idx < (L // 128))
+            else:
+                tl.store(dst_bf16 + row_off, out_bf, mask=col_ok)
 
-    # 3. Post-poll clear of clear_slot = (slot + 2) % 4 (linear words -> race-free with FP32 & WIRE_BF16 ragged!)
+    # 3. Post-poll clear of clear_slot = (slot + 2) % 4 (linear words -> race-free with FP32 & WIRE_BF16!)
     prev_off = clear_slot.to(tl.int64) * slot_words
     for start in range(pid * L_PAD, prev_share, nprog * L_PAD):
         w = start + cols
@@ -1170,9 +1255,10 @@ def _dep_lamport_rs_rmsnorm_kernel(
                     mask=mw,
                 )
 
+    my_words = rows * L_HALF if WIRE_BF16 else share
     ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
-        tl.store(state + 3 + slot, share)
+        tl.store(state + 3 + slot, my_words)
         tl.store(state + 3 + clear_slot, 0)
         tl.store(state, (slot + 1) % 4)
         tl.store(state + 2, 0)
@@ -1469,20 +1555,24 @@ def dep_lamport_reducescatter_rmsnorm_sm90(
     lam: DepLamportSm90,
     *,
     overlapped: bool = False,
+    wire_bf16: bool = True,
     return_fp8: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     rows = mixed.shape[0] // lam.world
     L = lam.latent
     dev = mixed.device
+    use_wire_bf16 = bool(wire_bf16 and (L % 2 == 0))
     use_fp8 = bool(return_fp8 and rows > 0 and (L % 128 == 0))
     m_pad = ((max(1, rows) + 3) // 4) * 4
     if use_fp8:
         dst = norm_weight
         aq = torch.empty((rows, L), dtype=torch.float8_e4m3fn, device=dev)
+        aq_i16 = aq.view(torch.int16).reshape(-1)
         sa = torch.empty((L // 128, m_pad), dtype=torch.float32, device=dev)
     else:
         dst = torch.empty((rows, L), dtype=norm_weight.dtype, device=dev)
         aq = dst
+        aq_i16 = dst.view(torch.int16).reshape(-1)
         sa = norm_weight
     share = rows * L
     nprog = _sm90_programs(dev, overlapped=overlapped, max_m=rows)
@@ -1491,6 +1581,7 @@ def dep_lamport_reducescatter_rmsnorm_sm90(
         norm_weight,
         dst,
         aq,
+        aq_i16,
         sa,
         lam.rs.args,
         lam.rs.state,
@@ -1503,6 +1594,7 @@ def dep_lamport_reducescatter_rmsnorm_sm90(
         L=L,
         L_PAD=triton.next_power_of_2(L),
         WORLD=lam.world,
+        WIRE_BF16=use_wire_bf16,
         WRITE_FP8=use_fp8,
         num_warps=8,
     )
