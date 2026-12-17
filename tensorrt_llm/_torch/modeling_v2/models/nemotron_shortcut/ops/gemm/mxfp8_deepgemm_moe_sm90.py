@@ -26,7 +26,38 @@ _CONTIG_NEG1_SUPPORT: dict[int, bool] = {}
 _USE_CONTIG_ZERO_SYNC = os.environ.get("TLLM_SHORTCUT_SM90_CONTIG_ZERO_SYNC", "1") != "0"
 _USE_MASKED_V2 = os.environ.get("TLLM_SHORTCUT_SM90_MASKED_MOE_V2", "1") != "0"
 _USE_MASKED_BALANCED = os.environ.get("TLLM_SHORTCUT_SM90_MASKED_BALANCED", "1") != "0"
+_USE_DG_BSM128 = os.environ.get("TLLM_SHORTCUT_SM90_DG_BSM128", "1") != "0"
+_CONTIG_MAX_ALLOC_ROWS = int(os.environ.get("TLLM_SHORTCUT_SM90_CONTIG_MAX_ALLOC_ROWS", "98304"))
 _IN_BCG_EAGER_MOE: ContextVar[bool] = ContextVar("sm90_in_bcg_eager_moe", default=False)
+
+
+def _dg_grouped_masked(deep_gemm, a, b, out, masked_m, exp_m) -> None:
+    """Invoke DeepGEMM masked FP8 grouped GEMM with BLOCK_N%128==0 to avoid SM90 BN=192 register spills."""
+    bsm_set = _USE_DG_BSM128 and hasattr(deep_gemm, "set_block_size_multiple_of")
+    if bsm_set:
+        deep_gemm.set_block_size_multiple_of((1, 128))
+    try:
+        deep_gemm.m_grouped_fp8_gemm_nt_masked(a, b, out, masked_m, exp_m, disable_ue8m0_cast=True)
+    finally:
+        if bsm_set:
+            deep_gemm.set_block_size_multiple_of((1, 1))
+
+
+def _dg_grouped_contig(deep_gemm, a, b, out, m_ind, m_alloc: int) -> None:
+    """Invoke DeepGEMM contiguous FP8 grouped GEMM with BLOCK_N%128==0 + PDL to eliminate SM90 BN=192 spills."""
+    bsm_set = _USE_DG_BSM128 and hasattr(deep_gemm, "set_block_size_multiple_of")
+    pdl_set = _USE_DG_BSM128 and hasattr(deep_gemm, "set_pdl")
+    if bsm_set:
+        deep_gemm.set_block_size_multiple_of((1, 128))
+    if pdl_set:
+        deep_gemm.set_pdl(True)
+    try:
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(a, b, out, m_ind, disable_ue8m0_cast=True)
+    finally:
+        if pdl_set:
+            deep_gemm.set_pdl(False)
+        if bsm_set:
+            deep_gemm.set_block_size_multiple_of((1, 1))
 
 
 def is_in_bcg_eager_moe() -> bool:
@@ -773,9 +804,7 @@ def deepgemm_moe_masked_sm90(
                 num_warps=4,
             )
         sa1 = sa1_cm.transpose(1, 2)
-        deep_gemm.m_grouped_fp8_gemm_nt_masked(
-            (a1, sa1), (up_w_128, up_s_128), h1, masked_m, exp_m, disable_ue8m0_cast=True
-        )
+        _dg_grouped_masked(deep_gemm, (a1, sa1), (up_w_128, up_s_128), h1, masked_m, exp_m)
         if _USE_MASKED_BALANCED:
             nw_aq = 16 if T <= 96 else 32
             bm_aq = 4 if T <= 96 else 8
@@ -820,9 +849,7 @@ def deepgemm_moe_masked_sm90(
                 num_warps=4,
             )
         sa2 = sa2_cm.transpose(1, 2)
-        deep_gemm.m_grouped_fp8_gemm_nt_masked(
-            (a2, sa2), (dn_w_128, dn_s_128), y2, masked_m, exp_m, disable_ue8m0_cast=True
-        )
+        _dg_grouped_masked(deep_gemm, (a2, sa2), (dn_w_128, dn_s_128), y2, masked_m, exp_m)
         out_bf16 = out_dtype == torch.bfloat16
         out = torch.empty((T, latent), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=dev)
         _masked_gather_sum_reset_kernel[(T, triton.cdiv(latent, 256))](
@@ -860,9 +887,7 @@ def deepgemm_moe_masked_sm90(
         TOPK=topk, BLOCK_P=bp, num_warps=4,
     )
     sa1 = sa1_cm.transpose(1, 2)
-    deep_gemm.m_grouped_fp8_gemm_nt_masked(
-        (a1, sa1), (up_w_128, up_s_128), h1, masked_m, exp_m, disable_ue8m0_cast=True
-    )
+    _dg_grouped_masked(deep_gemm, (a1, sa1), (up_w_128, up_s_128), h1, masked_m, exp_m)
 
     _masked_act_quant_1x128_kernel[(triton.cdiv(n_pairs, bp), inter // 128)](
         h1, scores, pair_e, pair_slot, a2, sa2_cm, n_pairs,
@@ -870,9 +895,7 @@ def deepgemm_moe_masked_sm90(
         CLAMP=float(clamp), INV_CLAMP=float(1.0 / clamp), BLOCK_P=bp, num_warps=4,
     )
     sa2 = sa2_cm.transpose(1, 2)
-    deep_gemm.m_grouped_fp8_gemm_nt_masked(
-        (a2, sa2), (dn_w_128, dn_s_128), y2, masked_m, exp_m, disable_ue8m0_cast=True
-    )
+    _dg_grouped_masked(deep_gemm, (a2, sa2), (dn_w_128, dn_s_128), y2, masked_m, exp_m)
 
     out_bf16 = out_dtype == torch.bfloat16
     out = torch.empty((T, latent), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=dev)
@@ -1136,6 +1159,32 @@ def _deepgemm_moe_contiguous_chunk(
         M_alloc = int(total_pad.item())
         if M_alloc == 0:
             return torch.zeros((T, latent), dtype=out_dtype, device=dev)
+        if M_alloc > _CONTIG_MAX_ALLOC_ROWS and T > 512:
+            n_sub = max(2, (M_alloc + _CONTIG_MAX_ALLOC_ROWS - 1) // _CONTIG_MAX_ALLOC_ROWS)
+            sub_t = ((max(512, (T + n_sub - 1) // n_sub) + 3) // 4) * 4
+            del cc, counts, cursor, offsets, total_pad, pair_dst
+            out_bf16 = out_dtype == torch.bfloat16
+            out = torch.empty(
+                (T, latent), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=dev
+            )
+            for t0 in range(0, T, sub_t):
+                t1 = min(T, t0 + sub_t)
+                x_sub = x[t0:t1] if x is not None else None
+                xf_sub = (x_fp8[0][t0:t1], x_fp8[1][:, t0:t1]) if x_fp8 is not None else None
+                out[t0:t1] = _deepgemm_moe_contiguous_chunk(
+                    x_sub,
+                    expert_ids[t0:t1],
+                    scores[t0:t1],
+                    up_w_128,
+                    up_s_128,
+                    dn_w_128,
+                    dn_s_128,
+                    ep_rank,
+                    clamp,
+                    x_fp8=xf_sub,
+                    out_dtype=out_dtype,
+                )
+            return out
         m_ind = torch.empty((M_alloc,), dtype=torch.int32, device=dev)
     slot_tok = torch.empty((M_alloc,), dtype=torch.int32, device=dev)
     slot_score = torch.empty((M_alloc,), dtype=torch.float32, device=dev)
@@ -1171,9 +1220,7 @@ def _deepgemm_moe_contiguous_chunk(
     if x_fp8 is None:
         del xq, sx
     h1 = torch.empty((M_alloc, inter), dtype=torch.bfloat16, device=dev)
-    deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-        (a1, sa1_cm.t()), (up_w_128, up_s_128), h1, m_ind, disable_ue8m0_cast=True
-    )
+    _dg_grouped_contig(deep_gemm, (a1, sa1_cm.t()), (up_w_128, up_s_128), h1, m_ind, M_alloc)
     del a1, sa1_cm
 
     # 2. Linear coalesced clamped-ReLU^2 * score + 1x128 quant (skips m_ind < 0 blocks & negative tanh)
@@ -1187,9 +1234,7 @@ def _deepgemm_moe_contiguous_chunk(
     )
     del h1, slot_score
     y2 = torch.empty((M_alloc, latent), dtype=torch.bfloat16, device=dev)
-    deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
-        (a2, sa2_cm.t()), (dn_w_128, dn_s_128), y2, m_ind, disable_ue8m0_cast=True
-    )
+    _dg_grouped_contig(deep_gemm, (a2, sa2_cm.t()), (dn_w_128, dn_s_128), y2, m_ind, M_alloc)
     del a2, sa2_cm, m_ind
 
     # 3. Zero-atomic, zero-memset token-centric gather + sum (direct BF16 avoids extra cast + HBM round-trip)

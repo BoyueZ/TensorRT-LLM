@@ -173,6 +173,8 @@ def gated_rmsnorm_fp8_sm90(
     z: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    *,
+    out_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Bit-exact fused gated_rmsnorm -> (aq [rows, H] e4m3, sa_cm [H//128, M_pad] fp32) for DeepGEMM."""
     if not supports_gated_rmsnorm(x, z, weight):
@@ -181,10 +183,14 @@ def gated_rmsnorm_fp8_sm90(
     if dv != 64 or (heads % 2) != 0 or rows == 0:
         return None
     H = heads * dv
-    m_pad = ((rows + 3) // 4) * 4
     dev = x.device
-    aq = torch.empty((rows, H), dtype=torch.float8_e4m3fn, device=dev)
-    sa = torch.empty((H // 128, m_pad), dtype=torch.float32, device=dev)
+    if out_fp8 is not None:
+        aq, sa = out_fp8
+        m_pad = int(sa.stride(0))
+    else:
+        m_pad = ((rows + 3) // 4) * 4
+        aq = torch.empty((rows, H), dtype=torch.float8_e4m3fn, device=dev)
+        sa = torch.empty((H // 128, m_pad), dtype=torch.float32, device=dev)
     if rows >= 64:
         br = 8
         _gated_rmsnorm_fp8_pair_tiled[(triton.cdiv(rows, br), heads // 2)](

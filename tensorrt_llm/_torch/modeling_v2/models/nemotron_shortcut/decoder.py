@@ -46,6 +46,7 @@ from .ops.gemm.mxfp8_deepgemm_moe_sm90 import (
     pack_routed_ag_fp8_sm90,
     unpack_routed_ag_fp8_sm90,
 )
+from .ops.gemm.mxfp8_sm90 import quant_fp8_1x128_colmajor_into
 from .ops.moe.dep_lamport_sm90 import (
     build_dep_lamport_sm90,
     build_dep_lmhead_lamport_sm90,
@@ -538,15 +539,97 @@ class ShortcutDecoder(DecoderModel):
             if live < out.shape[0]:
                 out[live:].zero_()
 
+        def _run_bcg_gdp_inner_fp8(
+            li: int, proj: torch.Tensor, out_aq: torch.Tensor, out_sa: torch.Tensor
+        ) -> None:
+            live = self._bcg_live
+            if live == 0:
+                if out_aq.shape[0]:
+                    out_aq.zero_()
+                    out_sa.zero_()
+                return
+            p = self._layers[li]
+            gdp_mixer(
+                self,
+                p,
+                None,
+                self._bcg_md,
+                p["layer_idx"],
+                step=self._bcg_gdp_step,
+                projection=proj[:live],
+                out_fp8_buf=(out_aq[:live], out_sa),
+            )
+            if live < out_aq.shape[0]:
+                out_aq[live:].zero_()
+                out_sa[:, live:].zero_()
+
+        def _run_bcg_attn_inner_fp8(
+            li: int,
+            qkv: torch.Tensor,
+            iq_ik: torch.Tensor | None,
+            out_aq: torch.Tensor,
+            out_sa: torch.Tensor,
+        ) -> None:
+            live = self._bcg_live
+            if live == 0:
+                if out_aq.shape[0]:
+                    out_aq.zero_()
+                    out_sa.zero_()
+                return
+            p = self._layers[li]
+            i = p["layer_idx"]
+            plan = self._bcg_plan
+            iq = None
+            if plan is not None and iq_ik is not None:
+                iq, ik = iq_ik[:live].split(self.index_dim, dim=-1)
+                plan.store(i, ik)
+            if (
+                plan is not None
+                and not self.batch_invariant
+                and self._attend is self._attention_bf16_triton
+                and live >= 5
+            ):
+                res = plan.attend_bf16(i, qkv[:live], iq, return_fp8=True)
+                if isinstance(res, tuple):
+                    r_aq, r_sa = res
+                    out_aq[:live].copy_(r_aq)
+                    out_sa[:, :live].copy_(r_sa[:, :live])
+                else:
+                    quant_fp8_1x128_colmajor_into(res, out_aq[:live], out_sa)
+            else:
+                res = self._attend(
+                    self._kv_layer[i], p, qkv[:live], iq, self._bcg_step, self._bcg_md, plan, i
+                )
+                quant_fp8_1x128_colmajor_into(res, out_aq[:live], out_sa)
+            if live < out_aq.shape[0]:
+                out_aq[live:].zero_()
+                out_sa[:, live:].zero_()
+
         @eager_on_graph
         def _bcg_gdp_break(li: int, proj: torch.Tensor, out: torch.Tensor) -> None:
             _run_bcg_gdp_inner(li, proj, out)
+
+        @eager_on_graph
+        def _bcg_gdp_break_fp8(
+            li: int, proj: torch.Tensor, out_aq: torch.Tensor, out_sa: torch.Tensor
+        ) -> None:
+            _run_bcg_gdp_inner_fp8(li, proj, out_aq, out_sa)
 
         @eager_on_graph
         def _bcg_attn_break(
             li: int, qkv: torch.Tensor, iq_ik: torch.Tensor | None, out: torch.Tensor
         ) -> None:
             _run_bcg_attn_inner(li, qkv, iq_ik, out)
+
+        @eager_on_graph
+        def _bcg_attn_break_fp8(
+            li: int,
+            qkv: torch.Tensor,
+            iq_ik: torch.Tensor | None,
+            out_aq: torch.Tensor,
+            out_sa: torch.Tensor,
+        ) -> None:
+            _run_bcg_attn_inner_fp8(li, qkv, iq_ik, out_aq, out_sa)
 
         @eager_on_graph
         def _bcg_mixer_moe_dep_fork(
@@ -556,7 +639,9 @@ class ShortcutDecoder(DecoderModel):
             routed_in: torch.Tensor,
             r_xq: torch.Tensor | None,
             r_sx: torch.Tensor | None,
-            mix_out: torch.Tensor,
+            mix_out: torch.Tensor | None,
+            mix_aq: torch.Tensor | None = None,
+            mix_sa: torch.Tensor | None = None,
         ) -> None:
             p = self._layers[li]
             is_attn = p["kind"] == _ATTN_MOE
@@ -573,9 +658,16 @@ class ShortcutDecoder(DecoderModel):
                         )
                 else:
                     self._bcg_ag_state[li] = (routed_in, r_fp8)
-                if is_attn:
+                if mix_aq is not None and mix_sa is not None:
+                    if is_attn:
+                        _run_bcg_attn_inner_fp8(li, mix_in, iq_ik, mix_aq, mix_sa)
+                    else:
+                        _run_bcg_gdp_inner_fp8(li, mix_in, mix_aq, mix_sa)
+                elif is_attn:
+                    assert mix_out is not None
                     _run_bcg_attn_inner(li, mix_in, iq_ik, mix_out)
                 else:
+                    assert mix_out is not None
                     _run_bcg_gdp_inner(li, mix_in, mix_out)
 
         @eager_on_graph
@@ -599,7 +691,9 @@ class ShortcutDecoder(DecoderModel):
                     routed_out.copy_(routed)
 
         self._bcg_gdp_break = _bcg_gdp_break
+        self._bcg_gdp_break_fp8 = _bcg_gdp_break_fp8
         self._bcg_attn_break = _bcg_attn_break
+        self._bcg_attn_break_fp8 = _bcg_attn_break_fp8
         self._bcg_mixer_moe_dep_fork = _bcg_mixer_moe_dep_fork
         self._bcg_moe_dep_tail_join = _bcg_moe_dep_tail_join
         self.prefill_target = PrefillTarget(self)
@@ -1771,18 +1865,50 @@ class _DecoderTarget:
                 else core.mm(g, p_layer["gdp_out"])
             )
 
-        bcg_attn_buf = (
-            torch.empty(
-                (n_rows, core.heads_q * core.head_dim),
-                dtype=core.dtype,
-                device=streams.device,
+        m_pad_bcg = ((n_rows + 3) // 4) * 4
+        attn_dim = core.heads_q * core.head_dim
+        bcg_attn_use_fp8 = (
+            in_bcg
+            and use_prequant
+            and (attn_dim % 128 == 0)
+            and any(p["kind"] == _ATTN_MOE for p in core._layers)
+            and all(_supports_prequant_fp8(p["o"]) for p in core._layers if p["kind"] == _ATTN_MOE)
+        )
+        bcg_gdp_use_fp8 = (
+            in_bcg
+            and use_prequant
+            and (core.gdp_v % 128 == 0)
+            and any(p["kind"] in (_GDP, _GDP_MOE) for p in core._layers)
+            and all(
+                _supports_prequant_fp8(p["gdp_out"])
+                for p in core._layers
+                if p["kind"] in (_GDP, _GDP_MOE)
             )
-            if in_bcg
+        )
+        bcg_attn_fp8 = (
+            (
+                torch.empty((n_rows, attn_dim), dtype=torch.float8_e4m3fn, device=streams.device),
+                torch.empty((attn_dim // 128, m_pad_bcg), dtype=torch.float32, device=streams.device),
+            )
+            if bcg_attn_use_fp8
+            else None
+        )
+        bcg_attn_buf = (
+            torch.empty((n_rows, attn_dim), dtype=core.dtype, device=streams.device)
+            if (in_bcg and not bcg_attn_use_fp8)
+            else None
+        )
+        bcg_gdp_fp8 = (
+            (
+                torch.empty((n_rows, core.gdp_v), dtype=torch.float8_e4m3fn, device=streams.device),
+                torch.empty((core.gdp_v // 128, m_pad_bcg), dtype=torch.float32, device=streams.device),
+            )
+            if bcg_gdp_use_fp8
             else None
         )
         bcg_gdp_buf = (
             torch.empty((n_rows, core.gdp_v), dtype=core.dtype, device=streams.device)
-            if in_bcg
+            if (in_bcg and not bcg_gdp_use_fp8)
             else None
         )
         bcg_routed_buf = (
@@ -1811,8 +1937,13 @@ class _DecoderTarget:
                             if x_fp8 is not None
                             else core.mm(x, p["gdp_in"])
                         )
-                        core._bcg_gdp_break(li, proj, bcg_gdp_buf)
-                        u_loc = core.mm(bcg_gdp_buf, p["gdp_out"])
+                        if bcg_gdp_fp8 is not None:
+                            core._bcg_gdp_break_fp8(li, proj, bcg_gdp_fp8[0], bcg_gdp_fp8[1])
+                            u_loc = core.mm_fp8(bcg_gdp_fp8, p["gdp_out"])
+                        else:
+                            assert bcg_gdp_buf is not None
+                            core._bcg_gdp_break(li, proj, bcg_gdp_buf)
+                            u_loc = core.mm(bcg_gdp_buf, p["gdp_out"])
                     else:
                         u_loc = _run_gdp_out(p, x, x_fp8, i)
                     if fuse_tp_wr:
@@ -1865,6 +1996,7 @@ class _DecoderTarget:
                             iq_ik = None
                         mix_in = qkv
                         mix_buf = bcg_attn_buf
+                        mix_fp8 = bcg_attn_fp8
                         mix_out_w = p["o"]
                     else:
                         proj = (
@@ -1875,13 +2007,19 @@ class _DecoderTarget:
                         iq_ik = None
                         mix_in = proj
                         mix_buf = bcg_gdp_buf
+                        mix_fp8 = bcg_gdp_fp8
                         mix_out_w = p["gdp_out"]
                     if bcg_eager_moe:
                         r_xq, r_sx = routed_fp8 if routed_fp8 is not None else (None, None)
+                        m_aq, m_sa = mix_fp8 if mix_fp8 is not None else (None, None)
                         core._bcg_mixer_moe_dep_fork(
-                            li, mix_in, iq_ik, routed_in, r_xq, r_sx, mix_buf
+                            li, mix_in, iq_ik, routed_in, r_xq, r_sx, mix_buf, m_aq, m_sa
                         )
-                        u = core.mm(mix_buf, mix_out_w)
+                        u = (
+                            core.mm_fp8(mix_fp8, mix_out_w)
+                            if mix_fp8 is not None
+                            else core.mm(mix_buf, mix_out_w)
+                        )
                         streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                             streams,
                             (u, p["mix_write"], p["mix_retain"]),
@@ -1897,7 +2035,12 @@ class _DecoderTarget:
                         u = bcg_routed_buf + shared
                         pending = (u, p["moe_write"], p["moe_retain"])
                     else:
-                        if kind == _ATTN_MOE:
+                        if mix_fp8 is not None:
+                            if kind == _ATTN_MOE:
+                                core._bcg_attn_break_fp8(li, mix_in, iq_ik, mix_fp8[0], mix_fp8[1])
+                            else:
+                                core._bcg_gdp_break_fp8(li, mix_in, mix_fp8[0], mix_fp8[1])
+                        elif kind == _ATTN_MOE:
                             core._bcg_attn_break(li, mix_in, iq_ik, mix_buf)
                         else:
                             core._bcg_gdp_break(li, mix_in, mix_buf)
@@ -1913,7 +2056,11 @@ class _DecoderTarget:
                                     else core._moe_routed_dep_nccl(p, routed_in, routed_fp8=routed_fp8)
                                 )
                                 join_evs[li].record(moe_stream)
-                            u = core.mm(mix_buf, mix_out_w)
+                            u = (
+                                core.mm_fp8(mix_fp8, mix_out_w)
+                                if mix_fp8 is not None
+                                else core.mm(mix_buf, mix_out_w)
+                            )
                             streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                                 streams,
                                 (u, p["mix_write"], p["mix_retain"]),
@@ -1937,7 +2084,11 @@ class _DecoderTarget:
                                     p, routed_in, routed_fp8=routed_fp8
                                 )
                                 join_evs[li].record(moe_stream)
-                            u_loc = core.mm(mix_buf, mix_out_w)
+                            u_loc = (
+                                core.mm_fp8(mix_fp8, mix_out_w)
+                                if mix_fp8 is not None
+                                else core.mm(mix_buf, mix_out_w)
+                            )
                             if fuse_tp_wr:
                                 streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                                     streams,
@@ -1985,7 +2136,11 @@ class _DecoderTarget:
                                 u = routed + shared
                                 pending = (u, p["moe_write"], p["moe_retain"])
                         else:
-                            u_loc = core.mm(mix_buf, mix_out_w)
+                            u_loc = (
+                                core.mm_fp8(mix_fp8, mix_out_w)
+                                if mix_fp8 is not None
+                                else core.mm(mix_buf, mix_out_w)
+                            )
                             if fuse_tp_wr:
                                 streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                                     streams,

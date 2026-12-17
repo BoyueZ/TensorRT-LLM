@@ -605,6 +605,49 @@ def _align_mxfp8_1x32_to_128x128_kernel(
     tl.store(w_out_ptr + n_offs[:, None].to(tl.int64) * wo_stride_n + k_offs[None, :], w_aligned)
 
 
+_USE_DG_DENSE_OPT = os.environ.get("TLLM_SHORTCUT_SM90_DG_DENSE_OPT", "1") != "0"
+
+
+def _dg_dense_fp8_nt(deep_gemm, aq, sa, w, sw, out, M: int, N: int) -> None:
+    """Invoke DeepGEMM dense FP8 GEMM avoiding SM90 non-128 BLOCK_N spills on verified tile shapes + PDL."""
+    bsm_set = (
+        _USE_DG_DENSE_OPT
+        and hasattr(deep_gemm, "set_block_size_multiple_of")
+        and (N % 128 == 0)
+        and (
+            (N % 112 == 0 and 96 <= M <= 2560)
+            or (N % 192 == 0 and N < 4096 and 1792 <= M <= 3584)
+            or (N % 160 == 0 and 4096 < N < 8192 and 1792 <= M <= 2560)
+            or (N % 160 == 0 and N < 2048 and M >= 7168)
+        )
+    )
+    pdl_set = _USE_DG_DENSE_OPT and M <= 4096 and hasattr(deep_gemm, "set_pdl")
+    if bsm_set:
+        deep_gemm.set_block_size_multiple_of((1, 128))
+    if pdl_set:
+        deep_gemm.set_pdl(True)
+    try:
+        deep_gemm.fp8_gemm_nt((aq, sa), (w, sw), out, disable_ue8m0_cast=True)
+    finally:
+        if pdl_set:
+            deep_gemm.set_pdl(False)
+        if bsm_set:
+            deep_gemm.set_block_size_multiple_of((1, 1))
+
+
+def quant_fp8_1x128_colmajor_into(
+    x: torch.Tensor, aq_out: torch.Tensor, sa_out: torch.Tensor
+) -> None:
+    """Quantize BF16 [M, K] into pre-allocated (aq_out [M, K] e4m3, sa_out [K//128, M_pad] fp32)."""
+    M, K = x.shape
+    if M == 0:
+        return
+    bm = 16
+    _quant_fp8_1x128_colmajor_kernel[(triton.cdiv(M, bm), K // 128)](
+        x, aq_out, sa_out, M, K, x.stride(0), aq_out.stride(0), sa_out.stride(0), BLOCK_M=bm, num_warps=4
+    )
+
+
 def mxfp8_sm90_fp8_prefill(
     x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
 ) -> torch.Tensor:
@@ -640,7 +683,7 @@ def mxfp8_sm90_fp8_prefill(
         num_warps=8,
     )
     out = torch.empty((M, N_pad), dtype=x.dtype, device=dev)
-    deep_gemm.fp8_gemm_nt((aq, sa), (w_2d, sw_2d), out, disable_ue8m0_cast=True)
+    _dg_dense_fp8_nt(deep_gemm, aq, sa, w_2d, sw_2d, out, M, N_pad)
     return out if N_pad == N else out[:, :N].contiguous()
 
 
@@ -1019,7 +1062,7 @@ def mxfp8_sm90_dense128_deepgemm_prequant(
     from tensorrt_llm import deep_gemm
 
     out = torch.empty((M, N_pad), dtype=out_dtype, device=dev)
-    deep_gemm.fp8_gemm_nt((aq, sa_cm[:, :M].t()), (weight_128, weight_scale_128), out, disable_ue8m0_cast=True)
+    _dg_dense_fp8_nt(deep_gemm, aq, sa_cm[:, :M].t(), weight_128, weight_scale_128, out, M, N_pad)
     return out if N_pad == N_orig else out[:, :N_orig].contiguous()
 
 
@@ -1080,7 +1123,7 @@ def mxfp8_sm90_dense128_deepgemm(
         x, aq, sa_cm, M, K, x.stride(0), aq.stride(0), sa_cm.stride(0), BLOCK_M=bm, num_warps=4
     )
     out = torch.empty((M, N_pad), dtype=x.dtype, device=dev)
-    deep_gemm.fp8_gemm_nt((aq, sa_cm[:, :M].t()), (weight_128, weight_scale_128), out, disable_ue8m0_cast=True)
+    _dg_dense_fp8_nt(deep_gemm, aq, sa_cm[:, :M].t(), weight_128, weight_scale_128, out, M, N_pad)
     return out if N_pad == N_orig else out[:, :N_orig].contiguous()
 
 
