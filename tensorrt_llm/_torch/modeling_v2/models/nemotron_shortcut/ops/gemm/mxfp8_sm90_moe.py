@@ -939,10 +939,13 @@ _CUTE_MOE_PAIR128_FN = None
 def _get_pair128_inter(dev: torch.device, n_pairs: int, inter_dim: int, dtype: torch.dtype) -> torch.Tensor:
     key = (dev, inter_dim, dtype)
     buf = _PAIR128_INTER_SCRATCH.get(key)
-    if buf is None or buf.shape[0] < n_pairs:
-        cap = max(n_pairs, 640)
-        buf = torch.empty((cap, inter_dim), dtype=dtype, device=dev)
+    if buf is None:
+        if torch.cuda.is_current_stream_capturing() or n_pairs > 640:
+            return torch.empty((n_pairs, inter_dim), dtype=dtype, device=dev)
+        buf = torch.empty((640, inter_dim), dtype=dtype, device=dev)
         _PAIR128_INTER_SCRATCH[key] = buf
+    if n_pairs > buf.shape[0]:
+        return torch.empty((n_pairs, inter_dim), dtype=dtype, device=dev)
     return buf[:n_pairs]
 
 

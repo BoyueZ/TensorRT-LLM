@@ -209,17 +209,20 @@ def gdp_mixer(
             offsets = step.bounds
             resumed = step.resumed
             raw_ctx = raw[:ctx_tokens]
-            conv_buf = getattr(core, "_gdp_conv_scratch", None)
-            if (
-                conv_buf is None
-                or conv_buf.device != raw_ctx.device
-                or conv_buf.dtype != raw_ctx.dtype
-                or conv_buf.shape[1] != raw_ctx.shape[1]
-                or conv_buf.shape[0] < ctx_tokens
-            ):
-                conv_buf = torch.empty_like(raw_ctx, memory_format=torch.contiguous_format)
-                core._gdp_conv_scratch = conv_buf
-            convolved = conv_buf[:ctx_tokens]
+            if torch.cuda.is_current_stream_capturing():
+                convolved = torch.empty_like(raw_ctx, memory_format=torch.contiguous_format)
+            else:
+                conv_buf = getattr(core, "_gdp_conv_scratch", None)
+                if (
+                    conv_buf is None
+                    or conv_buf.device != raw_ctx.device
+                    or conv_buf.dtype != raw_ctx.dtype
+                    or conv_buf.shape[1] != raw_ctx.shape[1]
+                    or conv_buf.shape[0] < ctx_tokens
+                ):
+                    conv_buf = torch.empty_like(raw_ctx, memory_format=torch.contiguous_format)
+                    core._gdp_conv_scratch = conv_buf
+                convolved = conv_buf[:ctx_tokens]
             if core.batch_invariant or not fast_causal_conv1d_fwd_sm90(
                 raw_ctx,
                 layer["gdp_conv"],

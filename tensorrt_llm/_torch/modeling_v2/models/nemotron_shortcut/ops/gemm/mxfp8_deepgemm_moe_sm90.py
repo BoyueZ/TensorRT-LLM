@@ -437,33 +437,42 @@ def _masked_gather_sum_reset_kernel(
     tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, acc, mask=mask)
 
 
+def _alloc_masked_entry(dev, E_loc, cap_m, latent, inter, cap_p, cap_t):
+    return dict(
+        cap_m=cap_m,
+        cap_p=cap_p,
+        cap_t=cap_t,
+        masked_m=torch.zeros((E_loc,), dtype=torch.int32, device=dev),
+        pair_e=torch.empty((cap_p,), dtype=torch.int32, device=dev),
+        pair_slot=torch.empty((cap_p,), dtype=torch.int32, device=dev),
+        slot_tok=torch.empty((E_loc * cap_m,), dtype=torch.int32, device=dev),
+        slot_score=torch.empty((E_loc * cap_m,), dtype=torch.float32, device=dev),
+        xq_flat=torch.empty((cap_t * latent,), dtype=torch.float8_e4m3fn, device=dev),
+        sx_flat=torch.empty(((latent // 128) * cap_t,), dtype=torch.float32, device=dev),
+        a1_flat=torch.empty((E_loc * cap_m * latent,), dtype=torch.float8_e4m3fn, device=dev),
+        sa1_flat=torch.empty((E_loc * (latent // 128) * cap_m,), dtype=torch.float32, device=dev),
+        h1_flat=torch.empty((E_loc * cap_m * inter,), dtype=torch.bfloat16, device=dev),
+        a2_flat=torch.empty((E_loc * cap_m * inter,), dtype=torch.float8_e4m3fn, device=dev),
+        sa2_flat=torch.empty((E_loc * (inter // 128) * cap_m,), dtype=torch.float32, device=dev),
+        y2_flat=torch.empty((E_loc * cap_m * latent,), dtype=torch.bfloat16, device=dev),
+    )
+
+
 def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T):
-    """Single grow-only contiguous scratch per (dev, E_loc, latent, inter) — satisfies DeepGEMM stride(0)==M*K."""
-    key = (dev, E_loc, latent, inter)
-    b = _DG_MASKED_SCRATCH.get(key)
-    if b is None or b["cap_m"] < max_m or b["cap_p"] < n_pairs or b["cap_t"] < T:
-        cap_m = max(max_m, b["cap_m"] if b is not None else 0)
-        cap_p = max(n_pairs, b["cap_p"] if b is not None else 0)
-        cap_t = max(T, b["cap_t"] if b is not None else 0)
-        b = dict(
-            cap_m=cap_m,
-            cap_p=cap_p,
-            cap_t=cap_t,
-            masked_m=torch.zeros((E_loc,), dtype=torch.int32, device=dev),
-            pair_e=torch.empty((cap_p,), dtype=torch.int32, device=dev),
-            pair_slot=torch.empty((cap_p,), dtype=torch.int32, device=dev),
-            slot_tok=torch.empty((E_loc * cap_m,), dtype=torch.int32, device=dev),
-            slot_score=torch.empty((E_loc * cap_m,), dtype=torch.float32, device=dev),
-            xq_flat=torch.empty((cap_t * latent,), dtype=torch.float8_e4m3fn, device=dev),
-            sx_flat=torch.empty(((latent // 128) * cap_t,), dtype=torch.float32, device=dev),
-            a1_flat=torch.empty((E_loc * cap_m * latent,), dtype=torch.float8_e4m3fn, device=dev),
-            sa1_flat=torch.empty((E_loc * (latent // 128) * cap_m,), dtype=torch.float32, device=dev),
-            h1_flat=torch.empty((E_loc * cap_m * inter,), dtype=torch.bfloat16, device=dev),
-            a2_flat=torch.empty((E_loc * cap_m * inter,), dtype=torch.float8_e4m3fn, device=dev),
-            sa2_flat=torch.empty((E_loc * (inter // 128) * cap_m,), dtype=torch.float32, device=dev),
-            y2_flat=torch.empty((E_loc * cap_m * latent,), dtype=torch.bfloat16, device=dev),
-        )
-        _DG_MASKED_SCRATCH[key] = b
+    """CUDA-graph-safe contiguous scratch per (dev, E_loc, latent, inter) — never drops live graph pointers."""
+    if torch.cuda.is_current_stream_capturing():
+        b = _alloc_masked_entry(dev, E_loc, max_m, latent, inter, n_pairs, T)
+    else:
+        key = (dev, E_loc, latent, inter)
+        b = _DG_MASKED_SCRATCH.get(key)
+        if b is None:
+            cap_m = max(max_m, 256)
+            cap_p = max(n_pairs, 256 * 10)
+            cap_t = max(T, 256)
+            b = _alloc_masked_entry(dev, E_loc, cap_m, latent, inter, cap_p, cap_t)
+            _DG_MASKED_SCRATCH[key] = b
+        elif b["cap_m"] < max_m or b["cap_p"] < n_pairs or b["cap_t"] < T:
+            b = _alloc_masked_entry(dev, E_loc, max_m, latent, inter, n_pairs, T)
     return dict(
         masked_m=b["masked_m"],
         pair_e=b["pair_e"][:n_pairs],
@@ -975,9 +984,16 @@ def deepgemm_moe_contiguous_sm90(
     e_tot = 512 if (512 % E_loc == 0 and E_loc <= 512) else E_loc
     ep_size = max(1, e_tot // E_loc)
     in_graph = torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph()
-    # Capping chunk to 4096 for ep_size>=4 bounds peak HBM both during eager profiling and BCG capture
-    # (critical for 8x H200 DEP8 MNT=4096 1M TB4.1) while keeping 128-row tile fill high.
-    chunk = 4096 if ep_size >= 4 else 16384
+    # Inside CUDA/breakable graphs, M_alloc uses worst-case m_cap in the private graph pool, so cap
+    # chunk=4096 for ep_size>=4 to avoid OOM on tight KV budgets (1M TB4.1).
+    # In eager mode, M_alloc uses exact total_pad (~300 MB for T=32768 on EP8), so full-batch
+    # chunk=32768 (EP8) / 16384 (EP4) avoids 8x redundant weight reads (3.46x faster on H200 SXM).
+    if in_graph:
+        chunk = 4096 if ep_size >= 4 else 16384
+    elif ep_size >= 8:
+        chunk = 32768
+    else:
+        chunk = 16384
     if T <= chunk:
         return _deepgemm_moe_contiguous_chunk(
             x, expert_ids, scores, up_w_128, up_s_128, dn_w_128, dn_s_128, ep_rank, clamp, x_fp8=x_fp8

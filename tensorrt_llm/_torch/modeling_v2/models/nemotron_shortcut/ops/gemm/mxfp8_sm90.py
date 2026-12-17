@@ -879,64 +879,63 @@ def _dense128_stream_slot(dev: torch.device) -> int:
     return 1 if sid in _DENSE128_SIDE_STREAMS else 0
 
 
-def _alloc_dense128_entry(dev: torch.device, cap_e: int, cap_s: int) -> dict[str, torch.Tensor]:
+_DENSE128_FIXED_ELEMS = 512 * 8192
+_DENSE128_FIXED_SCALES = 64 * 512
+_DENSE128_FIXED_PART = 4 * 32 * 5120
+_DENSE128_FIXED_CNT = 512
+
+
+def _alloc_dense128_entry(dev: torch.device) -> dict[str, torch.Tensor]:
     return dict(
-        aq_buf=torch.empty((cap_e,), dtype=torch.float8_e4m3fn, device=dev),
-        sa_buf=torch.empty((cap_s,), dtype=torch.float32, device=dev),
-        part_buf=torch.empty((4 * 32 * 5120,), dtype=torch.float32, device=dev),
-        cnt_buf=torch.zeros((512,), dtype=torch.int32, device=dev),
+        aq_buf=torch.empty((_DENSE128_FIXED_ELEMS,), dtype=torch.float8_e4m3fn, device=dev),
+        sa_buf=torch.empty((_DENSE128_FIXED_SCALES,), dtype=torch.float32, device=dev),
+        part_buf=torch.empty((_DENSE128_FIXED_PART,), dtype=torch.float32, device=dev),
+        cnt_buf=torch.zeros((_DENSE128_FIXED_CNT,), dtype=torch.int32, device=dev),
     )
 
 
-def _get_dense128_scratch_entry(dev: torch.device, need_elems: int, need_scales: int) -> dict[str, torch.Tensor] | None:
+def _get_dense128_scratch_entry(dev: torch.device) -> dict[str, torch.Tensor] | None:
+    """Return immutable per-(dev, stream-slot) small-M scratch; never replaced once allocated."""
     slot = _dense128_stream_slot(dev)
     key = (dev, slot)
     b = _DENSE128_SCRATCH.get(key)
-    if b is None or b["aq_buf"].numel() < need_elems or b["sa_buf"].numel() < need_scales:
+    if b is None:
         if torch.cuda.is_current_stream_capturing():
             return None
-        cap_e = max(need_elems, b["aq_buf"].numel() if b is not None else 0, 512 * 8192)
-        cap_s = max(need_scales, b["sa_buf"].numel() if b is not None else 0, 64 * 512)
-        b = _alloc_dense128_entry(dev, cap_e, cap_s)
+        b = _alloc_dense128_entry(dev)
         _DENSE128_SCRATCH[key] = b
         other_key = (dev, 1 - slot)
         if other_key not in _DENSE128_SCRATCH:
-            _DENSE128_SCRATCH[other_key] = _alloc_dense128_entry(dev, 512 * 8192, 64 * 512)
+            _DENSE128_SCRATCH[other_key] = _alloc_dense128_entry(dev)
     return b
 
 
 def _get_dense128_scratch(dev: torch.device, M: int, K: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-(device, stream-slot) grow-only scratch for DeepGEMM 1x128 activation quant."""
+    """Per-(device, stream-slot) immutable small-M scratch; large eager prefills allocate fresh."""
     M_pad = ((M + 3) // 4) * 4
     need_elems = M * K
     need_scales = (K // 128) * M_pad
-    b = _get_dense128_scratch_entry(dev, need_elems, need_scales)
-    if b is None:
-        return (
-            torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev),
-            torch.empty((K // 128, M_pad), dtype=torch.float32, device=dev),
-        )
-    aq = b["aq_buf"][:need_elems].view(M, K)
-    sa_cm = b["sa_buf"][:need_scales].view(K // 128, M_pad)
-    return aq, sa_cm
+    if need_elems <= _DENSE128_FIXED_ELEMS and need_scales <= _DENSE128_FIXED_SCALES:
+        b = _get_dense128_scratch_entry(dev)
+        if b is not None:
+            aq = b["aq_buf"][:need_elems].view(M, K)
+            sa_cm = b["sa_buf"][:need_scales].view(K // 128, M_pad)
+            return aq, sa_cm
+    return (
+        torch.empty((M, K), dtype=torch.float8_e4m3fn, device=dev),
+        torch.empty((K // 128, M_pad), dtype=torch.float32, device=dev),
+    )
 
 
 def _get_dense128_smallm_bufs(
     dev: torch.device, split_k: int, M: int, N: int, n_blocks: int
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    slot = _dense128_stream_slot(dev)
-    b = _DENSE128_SCRATCH.get((dev, slot))
     need_p = split_k * M * N
-    if b is None or b["part_buf"].numel() < need_p or b["cnt_buf"].numel() < n_blocks:
-        if torch.cuda.is_current_stream_capturing():
-            return None
-        b = _get_dense128_scratch_entry(dev, 512 * 8192, 64 * 512)
-        if b is None:
-            return None
-        if b["part_buf"].numel() < need_p:
-            b["part_buf"] = torch.empty((need_p,), dtype=torch.float32, device=dev)
-        if b["cnt_buf"].numel() < n_blocks:
-            b["cnt_buf"] = torch.zeros((n_blocks,), dtype=torch.int32, device=dev)
+    if need_p > _DENSE128_FIXED_PART or n_blocks > _DENSE128_FIXED_CNT:
+        return None
+    b = _get_dense128_scratch_entry(dev)
+    if b is None:
+        return None
     return b["part_buf"], b["cnt_buf"]
 
 
