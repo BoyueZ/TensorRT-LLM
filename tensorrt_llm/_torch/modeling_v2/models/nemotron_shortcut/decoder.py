@@ -492,6 +492,7 @@ class ShortcutDecoder(DecoderModel):
         self._bcg_plan: IndexPlan | None = None
         self._bcg_gdp_step: GdpStep | None = None
         self._bcg_prepped: bool = False
+        self._bcg_ag_state: dict[int, Any] = {}
 
         def _run_bcg_gdp_inner(li: int, proj: torch.Tensor, out: torch.Tensor) -> None:
             live = self._bcg_live
@@ -548,7 +549,7 @@ class ShortcutDecoder(DecoderModel):
             _run_bcg_attn_inner(li, qkv, iq_ik, out)
 
         @eager_on_graph
-        def _bcg_mixer_moe_dep_break(
+        def _bcg_mixer_moe_dep_fork(
             li: int,
             mix_in: torch.Tensor,
             iq_ik: torch.Tensor | None,
@@ -556,7 +557,6 @@ class ShortcutDecoder(DecoderModel):
             r_xq: torch.Tensor | None,
             r_sx: torch.Tensor | None,
             mix_out: torch.Tensor,
-            routed_out: torch.Tensor,
         ) -> None:
             p = self._layers[li]
             is_attn = p["kind"] == _ATTN_MOE
@@ -568,31 +568,40 @@ class ShortcutDecoder(DecoderModel):
                     self._fork_evs[li].record(main_s)
                     moe_s.wait_event(self._fork_evs[li])
                     with torch.cuda.stream(moe_s):
-                        ag_state = self._moe_routed_dep_nccl_ag(
+                        self._bcg_ag_state[li] = self._moe_routed_dep_nccl_ag(
                             p, routed_in, sizes=None, routed_fp8=r_fp8
                         )
-                    if is_attn:
-                        _run_bcg_attn_inner(li, mix_in, iq_ik, mix_out)
-                    else:
-                        _run_bcg_gdp_inner(li, mix_in, mix_out)
+                else:
+                    self._bcg_ag_state[li] = (routed_in, r_fp8)
+                if is_attn:
+                    _run_bcg_attn_inner(li, mix_in, iq_ik, mix_out)
+                else:
+                    _run_bcg_gdp_inner(li, mix_in, mix_out)
+
+        @eager_on_graph
+        def _bcg_moe_dep_tail_join(li: int, routed_out: torch.Tensor) -> None:
+            p = self._layers[li]
+            state = self._bcg_ag_state.pop(li)
+            with bcg_eager_moe_scope():
+                if self._moe_stream is not None:
+                    main_s = torch.cuda.current_stream(routed_out.device)
+                    moe_s = self._moe_stream
                     with torch.cuda.stream(moe_s):
-                        routed = self._moe_routed_dep_nccl_tail(p, ag_state, sizes=None)
+                        routed = self._moe_routed_dep_nccl_tail(p, state, sizes=None)
+                        routed_out.copy_(routed)
                         self._join_evs[li].record(moe_s)
                     main_s.wait_event(self._join_evs[li])
-                    routed.record_stream(main_s)
                 else:
-                    if is_attn:
-                        _run_bcg_attn_inner(li, mix_in, iq_ik, mix_out)
-                    else:
-                        _run_bcg_gdp_inner(li, mix_in, mix_out)
+                    routed_in, r_fp8 = state
                     routed = self._moe_routed_dep_nccl(
                         p, routed_in, sizes=None, routed_fp8=r_fp8
                     )
-            routed_out.copy_(routed)
+                    routed_out.copy_(routed)
 
         self._bcg_gdp_break = _bcg_gdp_break
         self._bcg_attn_break = _bcg_attn_break
-        self._bcg_mixer_moe_dep_break = _bcg_mixer_moe_dep_break
+        self._bcg_mixer_moe_dep_fork = _bcg_mixer_moe_dep_fork
+        self._bcg_moe_dep_tail_join = _bcg_moe_dep_tail_join
         self.prefill_target = PrefillTarget(self)
         self.decode_target = DecodeTarget(self)
 
@@ -1869,8 +1878,8 @@ class _DecoderTarget:
                         mix_out_w = p["gdp_out"]
                     if bcg_eager_moe:
                         r_xq, r_sx = routed_fp8 if routed_fp8 is not None else (None, None)
-                        core._bcg_mixer_moe_dep_break(
-                            li, mix_in, iq_ik, routed_in, r_xq, r_sx, mix_buf, bcg_routed_buf
+                        core._bcg_mixer_moe_dep_fork(
+                            li, mix_in, iq_ik, routed_in, r_xq, r_sx, mix_buf
                         )
                         u = core.mm(mix_buf, mix_out_w)
                         streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
@@ -1883,6 +1892,8 @@ class _DecoderTarget:
                         shared = core._mlp(
                             shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
                         )
+                        core._bcg_moe_dep_tail_join(li, bcg_routed_buf)
+                        del routed_in, routed_fp8
                         u = bcg_routed_buf + shared
                         pending = (u, p["moe_write"], p["moe_retain"])
                     else:
@@ -2691,6 +2702,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         core._bcg_step = attention_step_args(md, n_rows=live, decode=is_dec) if live else None
         core._bcg_plan = core.index.plan(md, live) if live and core.index is not None else None
         core._bcg_gdp_step = prepare_gdp_step(md, live, m=core.m) if live and core.has_gdp else None
+        core._bcg_ag_state.clear()
         core._bcg_prepped = True
 
     def prepare_breakable_cuda_graph_replay(self, kwargs: Mapping[str, Any]) -> None:
@@ -2750,6 +2762,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 lora_params=lora_params,
             )
         finally:
+            self.model._bcg_ag_state.clear()
             self.model._bcg_prepped = False
         if getattr(attn_metadata, "padded_num_tokens", None) is not None:
             live = int(attn_metadata.num_tokens)

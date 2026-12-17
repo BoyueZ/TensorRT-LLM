@@ -59,7 +59,7 @@ _SM90_BF16_UNION_PREFILL = os.environ.get("TLLM_SHORTCUT_SM90_BF16_UNION_PREFILL
 _SM90_BF16_UNION_MTP_DECODE = os.environ.get("TLLM_SHORTCUT_SM90_BF16_UNION_MTP_DECODE", "0") == "1"
 _SM90_FP8_INDEX_KEY = os.environ.get("TLLM_SHORTCUT_SM90_FP8_INDEX_KEY", "1") != "0"
 _SM90_BF16_INDEX_LOGITS = os.environ.get("TLLM_SHORTCUT_SM90_BF16_INDEX_LOGITS", "1") != "0"
-_VARLEN_MAX_REQS = 8
+_VARLEN_MAX_REQS = 16
 
 
 def _union_splits(num_tiles: int, num_sms: int, max_splits: int = 8) -> int:
@@ -932,10 +932,15 @@ class IndexState:
         """Partition contiguous rows of each request without exceeding the score-buffer budget."""
         # Use the decode block_m under batch_invariant so mixed steps and pure decode steps
         # compile and run the exact same index_scores MMA tile shape.
+        use_bf16 = self._use_bf16_logits
         tile_rows = (
             _DECODE_ROWS
             if self.batch_invariant
-            else (128 if _SM90_FP8_INDEX_KEY else _PREFILL_ROWS)
+            else (
+                64
+                if (use_bf16 and width >= 65536)
+                else (128 if _SM90_FP8_INDEX_KEY else _PREFILL_ROWS)
+            )
         )
         tiles = []
         offset = 0
@@ -943,7 +948,6 @@ class IndexState:
             for row in range(0, length, tile_rows):
                 tiles.append((offset + row, min(tile_rows, length - row)))
             offset += length
-        use_bf16 = self._use_bf16_logits
         elem_bytes = 2 if use_bf16 else 4
         budget = max(tile_rows, _PREFILL_SCORE_BYTES // (elem_bytes * width))
         use_union = self.union_bq > 0 and _SM90_BF16_UNION_PREFILL
@@ -963,7 +967,7 @@ class IndexState:
                 )
             ).to(device, non_blocking=True)
             if use_bf16:
-                target_mult = 16 if width >= 65536 else 8
+                target_mult = 26 if width >= 65536 else 8
             else:
                 target_mult = 26 if width >= 65536 else 2
             splits = max(
@@ -1088,7 +1092,7 @@ class IndexState:
         kv_lens_slice = md.kv_lens_cuda_runtime[: md.num_seqs]
         if buffers is not None:
             group_size, width = buffers.logits.shape
-            dec_cta = (8 if width >= 131072 else 4) * self.num_sms if use_bf16 else 32 * self.num_sms
+            dec_cta = (32 if width >= 131072 else 4) * self.num_sms if use_bf16 else 32 * self.num_sms
             if grouped_scores:
                 group_size = max(width_per_request, (group_size // width_per_request) * width_per_request)
                 d_starts, d_sizes = decode_tiles

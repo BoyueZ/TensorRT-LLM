@@ -1236,7 +1236,7 @@ def deepgemm_moe_contiguous_sm90(
     if in_graph:
         chunk = 4096 if ep_size >= 4 else 16384
     elif ep_size >= 8:
-        chunk = 32768
+        chunk = 65536
     else:
         chunk = 16384
     if T <= chunk:
