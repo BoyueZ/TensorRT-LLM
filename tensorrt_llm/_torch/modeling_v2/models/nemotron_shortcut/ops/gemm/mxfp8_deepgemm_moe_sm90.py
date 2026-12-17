@@ -9,7 +9,10 @@ supports m_indices == -1 skip.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
+from typing import Iterator
 
 import torch
 import triton
@@ -22,6 +25,22 @@ _DG_MASKED_SCRATCH: dict[tuple, dict[str, torch.Tensor]] = {}
 _CONTIG_NEG1_SUPPORT: dict[int, bool] = {}
 _USE_CONTIG_ZERO_SYNC = os.environ.get("TLLM_SHORTCUT_SM90_CONTIG_ZERO_SYNC", "1") != "0"
 _USE_MASKED_V2 = os.environ.get("TLLM_SHORTCUT_SM90_MASKED_MOE_V2", "1") != "0"
+_USE_MASKED_BALANCED = os.environ.get("TLLM_SHORTCUT_SM90_MASKED_BALANCED", "1") != "0"
+_IN_BCG_EAGER_MOE: ContextVar[bool] = ContextVar("sm90_in_bcg_eager_moe", default=False)
+
+
+def is_in_bcg_eager_moe() -> bool:
+    return _IN_BCG_EAGER_MOE.get()
+
+
+@contextmanager
+def bcg_eager_moe_scope() -> Iterator[None]:
+    """Run contiguous MoE eagerly with exact total_pad inside a BCG @eager_on_graph break."""
+    tok = _IN_BCG_EAGER_MOE.set(True)
+    try:
+        yield
+    finally:
+        _IN_BCG_EAGER_MOE.reset(tok)
 
 
 def align_experts_1x32_to_128x128_inplace(
@@ -398,6 +417,141 @@ def _masked_act_quant_expert_tile_kernel(
 
 
 @triton.jit
+def _masked_scatter_balanced_kernel(
+    xq_ptr,
+    sx_ptr,
+    masked_m_ptr,
+    slot_tok_ptr,
+    a_out_ptr,
+    sa_out_ptr,
+    max_m,
+    xq_stride_t,
+    sx_stride_k,
+    a_stride_e,
+    a_stride_m,
+    sa_stride_e,
+    sa_stride_k,
+    E_LOC: tl.constexpr,
+    E_PAD: tl.constexpr,
+    BM: tl.constexpr,
+    NUM_WORKERS: tl.constexpr,
+):
+    """Work-balanced persistent scatter over valid expert tiles via in-register prefix sum of masked_m."""
+    wid = tl.program_id(0)
+    kb = tl.program_id(1)
+    e_idx = tl.arange(0, E_PAD)
+    e_mask = e_idx < E_LOC
+    cnts = tl.load(masked_m_ptr + e_idx, mask=e_mask, other=0)
+    n_tiles = (cnts + (BM - 1)) // BM
+    ends = tl.cumsum(n_tiles, axis=0)
+    starts = ends - n_tiles
+    total_tiles = tl.sum(n_tiles, axis=0)
+    if wid >= total_tiles:
+        return
+    kb64 = kb.to(tl.int64)
+    k_offs = kb * 128 + tl.arange(0, 128)
+    s_base = tl.arange(0, BM)
+    sx_k = sx_ptr + kb64 * sx_stride_k
+    t = wid
+    while t < total_tiles:
+        e = tl.sum((ends <= t).to(tl.int32), axis=0)
+        is_e = e_idx == e
+        t_local = t - tl.sum(tl.where(is_e, starts, 0), axis=0)
+        m_e = tl.sum(tl.where(is_e, cnts, 0), axis=0)
+        s_offs = t_local * BM + s_base
+        s_mask = s_offs < m_e
+        e64 = e.to(tl.int64)
+        toks = tl.load(slot_tok_ptr + e64 * max_m + s_offs, mask=s_mask, other=0).to(tl.int64)
+        q = tl.load(xq_ptr + toks[:, None] * xq_stride_t + k_offs[None, :], mask=s_mask[:, None])
+        s = tl.load(sx_k + toks, mask=s_mask, other=0.0)
+        tl.store(
+            a_out_ptr + e64 * a_stride_e + s_offs[:, None].to(tl.int64) * a_stride_m + k_offs[None, :],
+            q,
+            mask=s_mask[:, None],
+        )
+        tl.store(
+            sa_out_ptr + e64 * sa_stride_e + kb64 * sa_stride_k + s_offs.to(tl.int64),
+            s,
+            mask=s_mask,
+        )
+        t += NUM_WORKERS
+
+
+@triton.jit
+def _masked_act_quant_balanced_kernel(
+    h_ptr,
+    masked_m_ptr,
+    slot_score_ptr,
+    a2_out_ptr,
+    sa2_out_ptr,
+    max_m,
+    h_stride_e,
+    h_stride_m,
+    a2_stride_e,
+    a2_stride_m,
+    sa2_stride_e,
+    sa2_stride_k,
+    E_LOC: tl.constexpr,
+    E_PAD: tl.constexpr,
+    CLAMP: tl.constexpr,
+    INV_CLAMP: tl.constexpr,
+    BM: tl.constexpr,
+    NUM_WORKERS: tl.constexpr,
+):
+    """Work-balanced persistent clamped-ReLU^2 * score + 1x128 FP8 quant over valid expert tiles."""
+    wid = tl.program_id(0)
+    kb = tl.program_id(1)
+    e_idx = tl.arange(0, E_PAD)
+    e_mask = e_idx < E_LOC
+    cnts = tl.load(masked_m_ptr + e_idx, mask=e_mask, other=0)
+    n_tiles = (cnts + (BM - 1)) // BM
+    ends = tl.cumsum(n_tiles, axis=0)
+    starts = ends - n_tiles
+    total_tiles = tl.sum(n_tiles, axis=0)
+    if wid >= total_tiles:
+        return
+    kb64 = kb.to(tl.int64)
+    k_offs = kb * 128 + tl.arange(0, 128)
+    s_base = tl.arange(0, BM)
+    t = wid
+    while t < total_tiles:
+        e = tl.sum((ends <= t).to(tl.int32), axis=0)
+        is_e = e_idx == e
+        t_local = t - tl.sum(tl.where(is_e, starts, 0), axis=0)
+        m_e = tl.sum(tl.where(is_e, cnts, 0), axis=0)
+        s_offs = t_local * BM + s_base
+        s_mask = s_offs < m_e
+        e64 = e.to(tl.int64)
+        sc = tl.load(slot_score_ptr + e64 * max_m + s_offs, mask=s_mask, other=0.0).to(tl.float32)
+        v = tl.load(
+            h_ptr + e64 * h_stride_e + s_offs[:, None].to(tl.int64) * h_stride_m + k_offs[None, :],
+            mask=s_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        pos_v = tl.maximum(v, 0.0)
+        lim = tl.where(
+            v > 0.0,
+            (CLAMP * _tanh_approx_sm90(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32),
+            0.0,
+        )
+        sq = (lim * lim).to(tl.bfloat16).to(tl.float32) * sc[:, None]
+        amax = tl.maximum(tl.max(tl.abs(sq), axis=1), 1e-12)
+        scale = amax * (1.0 / 448.0)
+        q = (sq * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv)
+        tl.store(
+            a2_out_ptr + e64 * a2_stride_e + s_offs[:, None].to(tl.int64) * a2_stride_m + k_offs[None, :],
+            q,
+            mask=s_mask[:, None],
+        )
+        tl.store(
+            sa2_out_ptr + e64 * sa2_stride_e + kb64 * sa2_stride_k + s_offs.to(tl.int64),
+            scale,
+            mask=s_mask,
+        )
+        t += NUM_WORKERS
+
+
+@triton.jit
 def _masked_gather_sum_reset_kernel(
     y_ptr,
     pair_e_ptr,
@@ -528,7 +682,9 @@ def deepgemm_moe_masked_sm90(
     E_tot = int(num_experts) if num_experts is not None and num_experts >= E_loc else E_loc
     ep_start = ep_rank * E_loc
 
-    exp_m = max(1, (n_pairs + E_tot - 1) // E_tot)
+    exp_m = min(64, max(1, (n_pairs + E_tot - 1) // E_tot))
+    if 256 <= T <= 512 and E_loc <= 64:
+        exp_m = min(32, max(exp_m, 16))
     # Top-k experts per token are distinct, so no local expert can ever receive more than T tokens.
     # Sizing max_m = align64(T) up to 1024 (E_loc<=64) / 512 (E_loc>64) guarantees zero overflow.
     max_t_cap = 1024 if E_loc <= 64 else 512
@@ -574,45 +730,95 @@ def deepgemm_moe_masked_sm90(
             _masked_clamp_m_kernel[(1,)](
                 masked_m, E_loc, max_m, E_PAD=triton.next_power_of_2(max(E_loc, 16)), num_warps=4
             )
-        _masked_scatter_fp8_expert_tile_kernel[(E_loc, m_tiles, latent // 128)](
-            xq,
-            sx,
-            masked_m,
-            slot_tok,
-            a1,
-            sa1_cm,
-            max_m,
-            xq.stride(0),
-            sx.stride(0),
-            a1.stride(0),
-            a1.stride(1),
-            sa1_cm.stride(0),
-            sa1_cm.stride(1),
-            BM=bm,
-            num_warps=4,
-        )
+        e_pad = triton.next_power_of_2(max(E_loc, 16))
+        if _USE_MASKED_BALANCED:
+            nw_sc = 32
+            bm_sc = 4 if T <= 48 else 8
+            _masked_scatter_balanced_kernel[(nw_sc, latent // 128)](
+                xq,
+                sx,
+                masked_m,
+                slot_tok,
+                a1,
+                sa1_cm,
+                max_m,
+                xq.stride(0),
+                sx.stride(0),
+                a1.stride(0),
+                a1.stride(1),
+                sa1_cm.stride(0),
+                sa1_cm.stride(1),
+                E_LOC=E_loc,
+                E_PAD=e_pad,
+                BM=bm_sc,
+                NUM_WORKERS=nw_sc,
+                num_warps=4,
+            )
+        else:
+            _masked_scatter_fp8_expert_tile_kernel[(E_loc, m_tiles, latent // 128)](
+                xq,
+                sx,
+                masked_m,
+                slot_tok,
+                a1,
+                sa1_cm,
+                max_m,
+                xq.stride(0),
+                sx.stride(0),
+                a1.stride(0),
+                a1.stride(1),
+                sa1_cm.stride(0),
+                sa1_cm.stride(1),
+                BM=bm,
+                num_warps=4,
+            )
         sa1 = sa1_cm.transpose(1, 2)
         deep_gemm.m_grouped_fp8_gemm_nt_masked(
             (a1, sa1), (up_w_128, up_s_128), h1, masked_m, exp_m, disable_ue8m0_cast=True
         )
-        _masked_act_quant_expert_tile_kernel[(E_loc, m_tiles, inter // 128)](
-            h1,
-            masked_m,
-            slot_score,
-            a2,
-            sa2_cm,
-            max_m,
-            h1.stride(0),
-            h1.stride(1),
-            a2.stride(0),
-            a2.stride(1),
-            sa2_cm.stride(0),
-            sa2_cm.stride(1),
-            CLAMP=float(clamp),
-            INV_CLAMP=float(1.0 / clamp),
-            BM=bm,
-            num_warps=4,
-        )
+        if _USE_MASKED_BALANCED:
+            nw_aq = 16 if T <= 96 else 32
+            bm_aq = 4 if T <= 96 else 8
+            _masked_act_quant_balanced_kernel[(nw_aq, inter // 128)](
+                h1,
+                masked_m,
+                slot_score,
+                a2,
+                sa2_cm,
+                max_m,
+                h1.stride(0),
+                h1.stride(1),
+                a2.stride(0),
+                a2.stride(1),
+                sa2_cm.stride(0),
+                sa2_cm.stride(1),
+                E_LOC=E_loc,
+                E_PAD=e_pad,
+                CLAMP=float(clamp),
+                INV_CLAMP=float(1.0 / clamp),
+                BM=bm_aq,
+                NUM_WORKERS=nw_aq,
+                num_warps=4,
+            )
+        else:
+            _masked_act_quant_expert_tile_kernel[(E_loc, m_tiles, inter // 128)](
+                h1,
+                masked_m,
+                slot_score,
+                a2,
+                sa2_cm,
+                max_m,
+                h1.stride(0),
+                h1.stride(1),
+                a2.stride(0),
+                a2.stride(1),
+                sa2_cm.stride(0),
+                sa2_cm.stride(1),
+                CLAMP=float(clamp),
+                INV_CLAMP=float(1.0 / clamp),
+                BM=bm,
+                num_warps=4,
+            )
         sa2 = sa2_cm.transpose(1, 2)
         deep_gemm.m_grouped_fp8_gemm_nt_masked(
             (a2, sa2), (dn_w_128, dn_s_128), y2, masked_m, exp_m, disable_ue8m0_cast=True
@@ -919,7 +1125,9 @@ def _deepgemm_moe_contiguous_chunk(
     e_tot = 512 if (512 % E_loc == 0 and E_loc <= 512) else E_loc
     ep_size = max(1, e_tot // E_loc)
     m_cap = ((n_pairs + min(n_pairs, E_loc) * 127 + 127) // 128) * 128
-    in_graph = torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph()
+    in_graph = torch.cuda.is_current_stream_capturing() or (
+        is_in_breakable_cuda_graph() and not _IN_BCG_EAGER_MOE.get()
+    )
     zero_sync = _supports_contig_neg1(dev) and m_cap <= 220_000 and (ep_size <= 2 or in_graph)
     if zero_sync:
         M_alloc = m_cap
@@ -1018,7 +1226,9 @@ def deepgemm_moe_contiguous_sm90(
     E_loc = up_w_128.shape[0]
     e_tot = 512 if (512 % E_loc == 0 and E_loc <= 512) else E_loc
     ep_size = max(1, e_tot // E_loc)
-    in_graph = torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph()
+    in_graph = torch.cuda.is_current_stream_capturing() or (
+        is_in_breakable_cuda_graph() and not _IN_BCG_EAGER_MOE.get()
+    )
     # Inside CUDA/breakable graphs, M_alloc uses worst-case m_cap in the private graph pool, so cap
     # chunk=4096 for ep_size>=4 to avoid OOM on tight KV budgets (1M TB4.1).
     # In eager mode, M_alloc uses exact total_pad (~300 MB for T=32768 on EP8), so full-batch

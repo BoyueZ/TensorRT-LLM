@@ -1090,13 +1090,16 @@ def mxfp8_sm90_fused_experts(
             from .mxfp8_deepgemm_moe_sm90 import (
                 _supports_contig_neg1,
                 deepgemm_moe_contiguous_sm90,
+                is_in_bcg_eager_moe,
             )
 
             from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
                 is_in_breakable_cuda_graph,
             )
 
-            in_graph = torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph()
+            in_graph = torch.cuda.is_current_stream_capturing() or (
+                is_in_breakable_cuda_graph() and not is_in_bcg_eager_moe()
+            )
             if not in_graph or _supports_contig_neg1(dev):
                 return deepgemm_moe_contiguous_sm90(
                     x,

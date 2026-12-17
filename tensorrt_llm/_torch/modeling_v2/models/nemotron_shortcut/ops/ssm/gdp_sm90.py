@@ -339,7 +339,7 @@ def gdp_decode_strided(
     decodes = slots.numel()
     _, m, h, dk = k.shape
     dv = v.shape[-1]
-    block_v = 16 if decodes * h >= 64 else 8
+    block_v = 32 if (decodes * h >= 256 and dv >= 32) else (16 if decodes * h >= 64 else 8)
     _decode_update_strided_kernel[(decodes, h, triton.cdiv(dv, block_v))](
         q,
         k,
@@ -463,7 +463,7 @@ def gdp_decode_strided_inline_db_sm90(
     decodes = slots.numel()
     _, m, h, dk = k.shape
     dv = v.shape[-1]
-    block_v = 16 if decodes * h >= 64 else 8
+    block_v = 32 if (decodes * h >= 256 and dv >= 32) else (16 if decodes * h >= 64 else 8)
     _decode_update_strided_inline_db_kernel[(decodes, h, triton.cdiv(dv, block_v))](
         q,
         k,

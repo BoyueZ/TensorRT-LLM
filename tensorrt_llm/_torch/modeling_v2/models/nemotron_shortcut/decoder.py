@@ -42,6 +42,7 @@ from .lora import ShortcutLoraOwner
 from .moe import clamped_relu2, grouped_experts, routing_weights
 from .ops.clamped_relu2_triton import fused_clamped_relu2, fused_clamped_relu2_fp8_sm90
 from .ops.gemm.mxfp8_deepgemm_moe_sm90 import (
+    bcg_eager_moe_scope,
     pack_routed_ag_fp8_sm90,
     unpack_routed_ag_fp8_sm90,
 )
@@ -80,6 +81,7 @@ _USE_SM90_CUTE_BF16_GEMV = os.environ.get("TLLM_SHORTCUT_SM90_CUTE_BF16_GEMV", "
 _USE_SM90_FUSE_TP_WR = os.environ.get("TLLM_SHORTCUT_SM90_FUSE_TP_WR", "1") != "0"
 _USE_BREAKABLE_PREFILL = os.environ.get("TLLM_SHORTCUT_BREAKABLE_PREFILL", "1") != "0"
 _USE_BCG_MOE_OVERLAP = os.environ.get("TLLM_SHORTCUT_BCG_MOE_OVERLAP", "1") != "0"
+_USE_BCG_EAGER_MOE = os.environ.get("TLLM_SHORTCUT_SM90_BCG_EAGER_MOE", "1") != "0"
 _USE_SM90_PREQUANT_FP8 = os.environ.get("TLLM_SHORTCUT_SM90_PREQUANT_FP8", "1") != "0"
 _USE_SM90_COMM_FP8 = os.environ.get("TLLM_SHORTCUT_SM90_COMM_FP8", "1") != "0"
 _USE_SM90_NCCL_FP8_AG = os.environ.get("TLLM_SHORTCUT_SM90_NCCL_FP8_AG", "1") != "0"
@@ -491,8 +493,7 @@ class ShortcutDecoder(DecoderModel):
         self._bcg_gdp_step: GdpStep | None = None
         self._bcg_prepped: bool = False
 
-        @eager_on_graph
-        def _bcg_gdp_break(li: int, proj: torch.Tensor, out: torch.Tensor) -> None:
+        def _run_bcg_gdp_inner(li: int, proj: torch.Tensor, out: torch.Tensor) -> None:
             live = self._bcg_live
             if live == 0:
                 if out.shape[0]:
@@ -514,8 +515,7 @@ class ShortcutDecoder(DecoderModel):
             if live < out.shape[0]:
                 out[live:].zero_()
 
-        @eager_on_graph
-        def _bcg_attn_break(
+        def _run_bcg_attn_inner(
             li: int, qkv: torch.Tensor, iq_ik: torch.Tensor | None, out: torch.Tensor
         ) -> None:
             live = self._bcg_live
@@ -537,8 +537,62 @@ class ShortcutDecoder(DecoderModel):
             if live < out.shape[0]:
                 out[live:].zero_()
 
+        @eager_on_graph
+        def _bcg_gdp_break(li: int, proj: torch.Tensor, out: torch.Tensor) -> None:
+            _run_bcg_gdp_inner(li, proj, out)
+
+        @eager_on_graph
+        def _bcg_attn_break(
+            li: int, qkv: torch.Tensor, iq_ik: torch.Tensor | None, out: torch.Tensor
+        ) -> None:
+            _run_bcg_attn_inner(li, qkv, iq_ik, out)
+
+        @eager_on_graph
+        def _bcg_mixer_moe_dep_break(
+            li: int,
+            mix_in: torch.Tensor,
+            iq_ik: torch.Tensor | None,
+            routed_in: torch.Tensor,
+            r_xq: torch.Tensor | None,
+            r_sx: torch.Tensor | None,
+            mix_out: torch.Tensor,
+            routed_out: torch.Tensor,
+        ) -> None:
+            p = self._layers[li]
+            is_attn = p["kind"] == _ATTN_MOE
+            r_fp8 = (r_xq, r_sx) if r_xq is not None else None
+            with bcg_eager_moe_scope():
+                if self._moe_stream is not None:
+                    main_s = torch.cuda.current_stream(routed_in.device)
+                    moe_s = self._moe_stream
+                    self._fork_evs[li].record(main_s)
+                    moe_s.wait_event(self._fork_evs[li])
+                    with torch.cuda.stream(moe_s):
+                        ag_state = self._moe_routed_dep_nccl_ag(
+                            p, routed_in, sizes=None, routed_fp8=r_fp8
+                        )
+                    if is_attn:
+                        _run_bcg_attn_inner(li, mix_in, iq_ik, mix_out)
+                    else:
+                        _run_bcg_gdp_inner(li, mix_in, mix_out)
+                    with torch.cuda.stream(moe_s):
+                        routed = self._moe_routed_dep_nccl_tail(p, ag_state, sizes=None)
+                        self._join_evs[li].record(moe_s)
+                    main_s.wait_event(self._join_evs[li])
+                    routed.record_stream(main_s)
+                else:
+                    if is_attn:
+                        _run_bcg_attn_inner(li, mix_in, iq_ik, mix_out)
+                    else:
+                        _run_bcg_gdp_inner(li, mix_in, mix_out)
+                    routed = self._moe_routed_dep_nccl(
+                        p, routed_in, sizes=None, routed_fp8=r_fp8
+                    )
+            routed_out.copy_(routed)
+
         self._bcg_gdp_break = _bcg_gdp_break
         self._bcg_attn_break = _bcg_attn_break
+        self._bcg_mixer_moe_dep_break = _bcg_mixer_moe_dep_break
         self.prefill_target = PrefillTarget(self)
         self.decode_target = DecodeTarget(self)
 
@@ -1568,6 +1622,13 @@ class _DecoderTarget:
             and core._dep_lam is not None
             and core._dep_lam.fits_rows(n_rows)
         )
+        bcg_eager_moe = (
+            in_bcg
+            and _USE_BCG_EAGER_MOE
+            and core.attn_dp
+            and not core.batch_invariant
+            and (n_rows * core.dp_size > 1024)
+        )
         fuse_tp_wr = (
             _USE_SM90_FUSE_TP_WR
             and core._tp_lam is not None
@@ -1715,6 +1776,11 @@ class _DecoderTarget:
             if in_bcg
             else None
         )
+        bcg_routed_buf = (
+            torch.empty((n_rows, core.hidden), dtype=core.dtype, device=streams.device)
+            if bcg_eager_moe
+            else None
+        )
 
         for li, p in enumerate(core._layers):
             i = p["layer_idx"]
@@ -1788,8 +1854,8 @@ class _DecoderTarget:
                             )
                         else:
                             iq_ik = None
+                        mix_in = qkv
                         mix_buf = bcg_attn_buf
-                        core._bcg_attn_break(li, qkv, iq_ik, mix_buf)
                         mix_out_w = p["o"]
                     else:
                         proj = (
@@ -1797,21 +1863,15 @@ class _DecoderTarget:
                             if x_fp8 is not None
                             else core.mm(x, p["gdp_in"])
                         )
+                        iq_ik = None
+                        mix_in = proj
                         mix_buf = bcg_gdp_buf
-                        core._bcg_gdp_break(li, proj, mix_buf)
                         mix_out_w = p["gdp_out"]
-                    if bcg_ovl and core.attn_dp:
-                        fork_evs[li].record(main_stream)
-                        moe_stream.wait_event(fork_evs[li])
-                        with torch.cuda.stream(moe_stream):
-                            routed = (
-                                core._moe_routed_dep_lamport(
-                                    p, routed_in, sizes=None, overlapped=True, routed_fp8=routed_fp8
-                                )
-                                if bcg_dep_lam
-                                else core._moe_routed_dep_nccl(p, routed_in, routed_fp8=routed_fp8)
-                            )
-                            join_evs[li].record(moe_stream)
+                    if bcg_eager_moe:
+                        r_xq, r_sx = routed_fp8 if routed_fp8 is not None else (None, None)
+                        core._bcg_mixer_moe_dep_break(
+                            li, mix_in, iq_ik, routed_in, r_xq, r_sx, mix_buf, bcg_routed_buf
+                        )
                         u = core.mm(mix_buf, mix_out_w)
                         streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                             streams,
@@ -1823,44 +1883,26 @@ class _DecoderTarget:
                         shared = core._mlp(
                             shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
                         )
-                        main_stream.wait_event(join_evs[li])
-                        del routed_in, routed_fp8
-                        u = routed + shared
-                        del routed
+                        u = bcg_routed_buf + shared
                         pending = (u, p["moe_write"], p["moe_retain"])
-                    elif bcg_ovl:
-                        fork_evs[li].record(main_stream)
-                        moe_stream.wait_event(fork_evs[li])
-                        with torch.cuda.stream(moe_stream):
-                            mixed_local = core._moe_routed_tp_local(
-                                p, routed_in, routed_fp8=routed_fp8
-                            )
-                            join_evs[li].record(moe_stream)
-                        u_loc = core.mm(mix_buf, mix_out_w)
-                        if fuse_tp_wr:
-                            streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
-                                streams,
-                                (u_loc, p["mix_write"], p["mix_retain"], None),
-                                ((p["moe_read"], p["pre_moe_norm"]),),
-                                write_bf16=(not sh_want_fp8,),
-                                write_fp8=(sh_want_fp8,),
-                            )
-                            shared_loc = core._mlp(
-                                shared_in,
-                                p["shared_up"],
-                                p["shared_down"],
-                                core._identity_reduce,
-                                x_fp8=shared_fp8,
-                            )
-                            main_stream.wait_event(join_evs[li])
-                            del routed_in, routed_fp8
-                            routed = core._tp_ar_norm_mm(
-                                mixed_local, p["fc2_norm"], p["fc2_latent"], tp_reduce
-                            )
-                            del mixed_local
-                            pending = (shared_loc, p["moe_write"], p["moe_retain"], routed)
+                    else:
+                        if kind == _ATTN_MOE:
+                            core._bcg_attn_break(li, mix_in, iq_ik, mix_buf)
                         else:
-                            u = tp_reduce(u_loc)
+                            core._bcg_gdp_break(li, mix_in, mix_buf)
+                        if bcg_ovl and core.attn_dp:
+                            fork_evs[li].record(main_stream)
+                            moe_stream.wait_event(fork_evs[li])
+                            with torch.cuda.stream(moe_stream):
+                                routed = (
+                                    core._moe_routed_dep_lamport(
+                                        p, routed_in, sizes=None, overlapped=True, routed_fp8=routed_fp8
+                                    )
+                                    if bcg_dep_lam
+                                    else core._moe_routed_dep_nccl(p, routed_in, routed_fp8=routed_fp8)
+                                )
+                                join_evs[li].record(moe_stream)
+                            u = core.mm(mix_buf, mix_out_w)
                             streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                                 streams,
                                 (u, p["mix_write"], p["mix_retain"]),
@@ -1869,49 +1911,97 @@ class _DecoderTarget:
                                 write_fp8=(sh_want_fp8,),
                             )
                             shared = core._mlp(
-                                shared_in,
-                                p["shared_up"],
-                                p["shared_down"],
-                                tp_reduce,
-                                x_fp8=shared_fp8,
+                                shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
                             )
                             main_stream.wait_event(join_evs[li])
                             del routed_in, routed_fp8
-                            routed = core._tp_ar_norm_mm(
-                                mixed_local, p["fc2_norm"], p["fc2_latent"], tp_reduce
-                            )
-                            del mixed_local
                             u = routed + shared
+                            del routed
                             pending = (u, p["moe_write"], p["moe_retain"])
-                    else:
-                        u_loc = core.mm(mix_buf, mix_out_w)
-                        if fuse_tp_wr:
-                            streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
-                                streams,
-                                (u_loc, p["mix_write"], p["mix_retain"], None),
-                                ((p["moe_read"], p["pre_moe_norm"]),),
-                                write_bf16=(not sh_want_fp8,),
-                                write_fp8=(sh_want_fp8,),
-                            )
+                        elif bcg_ovl:
+                            fork_evs[li].record(main_stream)
+                            moe_stream.wait_event(fork_evs[li])
+                            with torch.cuda.stream(moe_stream):
+                                mixed_local = core._moe_routed_tp_local(
+                                    p, routed_in, routed_fp8=routed_fp8
+                                )
+                                join_evs[li].record(moe_stream)
+                            u_loc = core.mm(mix_buf, mix_out_w)
+                            if fuse_tp_wr:
+                                streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
+                                    streams,
+                                    (u_loc, p["mix_write"], p["mix_retain"], None),
+                                    ((p["moe_read"], p["pre_moe_norm"]),),
+                                    write_bf16=(not sh_want_fp8,),
+                                    write_fp8=(sh_want_fp8,),
+                                )
+                                shared_loc = core._mlp(
+                                    shared_in,
+                                    p["shared_up"],
+                                    p["shared_down"],
+                                    core._identity_reduce,
+                                    x_fp8=shared_fp8,
+                                )
+                                main_stream.wait_event(join_evs[li])
+                                del routed_in, routed_fp8
+                                routed = core._tp_ar_norm_mm(
+                                    mixed_local, p["fc2_norm"], p["fc2_latent"], tp_reduce
+                                )
+                                del mixed_local
+                                pending = (shared_loc, p["moe_write"], p["moe_retain"], routed)
+                            else:
+                                u = tp_reduce(u_loc)
+                                streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
+                                    streams,
+                                    (u, p["mix_write"], p["mix_retain"]),
+                                    ((p["moe_read"], p["pre_moe_norm"]),),
+                                    write_bf16=(not sh_want_fp8,),
+                                    write_fp8=(sh_want_fp8,),
+                                )
+                                shared = core._mlp(
+                                    shared_in,
+                                    p["shared_up"],
+                                    p["shared_down"],
+                                    tp_reduce,
+                                    x_fp8=shared_fp8,
+                                )
+                                main_stream.wait_event(join_evs[li])
+                                del routed_in, routed_fp8
+                                routed = core._tp_ar_norm_mm(
+                                    mixed_local, p["fc2_norm"], p["fc2_latent"], tp_reduce
+                                )
+                                del mixed_local
+                                u = routed + shared
+                                pending = (u, p["moe_write"], p["moe_retain"])
                         else:
-                            u = tp_reduce(u_loc)
-                            streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
-                                streams,
-                                (u, p["mix_write"], p["mix_retain"]),
-                                ((p["moe_read"], p["pre_moe_norm"]),),
-                                write_bf16=(not sh_want_fp8,),
-                                write_fp8=(sh_want_fp8,),
+                            u_loc = core.mm(mix_buf, mix_out_w)
+                            if fuse_tp_wr:
+                                streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
+                                    streams,
+                                    (u_loc, p["mix_write"], p["mix_retain"], None),
+                                    ((p["moe_read"], p["pre_moe_norm"]),),
+                                    write_bf16=(not sh_want_fp8,),
+                                    write_fp8=(sh_want_fp8,),
+                                )
+                            else:
+                                u = tp_reduce(u_loc)
+                                streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
+                                    streams,
+                                    (u, p["mix_write"], p["mix_retain"]),
+                                    ((p["moe_read"], p["pre_moe_norm"]),),
+                                    write_bf16=(not sh_want_fp8,),
+                                    write_fp8=(sh_want_fp8,),
+                                )
+                            u = core.moe(
+                                p,
+                                routed_in,
+                                shared_in,
+                                None,
+                                tp_reduce,
+                                routed_fp8=routed_fp8,
+                                shared_fp8=shared_fp8,
                             )
-                        u = core.moe(
-                            p,
-                            routed_in,
-                            shared_in,
-                            None,
-                            tp_reduce,
-                            routed_fp8=routed_fp8,
-                            shared_fp8=shared_fp8,
-                        )
-                        pending = (u, p["moe_write"], p["moe_retain"])
+                            pending = (u, p["moe_write"], p["moe_retain"])
                 elif dep_ovl:
                     fork_evs[li].record(main_stream)
                     moe_stream.wait_event(fork_evs[li])
