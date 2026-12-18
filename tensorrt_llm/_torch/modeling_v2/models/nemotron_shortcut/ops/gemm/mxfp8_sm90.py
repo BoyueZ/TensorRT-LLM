@@ -1003,6 +1003,7 @@ def mxfp8_sm90_dense128_deepgemm_prequant(
     weight_scale_128: torch.Tensor,
     out_features: int | None = None,
     out_dtype: torch.dtype = torch.bfloat16,
+    allow_strided: bool = False,
 ) -> torch.Tensor:
     """Zero-quant-launch SM90 FP8 GEMM consuming pre-quantized (aq, sa_cm) with Split-K small-M fast path."""
     M, K = aq.shape
@@ -1063,7 +1064,9 @@ def mxfp8_sm90_dense128_deepgemm_prequant(
 
     out = torch.empty((M, N_pad), dtype=out_dtype, device=dev)
     _dg_dense_fp8_nt(deep_gemm, aq, sa_cm[:, :M].t(), weight_128, weight_scale_128, out, M, N_pad)
-    return out if N_pad == N_orig else out[:, :N_orig].contiguous()
+    if N_pad == N_orig:
+        return out
+    return out[:, :N_orig] if allow_strided else out[:, :N_orig].contiguous()
 
 
 def mxfp8_sm90_dense128_deepgemm(
@@ -1071,6 +1074,7 @@ def mxfp8_sm90_dense128_deepgemm(
     weight_128: torch.Tensor,
     weight_scale_128: torch.Tensor,
     out_features: int | None = None,
+    allow_strided: bool = False,
 ) -> torch.Tensor:
     """Zero-overhead SM90 FP8 GEMM for pre-aligned 128x128 dense weights (Split-K W8A16 small-M + DeepGEMM)."""
     M, K = x.shape
@@ -1124,7 +1128,9 @@ def mxfp8_sm90_dense128_deepgemm(
     )
     out = torch.empty((M, N_pad), dtype=x.dtype, device=dev)
     _dg_dense_fp8_nt(deep_gemm, aq, sa_cm[:, :M].t(), weight_128, weight_scale_128, out, M, N_pad)
-    return out if N_pad == N_orig else out[:, :N_orig].contiguous()
+    if N_pad == N_orig:
+        return out
+    return out[:, :N_orig] if allow_strided else out[:, :N_orig].contiguous()
 
 
 def mxfp8_sm90_mm(
@@ -1133,6 +1139,7 @@ def mxfp8_sm90_mm(
     weight_scale: torch.Tensor,
     *,
     out_features: int | None = None,
+    allow_strided: bool = False,
 ) -> torch.Tensor:
     """Dispatch Hopper SM90 MXFP8 dense projection to empirically optimal kernel per (M, N, K)."""
     M, K = x.shape
@@ -1147,7 +1154,9 @@ def mxfp8_sm90_mm(
             from .mxfp8_cute_sm90 import mxfp8_cute_dense_128_gemv_sm90
 
             return mxfp8_cute_dense_128_gemv_sm90(x, weight, weight_scale, out_features=N)
-        return mxfp8_sm90_dense128_deepgemm(x, weight, weight_scale, out_features=N)
+        return mxfp8_sm90_dense128_deepgemm(
+            x, weight, weight_scale, out_features=N, allow_strided=allow_strided
+        )
     if (
         _USE_SM90_CUTE_GEMV
         and 1 <= M <= 4

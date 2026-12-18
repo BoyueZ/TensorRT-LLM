@@ -105,7 +105,9 @@ class Mxfp8Sm90HopperDecoder(Sm90ShortcutDecoder):
                 self.w[name + "_scale"] = torch.nn.Parameter(s_128, requires_grad=False)
                 w_t = self.w[name]
                 s_t = self.w[name + "_scale"]
-            view = Mxfp8HopperProjection(w_t, s_t, self.mxfp8_shapes[name][0])
+            view = Mxfp8HopperProjection(
+                w_t, s_t, self.mxfp8_shapes[name][0], allow_strided_out=name.endswith("_gdp_in")
+            )
             return bind_projection(view) if len(self.logical_shapes[name]) == 2 else view
         return super()._matrix_view(name)
 

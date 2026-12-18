@@ -59,7 +59,7 @@ _SM90_BF16_UNION_PREFILL = os.environ.get("TLLM_SHORTCUT_SM90_BF16_UNION_PREFILL
 _SM90_BF16_UNION_MTP_DECODE = os.environ.get("TLLM_SHORTCUT_SM90_BF16_UNION_MTP_DECODE", "0") == "1"
 _SM90_FP8_INDEX_KEY = os.environ.get("TLLM_SHORTCUT_SM90_FP8_INDEX_KEY", "1") != "0"
 _SM90_BF16_INDEX_LOGITS = os.environ.get("TLLM_SHORTCUT_SM90_BF16_INDEX_LOGITS", "1") != "0"
-_VARLEN_MAX_REQS = 16
+_VARLEN_MAX_REQS = 32
 
 
 def _union_splits(num_tiles: int, num_sms: int, max_splits: int = 8) -> int:

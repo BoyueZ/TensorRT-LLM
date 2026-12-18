@@ -21,11 +21,18 @@ class Mxfp8HopperProjection:
     weight: torch.Tensor
     block_scales: torch.Tensor
     out_features: int
+    allow_strided_out: bool = False
 
     def apply(self, x: torch.Tensor) -> torch.Tensor:
         if x.shape[0] == 0:
             return x.new_empty((0, self.out_features))
-        return mxfp8_sm90_mm(x, self.weight, self.block_scales, out_features=self.out_features)
+        return mxfp8_sm90_mm(
+            x,
+            self.weight,
+            self.block_scales,
+            out_features=self.out_features,
+            allow_strided=self.allow_strided_out,
+        )
 
     @property
     def supports_prequant_fp8(self) -> bool:
@@ -35,7 +42,12 @@ class Mxfp8HopperProjection:
         if aq.shape[0] == 0:
             return aq.new_empty((0, self.out_features), dtype=torch.bfloat16)
         return mxfp8_sm90_dense128_deepgemm_prequant(
-            aq, sa_cm, self.weight, self.block_scales, out_features=self.out_features
+            aq,
+            sa_cm,
+            self.weight,
+            self.block_scales,
+            out_features=self.out_features,
+            allow_strided=self.allow_strided_out,
         )
 
 

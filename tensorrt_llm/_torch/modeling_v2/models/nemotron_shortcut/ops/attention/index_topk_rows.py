@@ -11,6 +11,18 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 _ZERO_STARTS: dict[torch.device, torch.Tensor] = {}
 _ZERO_STARTS_FIXED = 32768
+_SM90_TIER0_SLAB: dict[int, int] = {}
+_SM90_LONG_PREFILL_MIN_WIDTH = 524288
+
+
+def _sm90_tier0_slab(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    slab = _SM90_TIER0_SLAB.get(idx)
+    if slab is None:
+        props = torch.cuda.get_device_properties(idx)
+        slab = int(props.multi_processor_count) if (props.major, props.minor) == (9, 0) else 0
+        _SM90_TIER0_SLAB[idx] = slab
+    return slab
 
 
 def _zero_row_starts(n: int, device: torch.device) -> torch.Tensor:
@@ -54,14 +66,33 @@ class IndexTopkRows(OpWrapper):
         is_16bit = logits.dtype in (torch.bfloat16, torch.float16)
         det = False if is_16bit else deterministic
         sorting = "ascending" if (sort and det) else None
-        selfsampling_topk_run_prefill(
-            logits,
-            _zero_row_starts(lengths.numel(), lengths.device),
-            lengths,
-            indices,
-            deterministic=det,
-            sorting=sorting,
+        n_rows = int(lengths.numel())
+        starts = _zero_row_starts(n_rows, lengths.device)
+        slab = (
+            _sm90_tier0_slab(logits.device)
+            if (is_16bit and not det and logits.shape[1] >= _SM90_LONG_PREFILL_MIN_WIDTH)
+            else 0
         )
+        if slab > 0 and n_rows > slab:
+            for r0 in range(0, n_rows, slab):
+                r1 = min(r0 + slab, n_rows)
+                selfsampling_topk_run_prefill(
+                    logits[r0:r1],
+                    starts[r0:r1],
+                    lengths[r0:r1],
+                    indices[r0:r1],
+                    deterministic=False,
+                    sorting=None,
+                )
+        else:
+            selfsampling_topk_run_prefill(
+                logits,
+                starts,
+                lengths,
+                indices,
+                deterministic=det,
+                sorting=sorting,
+            )
         return indices
 
     def reference(

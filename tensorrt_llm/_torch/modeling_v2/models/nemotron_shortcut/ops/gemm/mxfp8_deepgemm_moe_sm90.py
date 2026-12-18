@@ -1063,7 +1063,12 @@ def _contig_gather_sum_kernel(
     for k in tl.static_range(TOPK):
         dst = tl.load(pair_dst_ptr + base_p + k)
         if dst >= 0:
-            val = tl.load(y_ptr + dst.to(tl.int64) * y_stride_m + n_offs, mask=mask, other=0.0).to(tl.float32)
+            val = tl.load(
+                y_ptr + dst.to(tl.int64) * y_stride_m + n_offs,
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
             acc += val
     out_v = acc.to(tl.bfloat16) if OUT_BF16 else acc
     tl.store(out_ptr + tok.to(tl.int64) * out_stride_t + n_offs, out_v, mask=mask)
@@ -1210,7 +1215,7 @@ def _deepgemm_moe_contiguous_chunk(
 
     a1 = torch.empty((M_alloc, latent), dtype=torch.float8_e4m3fn, device=dev)
     sa1_cm = torch.empty((latent // 128, M_alloc), dtype=torch.float32, device=dev)
-    bm_scat = 16
+    bm_scat = 32
     _contig_scatter_fp8_linear_kernel[(triton.cdiv(M_alloc, bm_scat), latent // 128)](
         xq, sx, slot_tok, m_ind, a1, sa1_cm, M_alloc,
         xq.stride(0), sx.stride(0), a1.stride(0), sa1_cm.stride(0),
@@ -1240,10 +1245,11 @@ def _deepgemm_moe_contiguous_chunk(
     # 3. Zero-atomic, zero-memset token-centric gather + sum (direct BF16 avoids extra cast + HBM round-trip)
     out_bf16 = out_dtype == torch.bfloat16
     out = torch.empty((T, latent), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=dev)
-    bn_g = 512 if latent % 512 == 0 else 256
+    bn_g = min(4096, triton.next_power_of_2(latent)) if latent % 512 == 0 else 256
+    nw_g = 8 if bn_g >= 2048 else 4
     _contig_gather_sum_kernel[(T, triton.cdiv(latent, bn_g))](
         y2, pair_dst, out, T, latent, y2.stride(0), out.stride(0),
-        TOPK=topk, BLOCK_N=bn_g, OUT_BF16=out_bf16, num_warps=4,
+        TOPK=topk, BLOCK_N=bn_g, OUT_BF16=out_bf16, num_warps=nw_g,
     )
     return out
 
