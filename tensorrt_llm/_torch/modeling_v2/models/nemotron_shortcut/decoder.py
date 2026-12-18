@@ -672,7 +672,8 @@ class ShortcutDecoder(DecoderModel):
                     assert mix_out is not None
                     _run_bcg_gdp_inner(li, mix_in, mix_out)
                 if self._moe_stream is not None:
-                    if routed_out is not None:
+                    max_masked_t = 1024 if self.local_experts <= 64 else 512
+                    if routed_out is not None and ag_state[1].shape[0] <= max_masked_t:
                         moe_s = self._moe_stream
                         with torch.cuda.stream(moe_s):
                             routed = self._moe_routed_dep_nccl_tail(p, ag_state, sizes=None)
@@ -2239,7 +2240,11 @@ class _DecoderTarget:
                         )
                     else:
                         u = tp_reduce(_run_gdp_out(p, x, x_fp8, i))
-                    if ag_state is not None:
+                    tail_early = (
+                        ag_state is not None
+                        and ag_state[1].shape[0] <= (1024 if core.local_experts <= 64 else 512)
+                    )
+                    if tail_early:
                         with torch.cuda.stream(moe_stream):
                             routed = core._moe_routed_dep_nccl_tail(
                                 p, ag_state, sizes=prepared.dp_sizes
@@ -2255,6 +2260,12 @@ class _DecoderTarget:
                     shared = core._mlp(
                         shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
                     )
+                    if ag_state is not None and not tail_early:
+                        with torch.cuda.stream(moe_stream):
+                            routed = core._moe_routed_dep_nccl_tail(
+                                p, ag_state, sizes=prepared.dp_sizes
+                            )
+                            join_evs[li].record(moe_stream)
                     main_stream.wait_event(join_evs[li])
                     if not torch.cuda.is_current_stream_capturing():
                         routed.record_stream(main_stream)

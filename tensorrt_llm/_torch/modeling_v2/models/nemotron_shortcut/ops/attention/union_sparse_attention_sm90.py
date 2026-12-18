@@ -366,9 +366,9 @@ def union_sparse_attention_bf16_sm90(
     if block_n is None:
         block_n = 128 if head_dim <= 128 else 64
     if num_warps is None:
-        num_warps = 4
+        num_warps = 8 if m_pad >= 128 else 4
     if num_stages is None:
-        num_stages = 1 if block_n >= 128 else 2
+        num_stages = 1 if (causal or block_n >= 128) else 2
     log2_tpb = (
         (tokens_per_block.bit_length() - 1)
         if (tokens_per_block > 0 and (tokens_per_block & (tokens_per_block - 1)) == 0)

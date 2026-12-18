@@ -639,6 +639,7 @@ class IndexPlan:
             and self.num_ctx_tokens > 0
             and self.passes
             and not self.batch_invariant
+            and (q.shape[1] // kv_heads) < 32
             and all(p.attn_starts is not None for p in self.passes)
         ):
             return self._attend_bf16_union_prefill(
