@@ -21,6 +21,7 @@ def _wide_residual_sm90_kernel(
     streams_ptr,
     out_streams_ptr,
     update_ptr,
+    update2_ptr,
     write_f_ptr,
     retain_f_ptr,
     r0_f_ptr,
@@ -34,10 +35,12 @@ def _wide_residual_sm90_kernel(
     os_stride_row,
     os_stride_stream,
     u_stride_row,
+    u2_stride_row,
     eps,
     H: tl.constexpr,
     H_PAD: tl.constexpr,
     HAS_WRITE: tl.constexpr,
+    HAS_U2: tl.constexpr,
     STORE_STREAMS: tl.constexpr,
     NUM_READS: tl.constexpr,
     USE_PDL: tl.constexpr,
@@ -57,6 +60,11 @@ def _wide_residual_sm90_kernel(
 
     if HAS_WRITE:
         u = tl.load(update_ptr + row * u_stride_row + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_U2:
+            u2 = tl.load(update2_ptr + row * u2_stride_row + cols, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            u = (u + u2).to(tl.bfloat16).to(tl.float32)
         rt0 = tl.load(retain_f_ptr + 0)
         rt1 = tl.load(retain_f_ptr + 1)
         rt2 = tl.load(retain_f_ptr + 2)
@@ -98,7 +106,8 @@ def _wide_residual_sm90_kernel(
 
 def wide_residual_norm_reads_sm90(
     streams: torch.Tensor,
-    pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    pending: tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]
+    | None,
     reads: tuple[tuple[torch.Tensor, torch.Tensor], ...],
     eps: float,
     *,
@@ -128,11 +137,20 @@ def wide_residual_norm_reads_sm90(
     else:
         out_streams = streams
 
-    u = pending[0] if has_write else reads[0][1]
+    has_u2 = has_write and isinstance(pending[0], tuple)
+    if has_u2:
+        u, u2 = pending[0]
+        if u.stride(1) != 1:
+            u = u.contiguous()
+        if u2.stride(1) != 1:
+            u2 = u2.contiguous()
+    else:
+        u = pending[0] if has_write else reads[0][1]
+        if has_write and u.stride(1) != 1:
+            u = u.contiguous()
+        u2 = u
     wr = pending[1] if has_write else reads[0][0]
     rt = pending[2] if has_write else reads[0][0]
-    if has_write and u.stride(1) != 1:
-        u = u.contiguous()
 
     r0_f, w0 = reads[0]
     out0 = torch.empty((rows, H), dtype=w0.dtype, device=streams.device)
@@ -147,6 +165,7 @@ def wide_residual_norm_reads_sm90(
         streams,
         out_streams,
         u,
+        u2,
         wr,
         rt,
         r0_f,
@@ -160,10 +179,12 @@ def wide_residual_norm_reads_sm90(
         out_streams.stride(0),
         out_streams.stride(1),
         u.stride(0) if has_write else 0,
+        u2.stride(0) if has_u2 else 0,
         float(eps),
         H=H,
         H_PAD=triton.next_power_of_2(H),
         HAS_WRITE=has_write,
+        HAS_U2=has_u2,
         STORE_STREAMS=store_streams and has_write,
         NUM_READS=len(reads),
         USE_PDL=pdl,
@@ -210,6 +231,7 @@ def _wide_residual_fp8_sm90_kernel(
     streams_ptr,
     out_streams_ptr,
     update_ptr,
+    update2_ptr,
     write_f_ptr,
     retain_f_ptr,
     r0_f_ptr,
@@ -227,11 +249,13 @@ def _wide_residual_fp8_sm90_kernel(
     os_stride_row,
     os_stride_stream,
     u_stride_row,
+    u2_stride_row,
     m_pad,
     eps,
     H: tl.constexpr,
     H_PAD: tl.constexpr,
     HAS_WRITE: tl.constexpr,
+    HAS_U2: tl.constexpr,
     STORE_STREAMS: tl.constexpr,
     NUM_READS: tl.constexpr,
     WRITE_BF16_0: tl.constexpr,
@@ -259,6 +283,11 @@ def _wide_residual_fp8_sm90_kernel(
 
     if HAS_WRITE:
         u = tl.load(update_ptr + row * u_stride_row + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_U2:
+            u2 = tl.load(update2_ptr + row * u2_stride_row + cols, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            u = (u + u2).to(tl.bfloat16).to(tl.float32)
         rt0 = tl.load(retain_f_ptr + 0)
         rt1 = tl.load(retain_f_ptr + 1)
         rt2 = tl.load(retain_f_ptr + 2)
@@ -318,7 +347,8 @@ def _wide_residual_fp8_sm90_kernel(
 
 def wide_residual_norm_reads_fp8_sm90(
     streams: torch.Tensor,
-    pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    pending: tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]
+    | None,
     reads: tuple[tuple[torch.Tensor, torch.Tensor], ...],
     eps: float,
     *,
@@ -350,11 +380,20 @@ def wide_residual_norm_reads_fp8_sm90(
     else:
         out_streams = streams
 
-    u = pending[0] if has_write else reads[0][1]
+    has_u2 = has_write and isinstance(pending[0], tuple)
+    if has_u2:
+        u, u2 = pending[0]
+        if u.stride(1) != 1:
+            u = u.contiguous()
+        if u2.stride(1) != 1:
+            u2 = u2.contiguous()
+    else:
+        u = pending[0] if has_write else reads[0][1]
+        if has_write and u.stride(1) != 1:
+            u = u.contiguous()
+        u2 = u
     wr = pending[1] if has_write else reads[0][0]
     rt = pending[2] if has_write else reads[0][0]
-    if has_write and u.stride(1) != 1:
-        u = u.contiguous()
 
     m_pad = ((rows + 3) // 4) * 4
     r0_f, w0 = reads[0]
@@ -380,6 +419,7 @@ def wide_residual_norm_reads_fp8_sm90(
         streams,
         out_streams,
         u,
+        u2,
         wr,
         rt,
         r0_f,
@@ -397,11 +437,13 @@ def wide_residual_norm_reads_fp8_sm90(
         out_streams.stride(0),
         out_streams.stride(1),
         u.stride(0) if has_write else 0,
+        u2.stride(0) if has_u2 else 0,
         m_pad,
         float(eps),
         H=H,
         H_PAD=h_pad,
         HAS_WRITE=has_write,
+        HAS_U2=has_u2,
         STORE_STREAMS=store_streams and has_write,
         NUM_READS=len(reads),
         WRITE_BF16_0=wb0,
@@ -527,7 +569,111 @@ def fused_rmsnorm_sm90(
         H_PAD=triton.next_power_of_2(H),
         ROUND_INPUT_BF16=round_input_bf16,
         USE_PDL=pdl,
-        num_warps=4 if H <= 1024 else 8,
+        num_warps=4 if H <= 4096 else 8,
         launch_pdl=pdl,
     )
     return out
+
+
+@triton.jit
+def _fused_add_rmsnorm_sm90_kernel(
+    x_ptr,
+    a_ptr,
+    b_ptr,
+    w_ptr,
+    x_out_ptr,
+    norm_out_ptr,
+    x_stride,
+    a_stride,
+    b_stride,
+    xo_stride,
+    no_stride,
+    eps,
+    H: tl.constexpr,
+    H_PAD: tl.constexpr,
+    HAS_B: tl.constexpr,
+    STORE_X: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """Single-launch fused x + a (+ b) residual add + RMSNorm."""
+    row = tl.program_id(0).to(tl.int64)
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
+    cols = tl.arange(0, H_PAD)
+    mask = cols < H
+    x = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    a = tl.load(a_ptr + row * a_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    if HAS_B:
+        b = tl.load(b_ptr + row * b_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        s = (x + (a + b).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+    else:
+        s = (x + a).to(tl.bfloat16)
+    if STORE_X:
+        tl.store(x_out_ptr + row * xo_stride + cols, s, mask=mask)
+    sf = tl.where(mask, s.to(tl.float32), 0.0)
+    wf = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    inv = tl.math.rsqrt(tl.sum(sf * sf, axis=0) * (1.0 / H) + eps)
+    y = ((sf * inv).to(tl.bfloat16).to(tl.float32) * wf).to(tl.bfloat16)
+    tl.store(norm_out_ptr + row * no_stride + cols, y, mask=mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def fused_add_rmsnorm_sm90(
+    x: torch.Tensor,
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    b: torch.Tensor | None = None,
+    store_x: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+    """Single-launch fused residual add (2- or 3-way) + RMSNorm for BF16 hidden states."""
+    if (
+        not x.is_cuda
+        or x.ndim != 2
+        or x.dtype != torch.bfloat16
+        or a.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or x.shape != a.shape
+        or x.stride(1) != 1
+        or a.stride(1) != 1
+        or x.shape[0] == 0
+        or x.shape[1] > 8192
+    ):
+        return None
+    has_b = b is not None
+    if has_b:
+        if b.dtype != torch.bfloat16 or b.shape != x.shape or b.stride(1) != 1:
+            return None
+        b_t = b
+    else:
+        b_t = a
+    rows, H = x.shape
+    h_pad = triton.next_power_of_2(H)
+    dev = x.device
+    x_out = torch.empty((rows, H), dtype=torch.bfloat16, device=dev) if store_x else x
+    norm_out = torch.empty((rows, H), dtype=torch.bfloat16, device=dev)
+    pdl = get_env_enable_pdl()
+    _fused_add_rmsnorm_sm90_kernel[(rows,)](
+        x,
+        a,
+        b_t,
+        weight,
+        x_out,
+        norm_out,
+        x.stride(0),
+        a.stride(0),
+        b_t.stride(0) if has_b else 0,
+        x_out.stride(0),
+        norm_out.stride(0),
+        float(eps),
+        H=H,
+        H_PAD=h_pad,
+        HAS_B=has_b,
+        STORE_X=store_x,
+        USE_PDL=pdl,
+        num_warps=4 if h_pad <= 4096 else 8,
+        launch_pdl=pdl,
+    )
+    return (x_out, norm_out) if store_x else norm_out

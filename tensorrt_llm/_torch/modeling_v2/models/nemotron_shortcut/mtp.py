@@ -14,6 +14,7 @@ from .attention_metadata import attention_step_args
 from .decoder import _USE_SM90_FUSE_TP_WR, rms_norm
 from .ops.clamped_relu2_triton import mtp_embed_eh_norm_sm90
 from .ops.moe.dep_lamport_sm90 import tp_lamport_ar_add_rmsnorm_sm90
+from .ops.wide_residual_sm90 import fused_add_rmsnorm_sm90
 
 
 class DraftLayer:
@@ -114,10 +115,21 @@ class DraftLayer:
             if fused_a is not None:
                 x, moe_input = fused_a
             else:
-                x = x + core.tp_reduce(attn_loc)
-                moe_input = core._norm(x, weights["pre_moe_norm"])
+                attn_out = core.tp_reduce(attn_loc)
+                fused_ar = (
+                    fused_add_rmsnorm_sm90(
+                        x, attn_out, weights["pre_moe_norm"], core.eps, store_x=True
+                    )
+                    if not core.batch_invariant
+                    else None
+                )
+                if fused_ar is not None:
+                    x, moe_input = fused_ar
+                else:
+                    x = x + attn_out
+                    moe_input = core._norm(x, weights["pre_moe_norm"])
         else:
-            x = x + core.attention(
+            attn_out = core.attention(
                 local_layer,
                 weights,
                 core._norm(x, weights["norm_in"]),
@@ -128,7 +140,18 @@ class DraftLayer:
                 layer,
             )
             # Both expert paths consume the post-attention state of this ordinary residual block.
-            moe_input = core._norm(x, weights["pre_moe_norm"])
+            fused_ar = (
+                fused_add_rmsnorm_sm90(
+                    x, attn_out, weights["pre_moe_norm"], core.eps, store_x=True
+                )
+                if not core.batch_invariant
+                else None
+            )
+            if fused_ar is not None:
+                x, moe_input = fused_ar
+            else:
+                x = x + attn_out
+                moe_input = core._norm(x, weights["pre_moe_norm"])
 
         moe_stream = getattr(core, "_moe_stream", None)
         ev_fork = getattr(core, "_mtp_fork_ev", None)
@@ -156,6 +179,12 @@ class DraftLayer:
             shared = core._mlp(moe_input, weights["shared_up"], weights["shared_down"], core.tp_reduce)
             main_stream.wait_event(ev_join)
             routed.record_stream(main_stream)
+            if not core.batch_invariant:
+                res = fused_add_rmsnorm_sm90(
+                    x, routed, weights["final_norm"], core.eps, b=shared
+                )
+                if res is not None:
+                    return res
             x = x + (routed + shared)
             return core._norm(x, weights["final_norm"])
         if tp_ovl:
@@ -189,9 +218,20 @@ class DraftLayer:
                 if fused_m is not None:
                     return fused_m[1]
                 shared_loc = core.tp_reduce(shared_loc)
+            if not core.batch_invariant:
+                res = fused_add_rmsnorm_sm90(
+                    x, routed, weights["final_norm"], core.eps, b=shared_loc
+                )
+                if res is not None:
+                    return res
             x = x + (routed + shared_loc)
             return core._norm(x, weights["final_norm"])
-        x = x + core.moe(weights, moe_input, moe_input, sizes, core.tp_reduce)
+        moe_out = core.moe(weights, moe_input, moe_input, sizes, core.tp_reduce)
+        if not core.batch_invariant:
+            res = fused_add_rmsnorm_sm90(x, moe_out, weights["final_norm"], core.eps)
+            if res is not None:
+                return res
+        x = x + moe_out
         return core._norm(x, weights["final_norm"])
 
 

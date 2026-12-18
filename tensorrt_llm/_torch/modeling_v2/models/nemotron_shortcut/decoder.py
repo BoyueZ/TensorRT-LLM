@@ -1550,6 +1550,8 @@ class ShortcutDecoder(DecoderModel):
                 return res
         if pending is not None:
             update, write, retain = pending
+            if isinstance(update, tuple):
+                update = update[0] + update[1]
             streams = torch.addcmul(
                 streams * retain[:, None], update.float()[:, None], write[:, None]
             )
@@ -2032,8 +2034,7 @@ class _DecoderTarget:
                         )
                         core._bcg_moe_dep_tail_join(li, bcg_routed_buf)
                         del routed_in, routed_fp8
-                        u = bcg_routed_buf + shared
-                        pending = (u, p["moe_write"], p["moe_retain"])
+                        pending = ((bcg_routed_buf, shared), p["moe_write"], p["moe_retain"])
                     else:
                         if mix_fp8 is not None:
                             if kind == _ATTN_MOE:
@@ -2073,9 +2074,7 @@ class _DecoderTarget:
                             )
                             main_stream.wait_event(join_evs[li])
                             del routed_in, routed_fp8
-                            u = routed + shared
-                            del routed
-                            pending = (u, p["moe_write"], p["moe_retain"])
+                            pending = ((routed, shared), p["moe_write"], p["moe_retain"])
                         elif bcg_ovl:
                             fork_evs[li].record(main_stream)
                             moe_stream.wait_event(fork_evs[li])
@@ -2133,8 +2132,7 @@ class _DecoderTarget:
                                     mixed_local, p["fc2_norm"], p["fc2_latent"], tp_reduce
                                 )
                                 del mixed_local
-                                u = routed + shared
-                                pending = (u, p["moe_write"], p["moe_retain"])
+                                pending = ((routed, shared), p["moe_write"], p["moe_retain"])
                         else:
                             u_loc = (
                                 core.mm_fp8(mix_fp8, mix_out_w)
@@ -2229,8 +2227,7 @@ class _DecoderTarget:
                     main_stream.wait_event(join_evs[li])
                     if not torch.cuda.is_current_stream_capturing():
                         routed.record_stream(main_stream)
-                    u = routed + shared
-                    pending = (u, p["moe_write"], p["moe_retain"])
+                    pending = ((routed, shared), p["moe_write"], p["moe_retain"])
                 elif tp_ovl:
                     fork_evs[li].record(main_stream)
                     moe_stream.wait_event(fork_evs[li])
@@ -2309,8 +2306,7 @@ class _DecoderTarget:
                         routed = core._tp_ar_norm_mm(
                             mixed_local, p["fc2_norm"], p["fc2_latent"], tp_reduce
                         )
-                        u = routed + shared
-                        pending = (u, p["moe_write"], p["moe_retain"])
+                        pending = ((routed, shared), p["moe_write"], p["moe_retain"])
                 else:
                     if fuse_tp_wr:
                         if kind == _ATTN_MOE:
@@ -2378,6 +2374,8 @@ class _DecoderTarget:
                         update = add_rep + update
                 else:
                     update, write, retain = pending
+                    if isinstance(update, tuple):
+                        update = update[0] + update[1]
                 streams = torch.addcmul(
                     streams * retain[:, None], update.float()[:, None], write[:, None]
                 )

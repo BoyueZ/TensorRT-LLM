@@ -220,6 +220,132 @@ def _index_scores_fp8_sm90_kernel(
             )
 
 
+@triton.jit(do_not_specialize=["slot_scale", "num_splits"])
+def _index_scores_fp8_gather_sm90_kernel(
+    q,
+    q_stride,
+    cache_fp8,
+    slot_fp8_stride,
+    cache_f32,
+    slot_f32_stride,
+    offsets,
+    offsets_stride,
+    row_req,
+    row_len,
+    tile_row0,
+    tile_rows,
+    logits,
+    logits_stride,
+    slot_scale,
+    num_splits,
+    TPB: tl.constexpr,
+    LOG2_TPB: tl.constexpr,
+    BN: tl.constexpr,
+    BM: tl.constexpr,
+    D: tl.constexpr,
+    SCALE_OFF_F32: tl.constexpr,
+    USE_UNSCALED_BT: tl.constexpr,
+    OUT_BF16: tl.constexpr,
+):
+    """Multi-page BN=128 FP8 index-score kernel with streaming .cs stores and evict_first KV loads."""
+    t = tl.program_id(0)
+    split = tl.program_id(1)
+    row0 = tl.load(tile_row0 + t)
+    nrows = tl.load(tile_rows + t)
+    extent = tl.load(row_len + row0 + nrows - 1)
+    n_tiles = tl.cdiv(extent, BN)
+    tps = tl.cdiv(n_tiles, num_splits)
+    kt0 = split * tps
+    if kt0 >= n_tiles:
+        return
+    kt1 = tl.minimum(n_tiles, kt0 + tps)
+
+    rows = row0 + tl.arange(0, BM)
+    row_ok = tl.arange(0, BM) < nrows
+    b = tl.load(row_req + row0).to(tl.int64)
+    lens = tl.load(row_len + rows, mask=row_ok, other=0)
+    d = tl.arange(0, D)
+
+    qf = tl.load(
+        q + rows[:, None].to(tl.int64) * q_stride + d[None, :],
+        mask=row_ok[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    q_amax = tl.max(tl.abs(qf), axis=1)
+    q_scale = tl.maximum(q_amax, 1e-12) * _INV_FP8_MAX
+    q_inv = 1.0 / q_scale
+    qt = tl.clamp(qf * q_inv[:, None], -_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(tl.float8e4nv)
+
+    n_local = tl.arange(0, BN)
+    p_off = n_local >> LOG2_TPB
+    tok_local = (n_local & (TPB - 1)).to(tl.int64)
+    bt_row = offsets + b * offsets_stride
+
+    min_len = tl.minimum(tl.min(tl.where(row_ok, lens, extent), axis=0), extent)
+    full_tiles = min_len // BN
+    full_end = tl.minimum(kt1, full_tiles)
+
+    for kt in range(kt0, full_end):
+        n0 = kt * BN
+        p0 = n0 >> LOG2_TPB
+        page_offsets = tl.load(bt_row + p0 + p_off)
+        slots = (
+            page_offsets.to(tl.int64)
+            if USE_UNSCALED_BT
+            else (page_offsets // slot_scale).to(tl.int64)
+        )
+        k_fp8 = tl.load(
+            cache_fp8 + slots[:, None] * slot_fp8_stride + tok_local[:, None] * D + d[None, :],
+            eviction_policy="evict_first",
+        )
+        k_scale = tl.load(
+            cache_f32 + slots * slot_f32_stride + SCALE_OFF_F32 + tok_local,
+            eviction_policy="evict_first",
+        )
+        s = tl.dot(qt, tl.trans(k_fp8), out_dtype=tl.float32)
+        s = s * (q_scale[:, None] * k_scale[None, :])
+        out_s = s.to(tl.bfloat16) if OUT_BF16 else s
+        tl.store(
+            logits + rows[:, None].to(tl.int64) * logits_stride + (n0 + n_local)[None, :],
+            out_s,
+            mask=row_ok[:, None],
+            cache_modifier=".cs",
+        )
+
+    tail_start = tl.maximum(kt0, full_end)
+    for kt in range(tail_start, kt1):
+        n0 = kt * BN
+        cols = n0 + n_local
+        col_ok = cols < extent
+        page_offsets = tl.load(bt_row + (cols >> LOG2_TPB), mask=col_ok, other=0)
+        slots = (
+            page_offsets.to(tl.int64)
+            if USE_UNSCALED_BT
+            else (page_offsets // slot_scale).to(tl.int64)
+        )
+        k_fp8 = tl.load(
+            cache_fp8 + slots[:, None] * slot_fp8_stride + tok_local[:, None] * D + d[None, :],
+            mask=col_ok[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        k_scale = tl.load(
+            cache_f32 + slots * slot_f32_stride + SCALE_OFF_F32 + tok_local,
+            mask=col_ok,
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        s = tl.dot(qt, tl.trans(k_fp8), out_dtype=tl.float32)
+        s = s * (q_scale[:, None] * k_scale[None, :])
+        out_s = s.to(tl.bfloat16) if OUT_BF16 else s
+        tl.store(
+            logits + rows[:, None].to(tl.int64) * logits_stride + cols[None, :],
+            out_s,
+            mask=row_ok[:, None] & (cols[None, :] < lens[:, None]),
+            cache_modifier=".cs",
+        )
+
+
 def _check_fp8_page_cache(cache: torch.Tensor, head_dim: int) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     tpb = cache.shape[1]
     if (
@@ -302,8 +428,65 @@ def index_scores_fp8_sm90(
     d = q.shape[1]
     tpb = cache.shape[1]
     cache_fp8, cache_f32, scale_off_f32, log2_tpb = _check_fp8_page_cache(cache, d)
-    bn = min(tpb, 64)
     out_bf16 = logits.dtype == torch.bfloat16
+    if contig_split and log2_tpb >= 0 and tpb <= 128 and (128 % tpb) == 0:
+        bn = 128
+        max_tiles = max(1, triton.cdiv(logits.shape[1], bn))
+        if 1 <= decode_max_rows <= 4:
+            eff_bm = 16
+            eff_splits = (
+                max(1, int(splits))
+                if force_splits
+                else max(int(splits), min(264, triton.cdiv(528, max(1, num_tiles))))
+            )
+            if eff_splits > 264 and num_tiles * eff_splits > 2112:
+                eff_splits = max(triton.cdiv(1056, max(1, num_tiles)), eff_splits // 4)
+            eff_splits = max(1, min(eff_splits, max_tiles))
+            warps = 4
+            stages = (2 if logits.shape[1] >= 131072 else 3) if num_stages is None else num_stages
+        else:
+            eff_bm = block_m
+            eff_splits = (
+                max(1, int(splits))
+                if force_splits
+                else max(int(splits), min(64, triton.cdiv(264, max(1, num_tiles))))
+            )
+            if num_tiles >= 32 and logits.shape[1] <= 16384:
+                eff_splits = min(eff_splits, max(1, triton.cdiv(264, max(1, num_tiles))))
+            eff_splits = max(1, min(eff_splits, max_tiles))
+            warps = 8 if eff_bm >= 128 else 4
+            stages = 3 if num_stages is None else num_stages
+        _index_scores_fp8_gather_sm90_kernel[(num_tiles, eff_splits)](
+            q,
+            q.stride(0),
+            cache_fp8,
+            cache_fp8.stride(0),
+            cache_f32,
+            cache_f32.stride(0),
+            offsets_or_bt,
+            offsets_or_bt.stride(0),
+            row_req,
+            row_len,
+            tile_row0,
+            tile_rows,
+            logits,
+            logits.stride(0),
+            slot_scale,
+            eff_splits,
+            TPB=tpb,
+            LOG2_TPB=log2_tpb,
+            BN=bn,
+            BM=eff_bm,
+            D=d,
+            SCALE_OFF_F32=scale_off_f32,
+            USE_UNSCALED_BT=unscaled_bt,
+            OUT_BF16=out_bf16,
+            num_warps=warps,
+            num_stages=stages,
+        )
+        return logits
+
+    bn = min(tpb, 64)
     if 1 <= decode_max_rows <= 4:
         # Use SM90 FP8 Tensor Cores (BM=16, zero register spill) with >=4 SM waves (528 CTAs).
         eff_bm = 16

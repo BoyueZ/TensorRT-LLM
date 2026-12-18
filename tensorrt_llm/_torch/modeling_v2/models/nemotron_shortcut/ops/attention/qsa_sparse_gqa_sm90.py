@@ -128,6 +128,7 @@ def _qsa_sparse_gqa_splitk_sm90_kernel(
             + dim_offsets[None, :],
             mask=valid[:, None],
             other=0.0,
+            eviction_policy="evict_first",
         ).to(tl.bfloat16)
         values = tl.load(
             v_head_base
@@ -136,6 +137,7 @@ def _qsa_sparse_gqa_splitk_sm90_kernel(
             + dim_offsets[None, :],
             mask=valid[:, None],
             other=0.0,
+            eviction_policy="evict_first",
         ).to(tl.bfloat16)
 
         scores = tl.dot(query_values, tl.trans(keys)) * score_scale
@@ -316,8 +318,14 @@ def _qsa_sm90_launch_config(
     elif base_programs <= 32:
         block_n, target_splits, num_warps, num_stages = 32, 16, 4, 2
     elif base_programs <= 64:
+        block_n, target_splits, num_warps, num_stages = 32, 8, 4, 2
+    elif base_programs <= 128:
         block_n, target_splits, num_warps, num_stages = 64, 4, 4, 2
-    elif base_programs <= 200:
+    elif base_programs <= 256:
+        block_n, target_splits, num_warps, num_stages = 64, 2, 4, 2
+    elif base_programs <= 576:
+        block_n, target_splits, num_warps, num_stages = 64, 1, 4, 2
+    elif base_programs <= 896:
         block_n, target_splits, num_warps, num_stages = 64, 2, 4, 2
     else:
         block_n, target_splits, num_warps, num_stages = 64, 1, 4, 2
