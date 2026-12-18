@@ -28,6 +28,7 @@ def _causal_conv1d_w4_silu_sm90_kernel(
     n_chunks,
     T_CHUNK: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    FUSE_STATE: tl.constexpr,
 ):
     pid_c = tl.program_id(0)
     pid_rn = tl.program_id(1)
@@ -58,9 +59,12 @@ def _causal_conv1d_w4_silu_sm90_kernel(
 
     p0 = c_start - 3
     if p0 >= 0:
-        h0 = tl.load(x_ptr + (t0 + p0).to(tl.int64) * x_stride_t + c64, mask=c_ok, other=0.0).to(
-            tl.float32
-        )
+        h0 = tl.load(
+            x_ptr + (t0 + p0).to(tl.int64) * x_stride_t + c64,
+            mask=c_ok,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
     elif has_init:
         h0 = tl.load(s_base + (3 + p0) * s_stride_k, mask=c_ok, other=0.0).to(tl.float32)
     else:
@@ -68,9 +72,12 @@ def _causal_conv1d_w4_silu_sm90_kernel(
 
     p1 = c_start - 2
     if p1 >= 0:
-        h1 = tl.load(x_ptr + (t0 + p1).to(tl.int64) * x_stride_t + c64, mask=c_ok, other=0.0).to(
-            tl.float32
-        )
+        h1 = tl.load(
+            x_ptr + (t0 + p1).to(tl.int64) * x_stride_t + c64,
+            mask=c_ok,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
     elif has_init:
         h1 = tl.load(s_base + (3 + p1) * s_stride_k, mask=c_ok, other=0.0).to(tl.float32)
     else:
@@ -78,9 +85,12 @@ def _causal_conv1d_w4_silu_sm90_kernel(
 
     p2 = c_start - 1
     if p2 >= 0:
-        h2 = tl.load(x_ptr + (t0 + p2).to(tl.int64) * x_stride_t + c64, mask=c_ok, other=0.0).to(
-            tl.float32
-        )
+        h2 = tl.load(
+            x_ptr + (t0 + p2).to(tl.int64) * x_stride_t + c64,
+            mask=c_ok,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
     elif has_init:
         h2 = tl.load(s_base + (3 + p2) * s_stride_k, mask=c_ok, other=0.0).to(tl.float32)
     else:
@@ -88,13 +98,25 @@ def _causal_conv1d_w4_silu_sm90_kernel(
 
     for k in range(c_start, c_end):
         t64 = (t0 + k).to(tl.int64)
-        xc = tl.load(x_ptr + t64 * x_stride_t + c64, mask=c_ok, other=0.0).to(tl.float32)
+        xc = tl.load(
+            x_ptr + t64 * x_stride_t + c64,
+            mask=c_ok,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
         acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * xc
         y = (acc * tl.sigmoid(acc)).to(out_ptr.dtype.element_ty)
-        tl.store(out_ptr + t64 * o_stride_t + c64, y, mask=c_ok)
+        tl.store(out_ptr + t64 * o_stride_t + c64, y, mask=c_ok, cache_modifier=".cs")
         h0 = h1
         h1 = h2
         h2 = xc
+
+    if FUSE_STATE:
+        if slot >= 0:
+            st_ty = state_ptr.dtype.element_ty
+            tl.store(s_base + 0 * s_stride_k, h0.to(st_ty), mask=c_ok)
+            tl.store(s_base + 1 * s_stride_k, h1.to(st_ty), mask=c_ok)
+            tl.store(s_base + 2 * s_stride_k, h2.to(st_ty), mask=c_ok)
 
 
 @triton.jit
@@ -181,8 +203,10 @@ def fast_causal_conv1d_fwd_sm90(
     c = raw.shape[1]
     if n == 0 or c == 0 or raw.shape[0] == 0:
         return True
-    t_chunk = 64
-    n_chunks = max(1, triton.cdiv(max(1, int(longest)), t_chunk))
+    longest_i = max(1, int(longest))
+    t_chunk = 32 if longest_i <= 2048 else 128
+    n_chunks = max(1, triton.cdiv(longest_i, t_chunk))
+    fuse_state = n_chunks == 1
     block_c = 512
     grid_c = triton.cdiv(c, block_c)
     _causal_conv1d_w4_silu_sm90_kernel[(grid_c, n * n_chunks)](
@@ -203,21 +227,23 @@ def fast_causal_conv1d_fwd_sm90(
         n_chunks,
         T_CHUNK=t_chunk,
         BLOCK_C=block_c,
+        FUSE_STATE=fuse_state,
         num_warps=4,
     )
-    upd_block_c = 256
-    _update_conv_state_w4_sm90_kernel[(triton.cdiv(c, upd_block_c), n)](
-        raw,
-        conv_state,
-        offsets,
-        slots,
-        resumed,
-        raw.stride(0),
-        conv_state.stride(0),
-        conv_state.stride(1),
-        conv_state.stride(2),
-        c,
-        BLOCK_C=upd_block_c,
-        num_warps=4,
-    )
+    if not fuse_state:
+        upd_block_c = 256
+        _update_conv_state_w4_sm90_kernel[(triton.cdiv(c, upd_block_c), n)](
+            raw,
+            conv_state,
+            offsets,
+            slots,
+            resumed,
+            raw.stride(0),
+            conv_state.stride(0),
+            conv_state.stride(1),
+            conv_state.stride(2),
+            c,
+            BLOCK_C=upd_block_c,
+            num_warps=4,
+        )
     return True

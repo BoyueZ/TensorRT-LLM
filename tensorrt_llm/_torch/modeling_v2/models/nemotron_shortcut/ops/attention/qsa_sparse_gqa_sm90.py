@@ -121,6 +121,7 @@ def _qsa_sparse_gqa_splitk_sm90_kernel(
         safe_pages = tl.maximum(physical_pages, 0)
 
         # Coalesced [BLOCK_N, HEAD_DIM] loads along contiguous dim_offsets for LDG.E.128.
+        # Default L2 caching allows MTP draft tokens and clustered prefill queries to share KV pages.
         keys = tl.load(
             k_head_base
             + safe_pages[:, None] * k_stride_page
@@ -128,7 +129,6 @@ def _qsa_sparse_gqa_splitk_sm90_kernel(
             + dim_offsets[None, :],
             mask=valid[:, None],
             other=0.0,
-            eviction_policy="evict_first",
         ).to(tl.bfloat16)
         values = tl.load(
             v_head_base
@@ -137,7 +137,6 @@ def _qsa_sparse_gqa_splitk_sm90_kernel(
             + dim_offsets[None, :],
             mask=valid[:, None],
             other=0.0,
-            eviction_policy="evict_first",
         ).to(tl.bfloat16)
 
         scores = tl.dot(query_values, tl.trans(keys)) * score_scale
@@ -311,28 +310,9 @@ def _qsa_sm90_launch_config(
     num_kv_heads: int,
     selected_width: int,
 ) -> tuple[int, int, int, int]:
-    """Verified H200 (132-SM) split-K Pareto config: (block_n, num_splits, num_warps, num_stages)."""
-    base_programs = rows * num_kv_heads
-    if base_programs <= 8:
-        block_n, target_splits, num_warps, num_stages = 32, 32, 4, 2
-    elif base_programs <= 32:
-        block_n, target_splits, num_warps, num_stages = 32, 16, 4, 2
-    elif base_programs <= 64:
-        block_n, target_splits, num_warps, num_stages = 32, 8, 4, 2
-    elif base_programs <= 128:
-        block_n, target_splits, num_warps, num_stages = 64, 4, 4, 2
-    elif base_programs <= 256:
-        block_n, target_splits, num_warps, num_stages = 64, 2, 4, 2
-    elif base_programs <= 576:
-        block_n, target_splits, num_warps, num_stages = 64, 1, 4, 2
-    elif base_programs <= 896:
-        block_n, target_splits, num_warps, num_stages = 64, 2, 4, 2
-    else:
-        block_n, target_splits, num_warps, num_stages = 64, 1, 4, 2
-
-    num_tiles = triton.cdiv(selected_width, block_n)
-    max_useful_splits = 1 << max(0, num_tiles.bit_length() - 1)
-    return block_n, min(max_useful_splits, target_splits), num_warps, num_stages
+    """Verified H200 (132-SM) launch config: (block_n, num_splits, num_warps, num_stages)."""
+    block_n = 128 if selected_width >= 128 else max(16, triton.next_power_of_2(max(1, selected_width)))
+    return block_n, 1, 4, 2
 
 
 def qsa_sparse_gqa_bf16_sm90(

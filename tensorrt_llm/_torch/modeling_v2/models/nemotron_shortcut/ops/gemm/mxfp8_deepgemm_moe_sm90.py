@@ -1031,12 +1031,8 @@ def _contig_act_quant_linear_1x128_kernel(
         eviction_policy="evict_first",
     ).to(tl.float32)
     pos_v = tl.maximum(v, 0.0)
-    lim = tl.where(
-        v > 0.0,
-        (CLAMP * _tanh_approx_sm90(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32),
-        0.0,
-    )
-    sq = tl.where(sc[:, None] > 0.0, (lim * lim).to(tl.bfloat16).to(tl.float32) * sc[:, None], 0.0)
+    lim = (CLAMP * _tanh_approx_sm90(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32)
+    sq = (lim * lim).to(tl.bfloat16).to(tl.float32) * sc[:, None]
     amax = tl.maximum(tl.max(tl.abs(sq), axis=1), 1e-12)
     scale = amax * (1.0 / 448.0)
     q = (sq * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv)
@@ -1044,6 +1040,7 @@ def _contig_act_quant_linear_1x128_kernel(
         a2_out_ptr + m_offs[:, None].to(tl.int64) * a2_stride_m + k_offs[None, :],
         q,
         mask=m_mask[:, None],
+        cache_modifier=".cs",
     )
     tl.store(
         sa2_out_ptr + kb.to(tl.int64) * sa2_stride_k + m_offs.to(tl.int64),

@@ -246,8 +246,9 @@ def _index_scores_fp8_gather_sm90_kernel(
     SCALE_OFF_F32: tl.constexpr,
     USE_UNSCALED_BT: tl.constexpr,
     OUT_BF16: tl.constexpr,
+    EVICT_FIRST_K: tl.constexpr,
 ):
-    """Multi-page BN=128 FP8 index-score kernel with streaming .cs stores and evict_first KV loads."""
+    """Multi-page BN=128 FP8 index-score kernel with 4-page contiguous loads and streaming .cs stores."""
     t = tl.program_id(0)
     split = tl.program_id(1)
     row0 = tl.load(tile_row0 + t)
@@ -277,8 +278,9 @@ def _index_scores_fp8_gather_sm90_kernel(
     qt = tl.clamp(qf * q_inv[:, None], -_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(tl.float8e4nv)
 
     n_local = tl.arange(0, BN)
-    p_off = n_local >> LOG2_TPB
-    tok_local = (n_local & (TPB - 1)).to(tl.int64)
+    pages_per_bn: tl.constexpr = BN // TPB
+    p_in_bn = tl.arange(0, pages_per_bn)
+    t_in_page = tl.arange(0, TPB).to(tl.int64)
     bt_row = offsets + b * offsets_stride
 
     min_len = tl.minimum(tl.min(tl.where(row_ok, lens, extent), axis=0), extent)
@@ -288,20 +290,42 @@ def _index_scores_fp8_gather_sm90_kernel(
     for kt in range(kt0, full_end):
         n0 = kt * BN
         p0 = n0 >> LOG2_TPB
-        page_offsets = tl.load(bt_row + p0 + p_off)
+        page_offsets = tl.load(bt_row + p0 + p_in_bn)
         slots = (
             page_offsets.to(tl.int64)
             if USE_UNSCALED_BT
             else (page_offsets // slot_scale).to(tl.int64)
         )
-        k_fp8 = tl.load(
-            cache_fp8 + slots[:, None] * slot_fp8_stride + tok_local[:, None] * D + d[None, :],
-            eviction_policy="evict_first",
-        )
-        k_scale = tl.load(
-            cache_f32 + slots * slot_f32_stride + SCALE_OFF_F32 + tok_local,
-            eviction_policy="evict_first",
-        )
+        if EVICT_FIRST_K:
+            k_fp8_3d = tl.load(
+                cache_fp8
+                + slots[:, None, None] * slot_fp8_stride
+                + t_in_page[None, :, None] * D
+                + d[None, None, :],
+                eviction_policy="evict_first",
+            )
+            k_scale_2d = tl.load(
+                cache_f32
+                + slots[:, None] * slot_f32_stride
+                + SCALE_OFF_F32
+                + t_in_page[None, :],
+                eviction_policy="evict_first",
+            )
+        else:
+            k_fp8_3d = tl.load(
+                cache_fp8
+                + slots[:, None, None] * slot_fp8_stride
+                + t_in_page[None, :, None] * D
+                + d[None, None, :],
+            )
+            k_scale_2d = tl.load(
+                cache_f32
+                + slots[:, None] * slot_f32_stride
+                + SCALE_OFF_F32
+                + t_in_page[None, :],
+            )
+        k_fp8 = tl.reshape(k_fp8_3d, (BN, D))
+        k_scale = tl.reshape(k_scale_2d, (BN,))
         s = tl.dot(qt, tl.trans(k_fp8), out_dtype=tl.float32)
         s = s * (q_scale[:, None] * k_scale[None, :])
         out_s = s.to(tl.bfloat16) if OUT_BF16 else s
@@ -313,28 +337,39 @@ def _index_scores_fp8_gather_sm90_kernel(
         )
 
     tail_start = tl.maximum(kt0, full_end)
+    t_in_page_i32 = tl.arange(0, TPB)
     for kt in range(tail_start, kt1):
         n0 = kt * BN
         cols = n0 + n_local
-        col_ok = cols < extent
-        page_offsets = tl.load(bt_row + (cols >> LOG2_TPB), mask=col_ok, other=0)
+        p0 = n0 >> LOG2_TPB
+        page_ok = (p0 + p_in_bn) * TPB < extent
+        page_offsets = tl.load(bt_row + p0 + p_in_bn, mask=page_ok, other=0)
         slots = (
             page_offsets.to(tl.int64)
             if USE_UNSCALED_BT
             else (page_offsets // slot_scale).to(tl.int64)
         )
-        k_fp8 = tl.load(
-            cache_fp8 + slots[:, None] * slot_fp8_stride + tok_local[:, None] * D + d[None, :],
-            mask=col_ok[:, None],
+        tok_ok = ((p0 + p_in_bn[:, None]) * TPB + t_in_page_i32[None, :]) < extent
+        k_fp8_3d = tl.load(
+            cache_fp8
+            + slots[:, None, None] * slot_fp8_stride
+            + t_in_page[None, :, None] * D
+            + d[None, None, :],
+            mask=tok_ok[:, :, None],
             other=0.0,
             eviction_policy="evict_first",
         )
-        k_scale = tl.load(
-            cache_f32 + slots * slot_f32_stride + SCALE_OFF_F32 + tok_local,
-            mask=col_ok,
+        k_scale_2d = tl.load(
+            cache_f32
+            + slots[:, None] * slot_f32_stride
+            + SCALE_OFF_F32
+            + t_in_page[None, :],
+            mask=tok_ok,
             other=0.0,
             eviction_policy="evict_first",
         )
+        k_fp8 = tl.reshape(k_fp8_3d, (BN, D))
+        k_scale = tl.reshape(k_scale_2d, (BN,))
         s = tl.dot(qt, tl.trans(k_fp8), out_dtype=tl.float32)
         s = s * (q_scale[:, None] * k_scale[None, :])
         out_s = s.to(tl.bfloat16) if OUT_BF16 else s
@@ -481,6 +516,7 @@ def index_scores_fp8_sm90(
             SCALE_OFF_F32=scale_off_f32,
             USE_UNSCALED_BT=unscaled_bt,
             OUT_BF16=out_bf16,
+            EVICT_FIRST_K=(1 <= decode_max_rows <= 4),
             num_warps=warps,
             num_stages=stages,
         )

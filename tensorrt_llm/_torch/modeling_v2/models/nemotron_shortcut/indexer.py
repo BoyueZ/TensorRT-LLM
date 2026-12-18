@@ -967,13 +967,21 @@ class IndexState:
                     dtype=torch.int32,
                 )
             ).to(device, non_blocking=True)
-            if use_bf16:
-                target_mult = 26 if width >= 65536 else 8
+            if use_bf16 and width >= 65536:
+                max_sp = 64 if width < 500000 else 108
+                splits = max(
+                    1,
+                    min(
+                        max(32, triton.cdiv(26 * self.num_sms, len(group))),
+                        max_sp,
+                        triton.cdiv(width, 128),
+                    ),
+                )
             else:
-                target_mult = 26 if width >= 65536 else 2
-            splits = max(
-                1, min(triton.cdiv(target_mult * self.num_sms, len(group)), triton.cdiv(width, _SCORE_COLS))
-            )
+                target_mult = 8 if use_bf16 else (26 if width >= 65536 else 2)
+                splits = max(
+                    1, min(triton.cdiv(target_mult * self.num_sms, len(group)), triton.cdiv(width, _SCORE_COLS))
+                )
             attn_starts = attn_sizes = None
             attn_splits = 1
             if use_union:

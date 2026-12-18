@@ -229,6 +229,51 @@ def gated_rmsnorm_fp8_sm90(
     return aq, sa
 
 
+@triton.jit
+def _gated_rmsnorm_tiled(
+    x,
+    z,
+    weight,
+    out,
+    M,
+    x_stride,
+    z_stride,
+    HEADS: tl.constexpr,
+    DV: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Tiled BLOCK_R x 1-head BF16 gated RMSNorm with streaming loads/stores and reused weights."""
+    r0 = tl.program_id(0).to(tl.int64) * BLOCK_R
+    head = tl.program_id(1)
+    rows = r0 + tl.arange(0, BLOCK_R)
+    r_mask = rows < M
+    col = tl.arange(0, DV)
+    channel = head * DV + col
+    scale = tl.load(weight + channel).to(tl.float32)
+    value = tl.load(
+        x + rows[:, None] * x_stride + channel[None, :],
+        mask=r_mask[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    gate = tl.load(
+        z + rows[:, None] * z_stride + channel[None, :],
+        mask=r_mask[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    gated = value * tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
+    squares = tl.sum(gated * gated, axis=1, keep_dims=True)
+    normalized = gated * libdevice.rsqrt(squares * (1.0 / DV) + EPS)
+    tl.store(
+        out + (rows[:, None] * HEADS + head) * DV + col[None, :],
+        (normalized * scale[None, :]).to(tl.bfloat16),
+        mask=r_mask[:, None],
+        cache_modifier=".cs",
+    )
+
+
 def gated_rmsnorm(
     x: torch.Tensor,
     z: torch.Tensor,
@@ -241,7 +286,24 @@ def gated_rmsnorm(
     rows, heads, dv = x.shape
     if out is None:
         out = torch.empty((rows, heads * dv), dtype=x.dtype, device=x.device)
-    if rows:
+    if rows >= 64:
+        br = 16
+        _gated_rmsnorm_tiled[(triton.cdiv(rows, br), heads)](
+            x,
+            z,
+            weight,
+            out,
+            rows,
+            x.stride(0),
+            z.stride(0),
+            HEADS=heads,
+            DV=dv,
+            EPS=float(eps),
+            BLOCK_R=br,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    elif rows:
         _gated_rmsnorm[(rows, heads)](
             x,
             z,
