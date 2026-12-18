@@ -1102,6 +1102,7 @@ def _dep_lamport_rs_rmsnorm_kernel(
     WORLD: tl.constexpr,
     WIRE_BF16: tl.constexpr,
     WRITE_FP8: tl.constexpr,
+    SRC_BF16: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -1114,6 +1115,7 @@ def _dep_lamport_rs_rmsnorm_kernel(
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
     share64 = share.to(tl.int64)
+    share_half64 = share64 // 2
     rank_stride = (slot_words // WORLD).to(tl.int64)
     own_off = rank.to(tl.int64) * rank_stride
 
@@ -1133,22 +1135,29 @@ def _dep_lamport_rs_rmsnorm_kernel(
             q = (rank + step) % WORLD
             peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
             if WIRE_BF16:
-                row_base = q.to(tl.int64) * share64 + r64 * L
-                v0 = (
-                    tl.load(src_f32 + row_base + ev, mask=ev_ok, other=0)
-                    .to(tl.float32, bitcast=True)
-                    .to(tl.bfloat16)
-                    .to(tl.uint16, bitcast=True)
-                    .to(tl.int32)
-                )
-                v1 = (
-                    tl.load(src_f32 + row_base + od, mask=od_ok, other=0)
-                    .to(tl.float32, bitcast=True)
-                    .to(tl.bfloat16)
-                    .to(tl.uint16, bitcast=True)
-                    .to(tl.int32)
-                )
-                pk = v0 | (v1 << 16)
+                if SRC_BF16:
+                    pk = tl.load(
+                        src_f32 + q.to(tl.int64) * share_half64 + r64 * L_HALF + hcols,
+                        mask=h_ok,
+                        other=0,
+                    )
+                else:
+                    row_base = q.to(tl.int64) * share64 + r64 * L
+                    v0 = (
+                        tl.load(src_f32 + row_base + ev, mask=ev_ok, other=0)
+                        .to(tl.float32, bitcast=True)
+                        .to(tl.bfloat16)
+                        .to(tl.uint16, bitcast=True)
+                        .to(tl.int32)
+                    )
+                    v1 = (
+                        tl.load(src_f32 + row_base + od, mask=od_ok, other=0)
+                        .to(tl.float32, bitcast=True)
+                        .to(tl.bfloat16)
+                        .to(tl.uint16, bitcast=True)
+                        .to(tl.int32)
+                    )
+                    pk = v0 | (v1 << 16)
                 vp = tl.where(pk == _SENTINEL_C, _FALLBACK_BF16_C, pk)
                 dst_off = r64 * L_HALF + hcols
                 tl.store(peer + slot_off + own_off + dst_off, vp, mask=h_ok)
@@ -1170,12 +1179,21 @@ def _dep_lamport_rs_rmsnorm_kernel(
             acc1 = tl.zeros([H_PAD], dtype=tl.float32)
             for q in tl.static_range(WORLD):
                 if q == rank:
-                    acc0 += tl.load(src_f32 + row_base + ev, mask=ev_ok, other=0).to(
-                        tl.float32, bitcast=True
-                    )
-                    acc1 += tl.load(src_f32 + row_base + od, mask=od_ok, other=0).to(
-                        tl.float32, bitcast=True
-                    )
+                    if SRC_BF16:
+                        pk_own = tl.load(
+                            src_f32 + rank.to(tl.int64) * share_half64 + w_off,
+                            mask=h_ok,
+                            other=0,
+                        )
+                        acc0 += (pk_own & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+                        acc1 += ((pk_own >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+                    else:
+                        acc0 += tl.load(src_f32 + row_base + ev, mask=ev_ok, other=0).to(
+                            tl.float32, bitcast=True
+                        )
+                        acc1 += tl.load(src_f32 + row_base + od, mask=od_ok, other=0).to(
+                            tl.float32, bitcast=True
+                        )
                 else:
                     q_ptr = local + slot_off + q * rank_stride + w_off
                     pk = tl.load(q_ptr, mask=h_ok, other=0, volatile=True)
@@ -1294,6 +1312,7 @@ def _dep_lamport_rs_rmsnorm_ragged_kernel(
     WORLD: tl.constexpr,
     WIRE_BF16: tl.constexpr,
     WRITE_FP8: tl.constexpr,
+    SRC_BF16: tl.constexpr = False,
 ):
     """Ragged DEP ReduceScatter + fused fc2_norm RMSNorm sharing the 4-slot RS ring.
 
@@ -1354,19 +1373,24 @@ def _dep_lamport_rs_rmsnorm_ragged_kernel(
                         )
                     )
                     peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
-                    row_base = (o_q.to(tl.int64) + r) * L
                     if WIRE_BF16:
-                        v0 = tl.load(src_f32 + row_base + ev, mask=ev_ok, other=0).to(
-                            tl.float32, bitcast=True
-                        ).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
-                        v1 = tl.load(src_f32 + row_base + od, mask=od_ok, other=0).to(
-                            tl.float32, bitcast=True
-                        ).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
-                        pk = v0 | (v1 << 16)
+                        if SRC_BF16:
+                            row_base_h = (o_q.to(tl.int64) + r) * L_HALF
+                            pk = tl.load(src_f32 + row_base_h + hcols, mask=h_ok, other=0)
+                        else:
+                            row_base = (o_q.to(tl.int64) + r) * L
+                            v0 = tl.load(src_f32 + row_base + ev, mask=ev_ok, other=0).to(
+                                tl.float32, bitcast=True
+                            ).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
+                            v1 = tl.load(src_f32 + row_base + od, mask=od_ok, other=0).to(
+                                tl.float32, bitcast=True
+                            ).to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.int32)
+                            pk = v0 | (v1 << 16)
                         vp = tl.where(pk == _SENTINEL_C, _FALLBACK_BF16_C, pk)
                         dst_off = r.to(tl.int64) * L_HALF + hcols
                         tl.store(peer + slot_off + own_off + dst_off, vp, mask=h_ok)
                     else:
+                        row_base = (o_q.to(tl.int64) + r) * L
                         v = tl.load(src_f32 + row_base + cols, mask=col_ok, other=0)
                         vp = tl.where(v == _SENTINEL_C, _FALLBACK_C, v)
                         dst_off = r.to(tl.int64) * L + cols
@@ -1385,12 +1409,18 @@ def _dep_lamport_rs_rmsnorm_ragged_kernel(
                 acc1 = tl.zeros([H_PAD], dtype=tl.float32)
                 for q in tl.static_range(WORLD):
                     if q == rank:
-                        acc0 += tl.load(src_f32 + row_base + ev, mask=ev_ok, other=0).to(
-                            tl.float32, bitcast=True
-                        )
-                        acc1 += tl.load(src_f32 + row_base + od, mask=od_ok, other=0).to(
-                            tl.float32, bitcast=True
-                        )
+                        if SRC_BF16:
+                            row_base_h = (my_o64 + r) * L_HALF
+                            pk_own = tl.load(src_f32 + row_base_h + hcols, mask=h_ok, other=0)
+                            acc0 += (pk_own & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+                            acc1 += ((pk_own >> 16) & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+                        else:
+                            acc0 += tl.load(src_f32 + row_base + ev, mask=ev_ok, other=0).to(
+                                tl.float32, bitcast=True
+                            )
+                            acc1 += tl.load(src_f32 + row_base + od, mask=od_ok, other=0).to(
+                                tl.float32, bitcast=True
+                            )
                     else:
                         q_ptr = local + slot_off + q * rank_stride + w_off
                         pk = tl.load(q_ptr, mask=h_ok, other=0, volatile=True)
@@ -1503,6 +1533,9 @@ def dep_lamport_reducescatter_rmsnorm_ragged_sm90(
     my_off = offs_pad[lam.rank]
     L = lam.latent
     use_wire_bf16 = bool(wire_bf16 and (L % 2 == 0))
+    use_src_bf16 = bool(use_wire_bf16 and mixed.dtype == torch.bfloat16)
+    if not use_src_bf16 and mixed.dtype != torch.float32:
+        mixed = mixed.float()
     use_fp8 = bool(return_fp8 and (L % 128 == 0))
     dev = mixed.device
     m_pad = ((max(1, my_rows) + 3) // 4) * 4
@@ -1541,6 +1574,7 @@ def dep_lamport_reducescatter_rmsnorm_ragged_sm90(
         WORLD=w,
         WIRE_BF16=use_wire_bf16,
         WRITE_FP8=use_fp8,
+        SRC_BF16=use_src_bf16,
         num_warps=8,
     )
     if use_fp8:
@@ -1562,6 +1596,9 @@ def dep_lamport_reducescatter_rmsnorm_sm90(
     L = lam.latent
     dev = mixed.device
     use_wire_bf16 = bool(wire_bf16 and (L % 2 == 0))
+    use_src_bf16 = bool(use_wire_bf16 and mixed.dtype == torch.bfloat16)
+    if not use_src_bf16 and mixed.dtype != torch.float32:
+        mixed = mixed.float()
     use_fp8 = bool(return_fp8 and rows > 0 and (L % 128 == 0))
     m_pad = ((max(1, rows) + 3) // 4) * 4
     if use_fp8:
@@ -1596,6 +1633,7 @@ def dep_lamport_reducescatter_rmsnorm_sm90(
         WORLD=lam.world,
         WIRE_BF16=use_wire_bf16,
         WRITE_FP8=use_fp8,
+        SRC_BF16=use_src_bf16,
         num_warps=8,
     )
     return (aq, sa) if use_fp8 else dst

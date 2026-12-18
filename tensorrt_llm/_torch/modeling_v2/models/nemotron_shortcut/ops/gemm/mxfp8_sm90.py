@@ -619,6 +619,7 @@ def _dg_dense_fp8_nt(deep_gemm, aq, sa, w, sw, out, M: int, N: int) -> None:
             or (N % 192 == 0 and N < 4096 and 1792 <= M <= 3584)
             or (N % 160 == 0 and 4096 < N < 8192 and 1792 <= M <= 2560)
             or (N % 160 == 0 and N < 2048 and M >= 7168)
+            or (N >= 16384)
         )
     )
     pdl_set = _USE_DG_DENSE_OPT and M <= 4096 and hasattr(deep_gemm, "set_pdl")

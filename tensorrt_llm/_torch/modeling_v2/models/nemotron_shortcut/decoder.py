@@ -642,6 +642,7 @@ class ShortcutDecoder(DecoderModel):
             mix_out: torch.Tensor | None,
             mix_aq: torch.Tensor | None = None,
             mix_sa: torch.Tensor | None = None,
+            routed_out: torch.Tensor | None = None,
         ) -> None:
             p = self._layers[li]
             is_attn = p["kind"] == _ATTN_MOE
@@ -653,10 +654,11 @@ class ShortcutDecoder(DecoderModel):
                     self._fork_evs[li].record(main_s)
                     moe_s.wait_event(self._fork_evs[li])
                     with torch.cuda.stream(moe_s):
-                        self._bcg_ag_state[li] = self._moe_routed_dep_nccl_ag(
+                        ag_state = self._moe_routed_dep_nccl_ag(
                             p, routed_in, sizes=None, routed_fp8=r_fp8
                         )
                 else:
+                    ag_state = None
                     self._bcg_ag_state[li] = (routed_in, r_fp8)
                 if mix_aq is not None and mix_sa is not None:
                     if is_attn:
@@ -669,21 +671,32 @@ class ShortcutDecoder(DecoderModel):
                 else:
                     assert mix_out is not None
                     _run_bcg_gdp_inner(li, mix_in, mix_out)
+                if self._moe_stream is not None:
+                    if routed_out is not None:
+                        moe_s = self._moe_stream
+                        with torch.cuda.stream(moe_s):
+                            routed = self._moe_routed_dep_nccl_tail(p, ag_state, sizes=None)
+                            routed_out.copy_(routed)
+                            self._join_evs[li].record(moe_s)
+                    else:
+                        self._bcg_ag_state[li] = ag_state
 
         @eager_on_graph
         def _bcg_moe_dep_tail_join(li: int, routed_out: torch.Tensor) -> None:
             p = self._layers[li]
-            state = self._bcg_ag_state.pop(li)
+            state = self._bcg_ag_state.pop(li, None)
             with bcg_eager_moe_scope():
                 if self._moe_stream is not None:
                     main_s = torch.cuda.current_stream(routed_out.device)
-                    moe_s = self._moe_stream
-                    with torch.cuda.stream(moe_s):
-                        routed = self._moe_routed_dep_nccl_tail(p, state, sizes=None)
-                        routed_out.copy_(routed)
-                        self._join_evs[li].record(moe_s)
+                    if state is not None:
+                        moe_s = self._moe_stream
+                        with torch.cuda.stream(moe_s):
+                            routed = self._moe_routed_dep_nccl_tail(p, state, sizes=None)
+                            routed_out.copy_(routed)
+                            self._join_evs[li].record(moe_s)
                     main_s.wait_event(self._join_evs[li])
                 else:
+                    assert state is not None
                     routed_in, r_fp8 = state
                     routed = self._moe_routed_dep_nccl(
                         p, routed_in, sizes=None, routed_fp8=r_fp8
@@ -1294,16 +1307,34 @@ class ShortcutDecoder(DecoderModel):
                     latent, ids, weights, sizes, self._dep_lam, overlapped=overlapped
                 )
             with eplb_call(p.get("placement"), ids) as (slot_ids, _):
-                mixed = p["expert_op"](
-                    None,
-                    slot_ids,
-                    weights,
-                    p["experts_up"],
-                    p["experts_down"],
-                    self.moe_ep_rank,
-                    self.clamp,
-                    x_fp8=x_fp8,
+                use_bf16_wire_out = (
+                    not self.batch_invariant
+                    and (self.latent % 2 == 0)
+                    and bool(getattr(p["expert_op"], "_accepts_out_dtype", False))
                 )
+                if use_bf16_wire_out:
+                    mixed = p["expert_op"](
+                        None,
+                        slot_ids,
+                        weights,
+                        p["experts_up"],
+                        p["experts_down"],
+                        self.moe_ep_rank,
+                        self.clamp,
+                        x_fp8=x_fp8,
+                        out_dtype=torch.bfloat16,
+                    )
+                else:
+                    mixed = p["expert_op"](
+                        None,
+                        slot_ids,
+                        weights,
+                        p["experts_up"],
+                        p["experts_down"],
+                        self.moe_ep_rank,
+                        self.clamp,
+                        x_fp8=x_fp8,
+                    )
         else:
             if sizes is None:
                 latent, ids, weights = dep_lamport_allgather_sm90(
@@ -2015,7 +2046,7 @@ class _DecoderTarget:
                         r_xq, r_sx = routed_fp8 if routed_fp8 is not None else (None, None)
                         m_aq, m_sa = mix_fp8 if mix_fp8 is not None else (None, None)
                         core._bcg_mixer_moe_dep_fork(
-                            li, mix_in, iq_ik, routed_in, r_xq, r_sx, mix_buf, m_aq, m_sa
+                            li, mix_in, iq_ik, routed_in, r_xq, r_sx, mix_buf, m_aq, m_sa, bcg_routed_buf
                         )
                         u = (
                             core.mm_fp8(mix_fp8, mix_out_w)
@@ -2208,6 +2239,12 @@ class _DecoderTarget:
                         )
                     else:
                         u = tp_reduce(_run_gdp_out(p, x, x_fp8, i))
+                    if ag_state is not None:
+                        with torch.cuda.stream(moe_stream):
+                            routed = core._moe_routed_dep_nccl_tail(
+                                p, ag_state, sizes=prepared.dp_sizes
+                            )
+                            join_evs[li].record(moe_stream)
                     streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                         streams,
                         (u, p["mix_write"], p["mix_retain"]),
@@ -2218,12 +2255,6 @@ class _DecoderTarget:
                     shared = core._mlp(
                         shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
                     )
-                    if ag_state is not None:
-                        with torch.cuda.stream(moe_stream):
-                            routed = core._moe_routed_dep_nccl_tail(
-                                p, ag_state, sizes=prepared.dp_sizes
-                            )
-                            join_evs[li].record(moe_stream)
                     main_stream.wait_event(join_evs[li])
                     if not torch.cuda.is_current_stream_capturing():
                         routed.record_stream(main_stream)

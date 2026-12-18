@@ -293,7 +293,9 @@ def _decode_update_strided_kernel(
     v_row = tile * BLOCK_V + tl.arange(0, BLOCK_V)
     address = POOL + slot * SLOT_STRIDE + head * HEAD_STRIDE + v_row[:, None] * DK + k_col[None, :]
     live = (slot >= 0) & (v_row < DV)
-    state = tl.load(address, mask=live[:, None], other=0.0).to(tl.float32)
+    state = tl.load(
+        address, mask=live[:, None], other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
     if TOKENS > 1:
         row = tl.load(ROWS + seq).to(tl.int64)
         scratch = INTERMEDIATE + row * INTER_ROW_STRIDE + head * DV * DK
@@ -313,7 +315,12 @@ def _decode_update_strided_kernel(
             delta = (value - tl.sum(state * key[None, :], axis=1)) * beta
             state += delta[:, None] * key[None, :]
         if TOKENS > 1:
-            tl.store(scratch + t * INTER_TOKEN_STRIDE, state, mask=live[:, None])
+            tl.store(
+                scratch + t * INTER_TOKEN_STRIDE,
+                state,
+                mask=live[:, None],
+                eviction_policy="evict_first",
+            )
         else:
             tl.store(address, state, mask=live[:, None])
         query = tl.load(Q + tok_idx * Q_ROW_STRIDE + head * DK + k_col).to(tl.float32)
@@ -401,6 +408,7 @@ def _decode_update_strided_inline_db_kernel(
     DK: tl.constexpr,
     DV: tl.constexpr,
     BLOCK_V: tl.constexpr,
+    EVICT_FIRST: tl.constexpr = True,
 ):
     seq, head, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     slot = tl.load(SLOTS + seq).to(tl.int64)
@@ -408,7 +416,12 @@ def _decode_update_strided_inline_db_kernel(
     v_row = tile * BLOCK_V + tl.arange(0, BLOCK_V)
     address = POOL + slot * SLOT_STRIDE + head * HEAD_STRIDE + v_row[:, None] * DK + k_col[None, :]
     live = (slot >= 0) & (v_row < DV)
-    state = tl.load(address, mask=live[:, None], other=0.0).to(tl.float32)
+    if EVICT_FIRST:
+        state = tl.load(
+            address, mask=live[:, None], other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
+    else:
+        state = tl.load(address, mask=live[:, None], other=0.0).to(tl.float32)
     neg_exp_a = -libdevice.exp(tl.load(A_LOG + head).to(tl.float32))
     dt_b = tl.load(DT_BIAS + head).to(tl.float32)
     if TOKENS > 1:
@@ -434,7 +447,15 @@ def _decode_update_strided_inline_db_kernel(
             delta = (value - tl.sum(state * key[None, :], axis=1)) * beta
             state += delta[:, None] * key[None, :]
         if TOKENS > 1:
-            tl.store(scratch + t * INTER_TOKEN_STRIDE, state, mask=live[:, None])
+            if EVICT_FIRST:
+                tl.store(
+                    scratch + t * INTER_TOKEN_STRIDE,
+                    state,
+                    mask=live[:, None],
+                    eviction_policy="evict_first",
+                )
+            else:
+                tl.store(scratch + t * INTER_TOKEN_STRIDE, state, mask=live[:, None])
         else:
             tl.store(address, state, mask=live[:, None])
         query = tl.load(Q + tok_idx * Q_ROW_STRIDE + head * DK + k_col).to(tl.float32)
@@ -463,7 +484,21 @@ def gdp_decode_strided_inline_db_sm90(
     decodes = slots.numel()
     _, m, h, dk = k.shape
     dv = v.shape[-1]
-    block_v = 32 if (decodes * h >= 256 and dv >= 32) else (16 if decodes * h >= 64 else 8)
+    evict_first = True
+    nw = 4
+    if tokens_per_decode >= 4 and dv >= 16:
+        if decodes * h >= 512:
+            block_v, nw, evict_first = 16, 2, True
+        elif decodes * h >= 256 and dv >= 32:
+            block_v, nw, evict_first = 32, 4, False
+        else:
+            block_v, nw, evict_first = 8, 2, False
+    elif decodes * h >= 256 and dv >= 32:
+        block_v = 32
+    elif decodes * h >= 64:
+        block_v, nw, evict_first = (8, 2, False) if decodes * h <= 160 else (16, 4, True)
+    else:
+        block_v = 8
     _decode_update_strided_inline_db_kernel[(decodes, h, triton.cdiv(dv, block_v))](
         q,
         k,
@@ -493,7 +528,8 @@ def gdp_decode_strided_inline_db_sm90(
         DK=dk,
         DV=dv,
         BLOCK_V=block_v,
-        num_warps=4,
+        EVICT_FIRST=evict_first,
+        num_warps=nw,
     )
 
 
@@ -554,6 +590,61 @@ def _monotonic_chunk_cumsum_sm90_kernel(
         val = tl.load(g_in_ptr + row, mask=h_mask, other=0.0).to(tl.float32)
         acc = acc + tl.minimum(val, 0.0)
         tl.store(g_out_ptr + row, acc, mask=h_mask)
+
+
+@triton.jit
+def _pack_gdp_kv_v2_sm90_kernel(
+    k_in_ptr,
+    v_in_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    T,
+    k_stride_t,
+    v_stride_t,
+    H: tl.constexpr,
+    M: tl.constexpr,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    BH: tl.constexpr,
+):
+    """Coalesced head-strip pack of K (with L2-norm) and V into [1, T*M, H, D] with streaming loads."""
+    tm = tl.program_id(0).to(tl.int64)
+    hb = tl.program_id(1)
+    t = tm // M
+    j = tm % M
+    h_offs = hb * BH + tl.arange(0, BH)
+    h_mask = h_offs < H
+    k_offs = tl.arange(0, DK)
+    v_offs = tl.arange(0, DV)
+
+    k_in_base = k_in_ptr + t * k_stride_t + j * (H * DK)
+    k_val = tl.load(
+        k_in_base + h_offs[:, None].to(tl.int64) * DK + k_offs[None, :],
+        mask=h_mask[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    k_norm = (k_val * tl.rsqrt(tl.sum(k_val * k_val, axis=1, keep_dims=True) + 1e-6)).to(tl.bfloat16)
+    k_out_base = k_out_ptr + tm * (H * DK)
+    tl.store(
+        k_out_base + h_offs[:, None].to(tl.int64) * DK + k_offs[None, :],
+        k_norm,
+        mask=h_mask[:, None],
+    )
+
+    v_in_base = v_in_ptr + t * v_stride_t + j * (H * DV)
+    v_val = tl.load(
+        v_in_base + h_offs[:, None].to(tl.int64) * DV + v_offs[None, :],
+        mask=h_mask[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    )
+    v_out_base = v_out_ptr + tm * (H * DV)
+    tl.store(
+        v_out_base + h_offs[:, None].to(tl.int64) * DV + v_offs[None, :],
+        v_val,
+        mask=h_mask[:, None],
+    )
 
 
 @triton.jit
@@ -1118,22 +1209,40 @@ def chunked_gdp_prefill_sm90(
     v_pack = torch.empty((1, VT, H, DV), dtype=torch.bfloat16, device=dev)
     b_pack = torch.empty((1, VT, H), dtype=torch.float32, device=dev)
 
-    kv_bt = 8 if T >= 256 else 4
-    _pack_gdp_kv_sm90_kernel[(triton.cdiv(T, kv_bt), M, H)](
-        k,
-        v,
-        k_pack,
-        v_pack,
-        T,
-        k.stride(0),
-        v.stride(0),
-        H=H,
-        M=M,
-        DK=DK,
-        DV=DV,
-        BLOCK_T=kv_bt,
-        num_warps=2,
-    )
+    if T >= 256 and H >= 8:
+        kv_bh = 8
+        _pack_gdp_kv_v2_sm90_kernel[(VT, triton.cdiv(H, kv_bh))](
+            k,
+            v,
+            k_pack,
+            v_pack,
+            T,
+            k.stride(0),
+            v.stride(0),
+            H=H,
+            M=M,
+            DK=DK,
+            DV=DV,
+            BH=kv_bh,
+            num_warps=4,
+        )
+    else:
+        kv_bt = 8 if T >= 256 else 4
+        _pack_gdp_kv_sm90_kernel[(triton.cdiv(T, kv_bt), M, H)](
+            k,
+            v,
+            k_pack,
+            v_pack,
+            T,
+            k.stride(0),
+            v.stride(0),
+            H=H,
+            M=M,
+            DK=DK,
+            DV=DV,
+            BLOCK_T=kv_bt,
+            num_warps=2,
+        )
 
     cu = virt_bounds if virt_bounds is not None else (long_bounds * M)
     if chunk_indices is None:

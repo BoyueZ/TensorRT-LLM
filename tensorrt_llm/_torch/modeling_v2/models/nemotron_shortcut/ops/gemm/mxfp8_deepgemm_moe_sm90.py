@@ -560,11 +560,7 @@ def _masked_act_quant_balanced_kernel(
             other=0.0,
         ).to(tl.float32)
         pos_v = tl.maximum(v, 0.0)
-        lim = tl.where(
-            v > 0.0,
-            (CLAMP * _tanh_approx_sm90(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32),
-            0.0,
-        )
+        lim = (CLAMP * _tanh_approx_sm90(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32)
         sq = (lim * lim).to(tl.bfloat16).to(tl.float32) * sc[:, None]
         amax = tl.maximum(tl.max(tl.abs(sq), axis=1), 1e-12)
         scale = amax * (1.0 / 448.0)
@@ -714,8 +710,11 @@ def deepgemm_moe_masked_sm90(
     ep_start = ep_rank * E_loc
 
     exp_m = min(64, max(1, (n_pairs + E_tot - 1) // E_tot))
-    if 256 <= T <= 512 and E_loc <= 64:
-        exp_m = min(32, max(exp_m, 16))
+    if E_loc <= 64:
+        if T >= 640:
+            exp_m = 96
+        elif 256 <= T <= 512:
+            exp_m = min(32, max(exp_m, 16))
     # Top-k experts per token are distinct, so no local expert can ever receive more than T tokens.
     # Sizing max_m = align64(T) up to 1024 (E_loc<=64) / 512 (E_loc>64) guarantees zero overflow.
     max_t_cap = 1024 if E_loc <= 64 else 512
@@ -763,8 +762,8 @@ def deepgemm_moe_masked_sm90(
             )
         e_pad = triton.next_power_of_2(max(E_loc, 16))
         if _USE_MASKED_BALANCED:
-            nw_sc = 32
-            bm_sc = 4 if T <= 48 else 8
+            nw_sc = 128 if T >= 256 else 32
+            bm_sc = 16 if T >= 256 else (4 if T <= 48 else 8)
             _masked_scatter_balanced_kernel[(nw_sc, latent // 128)](
                 xq,
                 sx,
@@ -806,8 +805,12 @@ def deepgemm_moe_masked_sm90(
         sa1 = sa1_cm.transpose(1, 2)
         _dg_grouped_masked(deep_gemm, (a1, sa1), (up_w_128, up_s_128), h1, masked_m, exp_m)
         if _USE_MASKED_BALANCED:
-            nw_aq = 16 if T <= 96 else 32
-            bm_aq = 4 if T <= 96 else 8
+            if T >= 256:
+                nw_aq, bm_aq, aq_warps = 256, 8, 2
+            else:
+                nw_aq = 16 if T <= 96 else 32
+                bm_aq = 4 if T <= 96 else 8
+                aq_warps = 4
             _masked_act_quant_balanced_kernel[(nw_aq, inter // 128)](
                 h1,
                 masked_m,
@@ -827,7 +830,7 @@ def deepgemm_moe_masked_sm90(
                 INV_CLAMP=float(1.0 / clamp),
                 BM=bm_aq,
                 NUM_WORKERS=nw_aq,
-                num_warps=4,
+                num_warps=aq_warps,
             )
         else:
             _masked_act_quant_expert_tile_kernel[(E_loc, m_tiles, inter // 128)](
@@ -852,7 +855,8 @@ def deepgemm_moe_masked_sm90(
         _dg_grouped_masked(deep_gemm, (a2, sa2), (dn_w_128, dn_s_128), y2, masked_m, exp_m)
         out_bf16 = out_dtype == torch.bfloat16
         out = torch.empty((T, latent), dtype=torch.bfloat16 if out_bf16 else torch.float32, device=dev)
-        _masked_gather_sum_reset_kernel[(T, triton.cdiv(latent, 256))](
+        bn_g = 1024 if (latent % 1024 == 0) else (512 if (latent % 512 == 0) else 256)
+        _masked_gather_sum_reset_kernel[(T, triton.cdiv(latent, bn_g))](
             y2,
             pair_e,
             pair_slot,
@@ -865,7 +869,7 @@ def deepgemm_moe_masked_sm90(
             y2.stride(1),
             out.stride(0),
             TOPK=topk,
-            BLOCK_N=256,
+            BLOCK_N=bn_g,
             E_PAD=triton.next_power_of_2(max(E_loc, 16)),
             OUT_BF16=out_bf16,
             num_warps=4,
@@ -1024,6 +1028,7 @@ def _contig_act_quant_linear_1x128_kernel(
         h_ptr + m_offs[:, None].to(tl.int64) * h_stride_m + k_offs[None, :],
         mask=m_mask[:, None],
         other=0.0,
+        eviction_policy="evict_first",
     ).to(tl.float32)
     pos_v = tl.maximum(v, 0.0)
     lim = tl.where(
@@ -1231,7 +1236,7 @@ def _deepgemm_moe_contiguous_chunk(
     # 2. Linear coalesced clamped-ReLU^2 * score + 1x128 quant (skips m_ind < 0 blocks & negative tanh)
     a2 = torch.empty((M_alloc, inter), dtype=torch.float8_e4m3fn, device=dev)
     sa2_cm = torch.empty((inter // 128, M_alloc), dtype=torch.float32, device=dev)
-    bm = 16
+    bm = 32
     _contig_act_quant_linear_1x128_kernel[(triton.cdiv(M_alloc, bm), inter // 128)](
         h1, slot_score, m_ind, a2, sa2_cm, M_alloc,
         h1.stride(0), a2.stride(0), sa2_cm.stride(0),
