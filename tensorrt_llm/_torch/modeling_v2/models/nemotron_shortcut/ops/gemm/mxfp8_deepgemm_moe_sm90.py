@@ -805,33 +805,47 @@ def deepgemm_moe_masked_sm90(
         sa1 = sa1_cm.transpose(1, 2)
         _dg_grouped_masked(deep_gemm, (a1, sa1), (up_w_128, up_s_128), h1, masked_m, exp_m)
         if _USE_MASKED_BALANCED:
-            if T >= 256:
-                nw_aq, bm_aq, aq_warps = 256, 8, 2
-            else:
-                nw_aq = 16 if T <= 96 else 32
-                bm_aq = 4 if T <= 96 else 8
-                aq_warps = 4
-            _masked_act_quant_balanced_kernel[(nw_aq, inter // 128)](
+            from ..cute_sm90 import masked_act_quant_cute_sm90
+
+            if not masked_act_quant_cute_sm90(
                 h1,
                 masked_m,
                 slot_score,
                 a2,
                 sa2_cm,
-                max_m,
-                h1.stride(0),
-                h1.stride(1),
-                a2.stride(0),
-                a2.stride(1),
-                sa2_cm.stride(0),
-                sa2_cm.stride(1),
-                E_LOC=E_loc,
-                E_PAD=e_pad,
-                CLAMP=float(clamp),
-                INV_CLAMP=float(1.0 / clamp),
-                BM=bm_aq,
-                NUM_WORKERS=nw_aq,
-                num_warps=aq_warps,
-            )
+                T=T,
+                e_loc=E_loc,
+                max_m=max_m,
+                inter=inter,
+                clamp=float(clamp),
+            ):
+                if T >= 256:
+                    nw_aq, bm_aq, aq_warps = 256, 8, 2
+                else:
+                    nw_aq = 16 if T <= 96 else 32
+                    bm_aq = 4 if T <= 96 else 8
+                    aq_warps = 4
+                _masked_act_quant_balanced_kernel[(nw_aq, inter // 128)](
+                    h1,
+                    masked_m,
+                    slot_score,
+                    a2,
+                    sa2_cm,
+                    max_m,
+                    h1.stride(0),
+                    h1.stride(1),
+                    a2.stride(0),
+                    a2.stride(1),
+                    sa2_cm.stride(0),
+                    sa2_cm.stride(1),
+                    E_LOC=E_loc,
+                    E_PAD=e_pad,
+                    CLAMP=float(clamp),
+                    INV_CLAMP=float(1.0 / clamp),
+                    BM=bm_aq,
+                    NUM_WORKERS=nw_aq,
+                    num_warps=aq_warps,
+                )
         else:
             _masked_act_quant_expert_tile_kernel[(E_loc, m_tiles, inter // 128)](
                 h1,

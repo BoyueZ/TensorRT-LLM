@@ -3499,6 +3499,24 @@ def _dep_nvls_programs(dev: torch.device, max_m: int, world: int, overlapped: bo
     return min(min(sms, 132), max(1, max_m * (world - 1)))
 
 
+def warmup_dep_nvls_ag_sm90(nvls: DepNvlsAgSm90 | None) -> None:
+    """Pre-compile both uniform and ragged NVLS DEP FP8 AG kernels before CUDA Graph capture."""
+    if nvls is None:
+        return
+    _compile_dep_nvls_ag_fp8(
+        nvls.world, nvls.latent, nvls.topk, nvls.rank_stride, nvls.slot_stride, _PDL_ENABLED
+    )
+    _compile_dep_nvls_ag_ragged_fp8(
+        nvls.world,
+        nvls.latent,
+        nvls.topk,
+        nvls.max_rows,
+        nvls.rank_stride,
+        nvls.slot_stride,
+        _PDL_ENABLED,
+    )
+
+
 def dep_nvls_allgather_fp8_sm90(
     latent: torch.Tensor,
     ids: torch.Tensor,
@@ -3515,6 +3533,8 @@ def dep_nvls_allgather_fp8_sm90(
         or latent.shape[1] != nvls.latent
         or ids.shape[1] != nvls.topk
         or weights.shape[1] != nvls.topk
+        or ids.element_size() != 4
+        or weights.element_size() != 4
     ):
         return None
     m = latent.shape[0]
@@ -3575,6 +3595,8 @@ def dep_nvls_allgather_ragged_fp8_sm90(
         or latent.dtype != torch.bfloat16
         or latent.ndim != 2
         or latent.shape[1] != nvls.latent
+        or ids.element_size() != 4
+        or weights.element_size() != 4
         or not nvls.fits_ragged(sizes)
     ):
         return None

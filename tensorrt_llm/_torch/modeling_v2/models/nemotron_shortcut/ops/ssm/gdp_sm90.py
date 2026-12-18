@@ -216,6 +216,13 @@ def fused_verify_conv_sm90(
     width: int,
 ) -> torch.Tensor | None:
     """Single-launch MTP verify causal_conv1d (exact match to _verify_conv)."""
+    from .gdp_cute_sm90 import fused_verify_conv_cute_sm90
+
+    cute_out = fused_verify_conv_cute_sm90(
+        raw, weight, conv_pool, inter_conv, slots, inter_rows, width
+    )
+    if cute_out is not None:
+        return cute_out
     k_conv = weight.shape[-1]
     if (
         not raw.is_cuda
@@ -481,6 +488,25 @@ def gdp_decode_strided_inline_db_sm90(
     tokens_per_decode: int,
 ) -> None:
     """Run indexed GDP decode directly on strided conv views with inline decay/beta fusion."""
+    from .gdp_cute_sm90 import gdp_decode_cute_sm90
+
+    if gdp_decode_cute_sm90(
+        q,
+        k,
+        v,
+        raw_time,
+        raw_beta,
+        a_log,
+        dt_bias,
+        g_clamp,
+        state,
+        slots,
+        out,
+        intermediate,
+        intermediate_rows,
+        tokens_per_decode,
+    ):
+        return
     decodes = slots.numel()
     _, m, h, dk = k.shape
     dv = v.shape[-1]

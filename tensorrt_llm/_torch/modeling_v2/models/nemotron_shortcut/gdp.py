@@ -294,7 +294,7 @@ def gdp_mixer(
 
         inline_dec_db = (
             not core.batch_invariant
-            and 0 < decodes <= 32
+            and 0 < decodes <= 64
             and time.is_cuda
             and time.stride(-1) == 1
             and beta.stride(-1) == 1

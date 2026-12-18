@@ -814,8 +814,8 @@ class ShortcutDecoder(DecoderModel):
                 if _USE_SM90_LAMPORT and self.attn_dp and self._dep_lam is None and self.dp_size in (2, 4, 8):
                     total_hbm = torch.cuda.get_device_properties(dev).total_memory
                     if total_hbm >= 100 * (1 << 30):
-                        # H200 (141 GiB): cover full MNT=2048/4096 ragged mixed_ctx with zero NCCL (~388 MiB)
-                        dep_max_rows = 4096 if self.dp_size <= 4 else 2048
+                        # H200 (141 GiB): cover full MNT=4096 ragged mixed_ctx with zero NCCL
+                        dep_max_rows = 4096
                     else:
                         # H100 (80 GiB): conserve KV cache HBM
                         dep_max_rows = 1024 if self.dp_size <= 4 else 512
@@ -887,9 +887,29 @@ class ShortcutDecoder(DecoderModel):
                         bf16_shapes=tuple(sorted(bf16_shapes)) if _USE_SM90_CUTE_BF16_GEMV else (),
                         use_128_dense=has_128_dense,
                     )
+                    from .ops.cute_sm90 import warmup_cute_ops_sm90
                     from .ops.gemm.mxfp8_deepgemm_moe_sm90 import _supports_contig_neg1
+                    from .ops.ssm.gdp_cute_sm90 import warmup_cute_gdp_sm90
 
                     _supports_contig_neg1(dev)
+                    warmup_cute_gdp_sm90(
+                        m=self.m,
+                        h=self.gdp_heads,
+                        dv=self.gdp_dv,
+                        dk=self.gdp_dk,
+                    )
+                    warmup_cute_ops_sm90(
+                        gdp_heads=self.gdp_heads,
+                        gdp_dv=self.gdp_dv,
+                        eps=self.gdp_eps,
+                        e_loc=self.local_experts,
+                        moe_inter=self.expert_inter,
+                        moe_clamp=self.clamp,
+                    )
+                    if self._dep_lam is not None and self._dep_lam.ag_nvls is not None:
+                        from .ops.moe.tp_nvls_sm90 import warmup_dep_nvls_ag_sm90
+
+                        warmup_dep_nvls_ag_sm90(self._dep_lam.ag_nvls)
                 except Exception:
                     pass
 
@@ -1296,7 +1316,10 @@ class ShortcutDecoder(DecoderModel):
             and not self.batch_invariant
             and total_m >= 17
             and (self.latent % 128 == 0)
-            and (self.latent & (self.latent - 1)) == 0
+            and (
+                self._dep_lam.ag_nvls is not None
+                or (self.latent & (self.latent - 1)) == 0
+            )
             and bool(getattr(p["expert_op"], "_accepts_x_fp8", False))
         )
         if use_ag_fp8:

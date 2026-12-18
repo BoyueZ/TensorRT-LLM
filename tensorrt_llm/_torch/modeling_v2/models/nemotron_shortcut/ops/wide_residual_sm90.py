@@ -414,6 +414,48 @@ def wide_residual_norm_reads_fp8_sm90(
         r1_f, w1, out1, aq1, sa1 = r0_f, w0, out0, aq0, sa0
         wb1, wf1 = False, False
 
+    if rows >= 512:
+        from .cute_sm90 import wide_residual_cute_sm90
+
+        if wide_residual_cute_sm90(
+            streams,
+            out_streams,
+            u,
+            u2,
+            wr,
+            rt,
+            r0_f,
+            w0,
+            out0,
+            aq0,
+            sa0,
+            r1_f,
+            w1,
+            out1,
+            aq1,
+            sa1,
+            rows=rows,
+            hidden=H,
+            m_pad=m_pad,
+            eps=float(eps),
+            num_reads=len(reads),
+            has_write=has_write,
+            has_u2=has_u2,
+            store_streams=store_streams and has_write,
+            wb0=wb0,
+            wf0=wf0,
+            wb1=wb1,
+            wf1=wf1,
+        ):
+            bf_outs: list[torch.Tensor | None] = [out0 if wb0 else None]
+            fp8_outs: list[tuple[torch.Tensor, torch.Tensor] | None] = [
+                (aq0, sa0) if wf0 else None
+            ]
+            if len(reads) == 2:
+                bf_outs.append(out1 if wb1 else None)
+                fp8_outs.append((aq1, sa1) if wf1 else None)
+            return out_streams, bf_outs, fp8_outs
+
     pdl = get_env_enable_pdl()
     _wide_residual_fp8_sm90_kernel[(rows,)](
         streams,

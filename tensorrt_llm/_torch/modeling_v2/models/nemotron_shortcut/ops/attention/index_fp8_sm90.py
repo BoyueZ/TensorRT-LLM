@@ -516,7 +516,7 @@ def index_scores_fp8_sm90(
             SCALE_OFF_F32=scale_off_f32,
             USE_UNSCALED_BT=unscaled_bt,
             OUT_BF16=out_bf16,
-            EVICT_FIRST_K=(1 <= decode_max_rows <= 4),
+            EVICT_FIRST_K=(1 <= decode_max_rows <= 4 and num_tiles < 16),
             num_warps=warps,
             num_stages=stages,
         )

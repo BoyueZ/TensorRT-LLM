@@ -176,6 +176,12 @@ def select_experts(part: torch.Tensor, bias: torch.Tensor, topk: int, scale: flo
     ``bias`` FP32 ``[experts]``; experts a power of two, ``1 <= topk <= 32``.
     """
     splits, rows, experts = part.shape
+    if rows >= 512 and splits == 1:
+        from .cute_sm90 import select_experts_cute_sm90
+
+        cute_res = select_experts_cute_sm90(part, bias, topk, scale)
+        if cute_res is not None:
+            return cute_res
     weights = torch.empty((rows, topk), dtype=torch.float32, device=part.device)
     ids = torch.empty((rows, topk), dtype=torch.int32, device=part.device)
     pdl = get_env_enable_pdl()

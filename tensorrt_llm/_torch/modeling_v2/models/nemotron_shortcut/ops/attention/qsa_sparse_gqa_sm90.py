@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -11,6 +13,7 @@ import triton.language as tl
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
 _LOG2_E = tl.constexpr(1.4426950408889634)
+_USE_QSA_SPLITK = os.environ.get("TLLM_SHORTCUT_SM90_QSA_SPLITK", "1") != "0"
 
 
 @triton.jit(do_not_specialize=["num_rows", "m_pad"])
@@ -257,7 +260,6 @@ def _qsa_merge_splitk_sm90_kernel(
     head = tl.program_id(1).to(tl.int64)
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
     split_offsets = tl.arange(0, BLOCK_SPLITS)
     dim_offsets = tl.arange(0, HEAD_DIM)
     split_mask = split_offsets < NUM_SPLITS
@@ -303,6 +305,8 @@ def _qsa_merge_splitk_sm90_kernel(
             output + row * out_stride_row + head * out_stride_head + dim_offsets,
             merged.to(tl.bfloat16),
         )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def _qsa_sm90_launch_config(
@@ -311,8 +315,17 @@ def _qsa_sm90_launch_config(
     selected_width: int,
 ) -> tuple[int, int, int, int]:
     """Verified H200 (132-SM) launch config: (block_n, num_splits, num_warps, num_stages)."""
-    block_n = 128 if selected_width >= 128 else max(16, triton.next_power_of_2(max(1, selected_width)))
-    return block_n, 1, 4, 2
+    block_n = (
+        128 if selected_width >= 128 else max(16, triton.next_power_of_2(max(1, selected_width)))
+    )
+    num_tiles = triton.cdiv(selected_width, block_n)
+    base_ctas = rows * num_kv_heads
+    sp = 1
+    if _USE_QSA_SPLITK and num_tiles >= 2 and 0 < base_ctas < 256:
+        target_sp = 256 // base_ctas
+        while (sp << 1) <= target_sp and (sp << 1) <= 16 and (sp << 1) <= num_tiles:
+            sp <<= 1
+    return block_n, sp, 4, 2
 
 
 def qsa_sparse_gqa_bf16_sm90(

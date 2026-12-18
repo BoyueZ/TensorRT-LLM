@@ -127,7 +127,7 @@ def build_dep_lamport_sm90(
     if world not in (2, 4, 8) or latent % 2 != 0:
         return None
     ag_words_per_rank = max_rows * (latent // 2 + 2 * topk)
-    rs_words_per_rank = max_rows * latent
+    rs_words_per_rank = max_rows * (latent // 2)
     ag = _build_ring(mapping, world * ag_words_per_rank, device)
     if ag is None:
         return None
@@ -1533,6 +1533,10 @@ def dep_lamport_reducescatter_rmsnorm_ragged_sm90(
     my_off = offs_pad[lam.rank]
     L = lam.latent
     use_wire_bf16 = bool(wire_bf16 and (L % 2 == 0))
+    if not use_wire_bf16:
+        assert max_m * L <= lam.rs.max_words // w, (
+            f"FP32-wire RS requires max_m={max_m} <= {lam.rs.max_words // (w * L)}"
+        )
     use_src_bf16 = bool(use_wire_bf16 and mixed.dtype == torch.bfloat16)
     if not use_src_bf16 and mixed.dtype != torch.float32:
         mixed = mixed.float()
@@ -1596,6 +1600,10 @@ def dep_lamport_reducescatter_rmsnorm_sm90(
     L = lam.latent
     dev = mixed.device
     use_wire_bf16 = bool(wire_bf16 and (L % 2 == 0))
+    if not use_wire_bf16:
+        assert rows * L <= lam.rs.max_words // lam.world, (
+            f"FP32-wire RS requires rows={rows} <= {lam.rs.max_words // (lam.world * L)}"
+        )
     use_src_bf16 = bool(use_wire_bf16 and mixed.dtype == torch.bfloat16)
     if not use_src_bf16 and mixed.dtype != torch.float32:
         mixed = mixed.float()

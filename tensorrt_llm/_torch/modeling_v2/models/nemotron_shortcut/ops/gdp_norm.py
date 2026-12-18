@@ -290,6 +290,11 @@ def gated_rmsnorm(
     rows, heads, dv = x.shape
     if out is None:
         out = torch.empty((rows, heads * dv), dtype=x.dtype, device=x.device)
+    if rows >= 64 and dv == 64:
+        from .cute_sm90 import gated_rmsnorm_cute_sm90
+
+        if gated_rmsnorm_cute_sm90(x, z, weight, eps, out):
+            return out
     if rows >= 512 and dv > 0 and (dv & (dv - 1)) == 0:
         br = 16
         _gated_rmsnorm_tiled[(triton.cdiv(rows, br), heads)](
