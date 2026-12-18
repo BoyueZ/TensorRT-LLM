@@ -26,6 +26,7 @@ from ..decoder import (
     Sm90ShortcutDecoder,
     bind_projection,
 )
+from ..ops.gemm.bf16_moe_sm90 import bf16_grouped_experts_sm90
 from ..ops.gemm.mxfp8_deepgemm_moe_sm90 import (
     _supports_contig_neg1,
     align_experts_1x32_to_128x128_inplace,
@@ -112,6 +113,7 @@ class Mxfp8Sm90HopperDecoder(Sm90ShortcutDecoder):
         return super()._matrix_view(name)
 
     _grouped_experts = staticmethod(grouped_mxfp8_hopper_experts)
+    _bf16_grouped_experts = staticmethod(bf16_grouped_experts_sm90)
 
 
 class ShortcutMxfp8Sm90HopperForCausalLM(ShortcutForCausalLM):

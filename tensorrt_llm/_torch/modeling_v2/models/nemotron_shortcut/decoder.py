@@ -918,7 +918,7 @@ class ShortcutDecoder(DecoderModel):
         views["router_t"] = w[f"{prefix}router"].t()
         # Some checkpoints keep the repeated prediction layer's experts in BF16.
         views["expert_op"] = (
-            grouped_experts
+            (grouped_experts if self.batch_invariant else self._bf16_grouped_experts)
             if isinstance(views["experts_up"], torch.Tensor)
             else self._grouped_experts
         )
@@ -1026,6 +1026,7 @@ class ShortcutDecoder(DecoderModel):
         return self.mm(self._norm(x, norm_w), proj_w)
 
     _grouped_experts = staticmethod(grouped_experts)
+    _bf16_grouped_experts = staticmethod(grouped_experts)
 
     @staticmethod
     def _identity_reduce(x: torch.Tensor) -> torch.Tensor:
@@ -1346,15 +1347,32 @@ class ShortcutDecoder(DecoderModel):
                     latent, ids, weights, sizes, self._dep_lam, overlapped=overlapped
                 )
             with eplb_call(p.get("placement"), ids) as (slot_ids, _):
-                mixed = p["expert_op"](
-                    latent,
-                    slot_ids,
-                    weights,
-                    p["experts_up"],
-                    p["experts_down"],
-                    self.moe_ep_rank,
-                    self.clamp,
+                use_bf16_wire_out = (
+                    not self.batch_invariant
+                    and (self.latent % 2 == 0)
+                    and bool(getattr(p["expert_op"], "_accepts_out_dtype", False))
                 )
+                if use_bf16_wire_out:
+                    mixed = p["expert_op"](
+                        latent,
+                        slot_ids,
+                        weights,
+                        p["experts_up"],
+                        p["experts_down"],
+                        self.moe_ep_rank,
+                        self.clamp,
+                        out_dtype=torch.bfloat16,
+                    )
+                else:
+                    mixed = p["expert_op"](
+                        latent,
+                        slot_ids,
+                        weights,
+                        p["experts_up"],
+                        p["experts_down"],
+                        self.moe_ep_rank,
+                        self.clamp,
+                    )
         use_rs_fp8 = (
             _USE_SM90_COMM_FP8
             and _USE_SM90_PREQUANT_FP8

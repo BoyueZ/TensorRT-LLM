@@ -240,10 +240,11 @@ def _gated_rmsnorm_tiled(
     z_stride,
     HEADS: tl.constexpr,
     DV: tl.constexpr,
+    LEVELS: tl.constexpr,
     EPS: tl.constexpr,
     BLOCK_R: tl.constexpr,
 ):
-    """Tiled BLOCK_R x 1-head BF16 gated RMSNorm with streaming loads/stores and reused weights."""
+    """Bit-exact tiled BLOCK_R x 1-head BF16 gated RMSNorm matching ATen butterfly reduction."""
     r0 = tl.program_id(0).to(tl.int64) * BLOCK_R
     head = tl.program_id(1)
     rows = r0 + tl.arange(0, BLOCK_R)
@@ -264,7 +265,10 @@ def _gated_rmsnorm_tiled(
         eviction_policy="evict_first",
     ).to(tl.float32)
     gated = value * tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
-    squares = tl.sum(gated * gated, axis=1, keep_dims=True)
+    squares = gated * gated
+    for level in tl.static_range(LEVELS):
+        idx = col ^ ((DV // 2) >> level)
+        squares += tl.gather(squares, tl.broadcast_to(idx[None, :], (BLOCK_R, DV)), axis=1)
     normalized = gated * libdevice.rsqrt(squares * (1.0 / DV) + EPS)
     tl.store(
         out + (rows[:, None] * HEADS + head) * DV + col[None, :],
@@ -286,7 +290,7 @@ def gated_rmsnorm(
     rows, heads, dv = x.shape
     if out is None:
         out = torch.empty((rows, heads * dv), dtype=x.dtype, device=x.device)
-    if rows >= 64:
+    if rows >= 64 and dv > 0 and (dv & (dv - 1)) == 0:
         br = 16
         _gated_rmsnorm_tiled[(triton.cdiv(rows, br), heads)](
             x,
@@ -298,6 +302,7 @@ def gated_rmsnorm(
             z.stride(0),
             HEADS=heads,
             DV=dv,
+            LEVELS=dv.bit_length() - 1,
             EPS=float(eps),
             BLOCK_R=br,
             num_warps=4,
