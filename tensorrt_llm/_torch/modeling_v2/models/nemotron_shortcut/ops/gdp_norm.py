@@ -272,7 +272,7 @@ def _gated_rmsnorm_tiled(
     normalized = gated * libdevice.rsqrt(squares * (1.0 / DV) + EPS)
     tl.store(
         out + (rows[:, None] * HEADS + head) * DV + col[None, :],
-        (normalized * scale[None, :]).to(tl.bfloat16),
+        normalized * scale[None, :],
         mask=r_mask[:, None],
         cache_modifier=".cs",
     )
@@ -290,7 +290,7 @@ def gated_rmsnorm(
     rows, heads, dv = x.shape
     if out is None:
         out = torch.empty((rows, heads * dv), dtype=x.dtype, device=x.device)
-    if rows >= 64 and dv > 0 and (dv & (dv - 1)) == 0:
+    if rows >= 512 and dv > 0 and (dv & (dv - 1)) == 0:
         br = 16
         _gated_rmsnorm_tiled[(triton.cdiv(rows, br), heads)](
             x,
