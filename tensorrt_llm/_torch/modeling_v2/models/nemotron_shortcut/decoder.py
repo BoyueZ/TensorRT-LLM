@@ -45,6 +45,7 @@ from .ops.gemm.mxfp8_deepgemm_moe_sm90 import (
     bcg_eager_moe_scope,
     pack_routed_ag_fp8_sm90,
     precount_contig_sm90,
+    tail_zero_sync_moe_scope,
     unpack_routed_ag_fp8_sm90,
 )
 from .ops.gemm.mxfp8_sm90 import quant_fp8_1x128_colmajor_into
@@ -1588,7 +1589,7 @@ class ShortcutDecoder(DecoderModel):
             p.get("placement") is None
             and not self.batch_invariant
             and bool(getattr(p["expert_op"], "_accepts_precount", False))
-            and (2560 if self.local_experts <= 64 else 512) < total_m <= 65536
+            and (1024 if self.local_experts <= 64 else 512) < total_m <= 65536
         ):
             precount = precount_contig_sm90(ids, self.local_experts, self.moe_ep_rank)
         return (use_ag_fp8, x_in, ids, weights, my_rows, my_off, total_m, precount)
@@ -1700,7 +1701,7 @@ class ShortcutDecoder(DecoderModel):
             and bool(getattr(p["expert_op"], "_accepts_precount", False))
             and not torch.cuda.is_current_stream_capturing()
         )
-        masked_max_t = 2560 if self.local_experts <= 64 else 512
+        masked_max_t = 1024 if self.local_experts <= 64 else 512
         if (
             _USE_SM90_NCCL_FP8_AG
             and not self.batch_invariant
@@ -2312,6 +2313,21 @@ class _DecoderTarget:
             else None
         )
 
+        n_layers = len(core._layers)
+        tail_zs_cfg = int(os.environ.get("TLLM_SHORTCUT_SM90_TAIL_ZERO_SYNC_LAYERS", "7"))
+        step_total_m = (
+            sum(prepared.dp_sizes)
+            if prepared.dp_sizes is not None
+            else (n_rows * (core._dep_lam.world if core._dep_lam is not None else 1))
+        )
+        if tail_zs_cfg <= 0:
+            tail_zs_layers = 0
+        elif step_total_m > 20480:
+            tail_zs_layers = min(tail_zs_cfg, 2)
+        elif step_total_m > 8960:
+            tail_zs_layers = min(tail_zs_cfg, 3)
+        else:
+            tail_zs_layers = tail_zs_cfg
         for li, p in enumerate(core._layers):
             i = p["layer_idx"]
             kind = p["kind"]
@@ -2570,15 +2586,23 @@ class _DecoderTarget:
                             routed_fp8[1].record_stream(moe_stream)
                     ag_state = None
                     lam_state = None
+                    is_tail_zs = tail_zs_layers > 0 and li >= (n_layers - tail_zs_layers)
+                    is_fp8_expert = bool(getattr(p["expert_op"], "_accepts_x_fp8", False))
                     if dep_lam_ok:
                         total_m_lam = (
                             (n_rows * core._dep_lam.world)
                             if prepared.dp_sizes is None
                             else sum(prepared.dp_sizes)
                         )
+                        lam_zs_guaranteed = (
+                            is_fp8_expert
+                            and core.local_experts <= 64
+                            and (total_m_lam <= 512 or is_tail_zs)
+                        )
                         lam_split = (
                             not torch.cuda.is_current_stream_capturing()
-                            and total_m_lam > (2560 if core.local_experts <= 64 else 512)
+                            and total_m_lam > (1024 if core.local_experts <= 64 else 512)
+                            and not lam_zs_guaranteed
                         )
                         with torch.cuda.stream(moe_stream):
                             if lam_split:
@@ -2589,6 +2613,16 @@ class _DecoderTarget:
                                     overlapped=True,
                                     routed_fp8=routed_fp8,
                                 )
+                            elif is_tail_zs:
+                                with tail_zero_sync_moe_scope():
+                                    routed = core._moe_routed_dep_lamport(
+                                        p,
+                                        routed_in,
+                                        sizes=prepared.dp_sizes,
+                                        overlapped=True,
+                                        routed_fp8=routed_fp8,
+                                    )
+                                join_evs[li].record(moe_stream)
                             else:
                                 routed = core._moe_routed_dep_lamport(
                                     p,
@@ -2620,16 +2654,36 @@ class _DecoderTarget:
                         )
                     else:
                         u = tp_reduce(_run_gdp_out(p, x, x_fp8, i))
+                    nccl_total_m = (
+                        ag_state[2].shape[0]
+                        if (ag_state is not None and ag_state[0] == "fp8_unpacked")
+                        else (ag_state[1].shape[0] if ag_state is not None else 0)
+                    )
                     tail_early = (
                         ag_state is not None
-                        and ag_state[0] in ("fp8_packed", "raw")
-                        and ag_state[1].shape[0] <= (2560 if core.local_experts <= 64 else 512)
+                        and (
+                            (
+                                ag_state[0] in ("fp8_packed", "raw")
+                                and nccl_total_m <= (1024 if core.local_experts <= 64 else 512)
+                            )
+                            or (
+                                is_fp8_expert
+                                and core.local_experts <= 64
+                                and (nccl_total_m <= 512 or is_tail_zs)
+                            )
+                        )
                     )
                     if tail_early:
                         with torch.cuda.stream(moe_stream):
-                            routed = core._moe_routed_dep_nccl_tail(
-                                p, ag_state, sizes=prepared.dp_sizes
-                            )
+                            if is_tail_zs:
+                                with tail_zero_sync_moe_scope():
+                                    routed = core._moe_routed_dep_nccl_tail(
+                                        p, ag_state, sizes=prepared.dp_sizes
+                                    )
+                            else:
+                                routed = core._moe_routed_dep_nccl_tail(
+                                    p, ag_state, sizes=prepared.dp_sizes
+                                )
                             join_evs[li].record(moe_stream)
                     streams, (shared_in,), (shared_fp8,) = _apply_reads_fp8(
                         streams,
@@ -2643,15 +2697,27 @@ class _DecoderTarget:
                     )
                     if lam_state is not None:
                         with torch.cuda.stream(moe_stream):
-                            routed = core._moe_routed_dep_lamport_tail(
-                                p, lam_state, sizes=prepared.dp_sizes, overlapped=True
-                            )
+                            if is_tail_zs:
+                                with tail_zero_sync_moe_scope():
+                                    routed = core._moe_routed_dep_lamport_tail(
+                                        p, lam_state, sizes=prepared.dp_sizes, overlapped=True
+                                    )
+                            else:
+                                routed = core._moe_routed_dep_lamport_tail(
+                                    p, lam_state, sizes=prepared.dp_sizes, overlapped=True
+                                )
                             join_evs[li].record(moe_stream)
                     elif ag_state is not None and not tail_early:
                         with torch.cuda.stream(moe_stream):
-                            routed = core._moe_routed_dep_nccl_tail(
-                                p, ag_state, sizes=prepared.dp_sizes
-                            )
+                            if is_tail_zs:
+                                with tail_zero_sync_moe_scope():
+                                    routed = core._moe_routed_dep_nccl_tail(
+                                        p, ag_state, sizes=prepared.dp_sizes
+                                    )
+                            else:
+                                routed = core._moe_routed_dep_nccl_tail(
+                                    p, ag_state, sizes=prepared.dp_sizes
+                                )
                             join_evs[li].record(moe_stream)
                     main_stream.wait_event(join_evs[li])
                     if not torch.cuda.is_current_stream_capturing():

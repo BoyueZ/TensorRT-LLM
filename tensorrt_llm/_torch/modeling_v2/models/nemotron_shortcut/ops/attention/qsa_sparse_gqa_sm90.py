@@ -325,14 +325,17 @@ def _qsa_sm90_launch_config(
     sp_tiles = triton.cdiv(selected_width, 128 if use_bn64 else block_n)
     base_ctas = rows * num_kv_heads
     sp = 1
+    num_stages = 4 if use_bn64 else 2
     if _USE_QSA_SPLITK and sp_tiles >= 2 and 0 < base_ctas < 256:
         if use_bn64 and num_kv_heads == 2 and selected_width >= 1024 and 32 < rows <= 96:
             sp = 3 if rows <= 64 else 6
+        elif use_bn64 and num_kv_heads == 1 and selected_width >= 1024 and 64 < rows <= 96:
+            sp = 3
+            num_stages = 2
         else:
             target_sp = 256 // base_ctas
             while (sp << 1) <= target_sp and (sp << 1) <= 16 and (sp << 1) <= sp_tiles:
                 sp <<= 1
-    num_stages = 4 if use_bn64 else 2
     return block_n, sp, 4, num_stages
 
 

@@ -29,6 +29,7 @@ _USE_MASKED_BALANCED = os.environ.get("TLLM_SHORTCUT_SM90_MASKED_BALANCED", "1")
 _USE_DG_BSM128 = os.environ.get("TLLM_SHORTCUT_SM90_DG_BSM128", "1") != "0"
 _CONTIG_MAX_ALLOC_ROWS = int(os.environ.get("TLLM_SHORTCUT_SM90_CONTIG_MAX_ALLOC_ROWS", "98304"))
 _IN_BCG_EAGER_MOE: ContextVar[bool] = ContextVar("sm90_in_bcg_eager_moe", default=False)
+_TAIL_ZERO_SYNC_MOE: ContextVar[bool] = ContextVar("sm90_tail_zero_sync_moe", default=False)
 
 
 def _dg_grouped_masked(deep_gemm, a, b, out, masked_m, exp_m, *, use_pdl: bool = False) -> None:
@@ -77,6 +78,16 @@ def bcg_eager_moe_scope() -> Iterator[None]:
         yield
     finally:
         _IN_BCG_EAGER_MOE.reset(tok)
+
+
+@contextmanager
+def tail_zero_sync_moe_scope() -> Iterator[None]:
+    """Run tail contiguous MoE layers zero-sync to hide post-step host sync bubbles."""
+    tok = _TAIL_ZERO_SYNC_MOE.set(True)
+    try:
+        yield
+    finally:
+        _TAIL_ZERO_SYNC_MOE.reset(tok)
 
 
 def align_experts_1x32_to_128x128_inplace(
@@ -628,45 +639,72 @@ def _masked_gather_sum_reset_kernel(
 
 
 def _alloc_masked_entry(dev, E_loc, cap_m, latent, inter, cap_p, cap_t):
-    d_max = max(latent, inter)
-    # Strict sequential liveness: a1 -> h1 -> a2 -> y2 (a1/a2 and h1/y2 never overlap).
-    a_pool = torch.empty((E_loc * cap_m * d_max,), dtype=torch.float8_e4m3fn, device=dev)
-    h_pool = torch.empty((E_loc * cap_m * d_max,), dtype=torch.bfloat16, device=dev)
+    # Strict sequential liveness across both FP8 and BF16 masked MoE:
+    #   FP8 : a1 (main[0:a1]) -> h1 (main[h1_off:]) -> a2 (aux) -> y2 (main[0:y2])
+    #   BF16: a1 (main[0:y2]) -> a2 (aux) -> y2 (main[0:y2])
+    a1_bytes = E_loc * cap_m * latent
+    h1_off = ((a1_bytes + 255) // 256) * 256
+    h1_bytes = E_loc * cap_m * inter * 2
+    y2_bytes = E_loc * cap_m * latent * 2
+    main_pool = torch.empty((max(y2_bytes, h1_off + h1_bytes),), dtype=torch.uint8, device=dev)
+    aux_pool = torch.empty((max(E_loc * cap_m * inter * 2, 256),), dtype=torch.uint8, device=dev)
     return dict(
         cap_m=cap_m,
         cap_p=cap_p,
         cap_t=cap_t,
+        pinned_by_graph=False,
+        h1_off=h1_off,
         masked_m=torch.zeros((E_loc,), dtype=torch.int32, device=dev),
+        masked_m_bf16=torch.zeros((E_loc,), dtype=torch.int32, device=dev),
         pair_e=torch.empty((cap_p,), dtype=torch.int32, device=dev),
         pair_slot=torch.empty((cap_p,), dtype=torch.int32, device=dev),
         slot_tok=torch.empty((E_loc * cap_m,), dtype=torch.int32, device=dev),
         slot_score=torch.empty((E_loc * cap_m,), dtype=torch.float32, device=dev),
         xq_flat=torch.empty((cap_t * latent,), dtype=torch.float8_e4m3fn, device=dev),
         sx_flat=torch.empty(((latent // 128) * cap_t,), dtype=torch.float32, device=dev),
-        a1_flat=a_pool,
+        main_pool=main_pool,
+        aux_pool=aux_pool,
         sa1_flat=torch.empty((E_loc * (latent // 128) * cap_m,), dtype=torch.float32, device=dev),
-        h1_flat=h_pool,
-        a2_flat=a_pool,
         sa2_flat=torch.empty((E_loc * (inter // 128) * cap_m,), dtype=torch.float32, device=dev),
-        y2_flat=h_pool,
     )
+
+
+def _get_shared_masked_entry(dev, E_loc, max_m, latent, inter, n_pairs, T):
+    """Unified CUDA-graph-reusable scratch arena shared by FP8 and BF16 masked MoE."""
+    key = (dev, E_loc, latent, inter)
+    b = _DG_MASKED_SCRATCH.get(key)
+    fits = b is not None and b["cap_m"] >= max_m and b["cap_p"] >= n_pairs and b["cap_t"] >= T
+    if torch.cuda.is_current_stream_capturing():
+        if fits:
+            b["pinned_by_graph"] = True
+            return b
+        return _alloc_masked_entry(dev, E_loc, max_m, latent, inter, n_pairs, T)
+    if fits:
+        return b
+    if b is None or not b["pinned_by_graph"]:
+        default_cap_m = 640 if E_loc <= 64 else (384 if E_loc <= 128 else 256)
+        cap_m = max(max_m, default_cap_m, b["cap_m"] if b is not None else 0)
+        cap_p = max(n_pairs, cap_m * 10, b["cap_p"] if b is not None else 0)
+        cap_t = max(T, cap_m, b["cap_t"] if b is not None else 0)
+        if b is not None:
+            _DG_MASKED_SCRATCH.pop(key, None)
+            del b
+        b = _alloc_masked_entry(dev, E_loc, cap_m, latent, inter, cap_p, cap_t)
+        _DG_MASKED_SCRATCH[key] = b
+        return b
+    return _alloc_masked_entry(dev, E_loc, max_m, latent, inter, n_pairs, T)
 
 
 def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T):
     """CUDA-graph-safe contiguous scratch per (dev, E_loc, latent, inter) — never drops live graph pointers."""
-    if torch.cuda.is_current_stream_capturing():
-        b = _alloc_masked_entry(dev, E_loc, max_m, latent, inter, n_pairs, T)
-    else:
-        key = (dev, E_loc, latent, inter)
-        b = _DG_MASKED_SCRATCH.get(key)
-        if b is None:
-            cap_m = max(max_m, 256)
-            cap_p = max(n_pairs, 256 * 10)
-            cap_t = max(T, 256)
-            b = _alloc_masked_entry(dev, E_loc, cap_m, latent, inter, cap_p, cap_t)
-            _DG_MASKED_SCRATCH[key] = b
-        elif b["cap_m"] < max_m or b["cap_p"] < n_pairs or b["cap_t"] < T:
-            b = _alloc_masked_entry(dev, E_loc, max_m, latent, inter, n_pairs, T)
+    b = _get_shared_masked_entry(dev, E_loc, max_m, latent, inter, n_pairs, T)
+    mp = b["main_pool"]
+    ap = b["aux_pool"]
+    h1_off = b["h1_off"]
+    a1_n = E_loc * max_m * latent
+    h1_n = E_loc * max_m * inter * 2
+    a2_n = E_loc * max_m * inter
+    y2_n = E_loc * max_m * latent * 2
     return dict(
         masked_m=b["masked_m"],
         pair_e=b["pair_e"][:n_pairs],
@@ -675,12 +713,28 @@ def _get_masked_scratch(dev, E_loc, max_m, latent, inter, n_pairs, T):
         slot_score=b["slot_score"][: E_loc * max_m],
         xq=b["xq_flat"][: T * latent].view(T, latent),
         sx=b["sx_flat"][: (latent // 128) * T].view(latent // 128, T),
-        a1=b["a1_flat"][: E_loc * max_m * latent].view(E_loc, max_m, latent),
+        a1=mp[:a1_n].view(torch.float8_e4m3fn).view(E_loc, max_m, latent),
         sa1_cm=b["sa1_flat"][: E_loc * (latent // 128) * max_m].view(E_loc, latent // 128, max_m),
-        h1=b["h1_flat"][: E_loc * max_m * inter].view(E_loc, max_m, inter),
-        a2=b["a2_flat"][: E_loc * max_m * inter].view(E_loc, max_m, inter),
+        h1=mp[h1_off : h1_off + h1_n].view(torch.bfloat16).view(E_loc, max_m, inter),
+        a2=ap[:a2_n].view(torch.float8_e4m3fn).view(E_loc, max_m, inter),
         sa2_cm=b["sa2_flat"][: E_loc * (inter // 128) * max_m].view(E_loc, inter // 128, max_m),
-        y2=b["y2_flat"][: E_loc * max_m * latent].view(E_loc, max_m, latent),
+        y2=mp[:y2_n].view(torch.bfloat16).view(E_loc, max_m, latent),
+    )
+
+
+def _get_bf16_shared_masked_scratch(dev, E_loc, max_m, K, N, n_pairs, T):
+    """Slice BF16 masked MoE buffers from the unified shared masked arena."""
+    b = _get_shared_masked_entry(dev, E_loc, max_m, K, N, n_pairs, T)
+    ky = b["main_pool"][: E_loc * max_m * K * 2].view(torch.bfloat16).view(E_loc, max_m, K)
+    return dict(
+        masked_m=b["masked_m_bf16"],
+        pair_e=b["pair_e"][:n_pairs],
+        pair_slot=b["pair_slot"][:n_pairs],
+        slot_tok=b["slot_tok"][: E_loc * max_m],
+        slot_score=b["slot_score"][: E_loc * max_m],
+        a1=ky,
+        a2=b["aux_pool"][: E_loc * max_m * N * 2].view(torch.bfloat16).view(E_loc, max_m, N),
+        y2=ky,
     )
 
 
@@ -1238,6 +1292,162 @@ def _contig_act_quant_linear_1x128_kernel(
 
 
 @triton.jit
+def _contig_fill_mind_zs_kernel(
+    counts_ptr,
+    offsets_ptr,
+    total_pad_ptr,
+    m_ind_ptr,
+    slot_tok_ptr,
+    slot_score_ptr,
+    M_cap,
+    E_loc,
+    CHUNKS: tl.constexpr,
+    TAIL_BLK: tl.constexpr,
+):
+    """Fused valid expert-index fill + tail [-1] fill for zero-sync contiguous MoE."""
+    pid = tl.program_id(0)
+    if pid < E_loc * CHUNKS:
+        e = pid // CHUNKS
+        c = pid % CHUNKS
+        cnt = tl.load(counts_ptr + e)
+        if cnt == 0:
+            return
+        off = tl.load(offsets_ptr + e)
+        pad = ((cnt + 127) // 128) * 128
+        per = (pad + CHUNKS - 1) // CHUNKS
+        per = ((per + 31) // 32) * 32
+        s = c * per
+        if s >= pad:
+            return
+        end = tl.minimum(s + per, pad)
+        for i in range(s, end, 128):
+            offs = i + tl.arange(0, 128)
+            m = offs < end
+            is_valid = offs < cnt
+            tl.store(m_ind_ptr + off + offs, e, mask=m)
+            if tl.min(is_valid.to(tl.int32), axis=0) == 0:
+                pad_m = m & (~is_valid)
+                tl.store(slot_tok_ptr + off + offs, -1, mask=pad_m)
+                tl.store(slot_score_ptr + off + offs, 0.0, mask=pad_m)
+    else:
+        tp = tl.load(total_pad_ptr)
+        tail_idx = pid - E_loc * CHUNKS
+        n_tail = tl.num_programs(0) - E_loc * CHUNKS
+        base = tp + tail_idx * TAIL_BLK
+        stride = n_tail * TAIL_BLK
+        while base < M_cap:
+            offs = base + tl.arange(0, TAIL_BLK)
+            m = offs < M_cap
+            tl.store(m_ind_ptr + offs, -1, mask=m)
+            base += stride
+
+
+@triton.jit
+def _contig_scatter_fp8_v2_zs_kernel(
+    xq_ptr,
+    sx_ptr,
+    slot_tok_ptr,
+    m_ind_ptr,
+    total_pad_ptr,
+    a_out_ptr,
+    sa_out_ptr,
+    M_cap,
+    xq_stride_t,
+    sx_stride_k,
+    a_stride_m,
+    sa_stride_k,
+    BLOCK_M: tl.constexpr,
+    K_UNROLL: tl.constexpr,
+    TOTAL_KB: tl.constexpr,
+):
+    """Zero-sync FP8 scatter with GPU early-exit once m0 >= total_pad."""
+    m0 = tl.program_id(0) * BLOCK_M
+    tp = tl.load(total_pad_ptr)
+    if m0 >= tp:
+        return
+    kb0 = tl.program_id(1) * K_UNROLL
+    m_offs = m0 + tl.arange(0, BLOCK_M)
+    m_mask = m_offs < tp
+    tok = tl.load(slot_tok_ptr + m_offs, mask=m_mask, other=-1)
+    valid = m_mask & (tok >= 0)
+    tok64 = tl.where(valid, tok, 0).to(tl.int64)
+    m64 = m_offs.to(tl.int64)
+    k_rel = tl.arange(0, 128)
+    for u in tl.static_range(K_UNROLL):
+        kb = kb0 + u
+        if kb < TOTAL_KB:
+            kb64 = tl.full((), kb, tl.int64)
+            x = tl.load(
+                xq_ptr + tok64[:, None] * xq_stride_t + (kb * 128 + k_rel)[None, :],
+                mask=valid[:, None],
+                other=0.0,
+                eviction_policy="evict_last",
+            )
+            s = tl.load(sx_ptr + kb64 * sx_stride_k + tok64, mask=valid, other=0.0)
+            tl.store(
+                a_out_ptr + m64[:, None] * a_stride_m + (kb * 128 + k_rel)[None, :],
+                x,
+                mask=m_mask[:, None],
+                cache_modifier=".cs",
+            )
+            tl.store(sa_out_ptr + kb64 * sa_stride_k + m64, s, mask=m_mask)
+
+
+@triton.jit
+def _contig_act_quant_linear_1x128_zs_kernel(
+    h_ptr,
+    slot_score_ptr,
+    m_ind_ptr,
+    total_pad_ptr,
+    a2_out_ptr,
+    sa2_out_ptr,
+    M_cap,
+    h_stride_m,
+    a2_stride_m,
+    sa2_stride_k,
+    CLAMP: tl.constexpr,
+    INV_CLAMP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Zero-sync linear clamped-ReLU^2 * score + 1x128 FP8 quant with GPU early-exit on total_pad."""
+    m0 = tl.program_id(0) * BLOCK_M
+    tp = tl.load(total_pad_ptr)
+    if m0 >= tp:
+        return
+    kb = tl.program_id(1)
+    m_offs = m0 + tl.arange(0, BLOCK_M)
+    m_mask = m_offs < tp
+    mi = tl.load(m_ind_ptr + m_offs, mask=m_mask, other=-1)
+    valid = m_mask & (mi >= 0)
+    k_offs = kb * 128 + tl.arange(0, 128)
+    sc = tl.load(slot_score_ptr + m_offs, mask=valid, other=0.0)
+    v = tl.load(
+        h_ptr + m_offs[:, None].to(tl.int64) * h_stride_m + k_offs[None, :],
+        mask=valid[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    pos_v = tl.maximum(v, 0.0)
+    lim = (CLAMP * _tanh_approx_sm90(pos_v * INV_CLAMP)).to(tl.bfloat16).to(tl.float32)
+    sq = (lim * lim).to(tl.bfloat16).to(tl.float32) * sc[:, None]
+    sq = tl.where(valid[:, None], sq, 0.0)
+    amax = tl.maximum(tl.max(tl.abs(sq), axis=1), 1e-12)
+    scale = amax * (1.0 / 448.0)
+    q = (sq * tl.div_rn(448.0, amax)[:, None]).to(tl.float8e4nv)
+    tl.store(
+        a2_out_ptr + m_offs[:, None].to(tl.int64) * a2_stride_m + k_offs[None, :],
+        q,
+        mask=m_mask[:, None],
+        cache_modifier=".cs",
+    )
+    tl.store(
+        sa2_out_ptr + kb.to(tl.int64) * sa2_stride_k + m_offs.to(tl.int64),
+        scale,
+        mask=m_mask,
+    )
+
+
+@triton.jit
 def _contig_gather_sum_kernel(
     y_ptr, pair_dst_ptr, out_ptr, T, N, y_stride_m, out_stride_t,
     TOPK: tl.constexpr, BLOCK_N: tl.constexpr, OUT_BF16: tl.constexpr = False,
@@ -1379,14 +1589,21 @@ def _deepgemm_moe_contiguous_chunk(
     in_graph = torch.cuda.is_current_stream_capturing() or (
         is_in_breakable_cuda_graph() and not _IN_BCG_EAGER_MOE.get()
     )
-    zero_sync = (
-        _supports_contig_neg1(dev)
-        and m_cap <= 220_000
-        and (ep_size <= 2 or in_graph or (E_loc <= 64 and T <= 2560))
+    tail_zs = _TAIL_ZERO_SYNC_MOE.get()
+    zero_sync = _supports_contig_neg1(dev) and (
+        (in_graph and m_cap <= 220_000)
+        or (ep_size <= 2 and T <= 1024 and m_cap <= 220_000)
+        or (E_loc <= 64 and T <= 512 and m_cap <= 65_536)
+        or (tail_zs and E_loc <= 64 and m_cap <= 98_304)
     )
+    use_fused_zs = zero_sync and cursor.ndim == 2
     if zero_sync:
         M_alloc = m_cap
-        m_ind = torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)
+        m_ind = (
+            torch.empty((M_alloc,), dtype=torch.int32, device=dev)
+            if use_fused_zs
+            else torch.full((M_alloc,), -1, dtype=torch.int32, device=dev)
+        )
     else:
         M_alloc = int(total_pad.item())
         if M_alloc == 0:
@@ -1422,18 +1639,42 @@ def _deepgemm_moe_contiguous_chunk(
                 )
             return out
         m_ind = torch.empty((M_alloc,), dtype=torch.int32, device=dev)
-    slot_tok = torch.empty((M_alloc,), dtype=torch.int32, device=dev)
-    slot_score = torch.empty((M_alloc,), dtype=torch.float32, device=dev)
+    # Reuse the persistent shared masked arena during eager MIXED_CTX whenever M_alloc fits,
+    # avoiding dynamic peak bloat during memory profiling and caching-allocator churn.
+    arena = None if in_graph else _DG_MASKED_SCRATCH.get((dev, E_loc, latent, inter))
+    use_arena = arena is not None and M_alloc <= arena["cap_m"] * E_loc
+    if use_arena:
+        slot_tok = arena["slot_tok"][:M_alloc]
+        slot_score = arena["slot_score"][:M_alloc]
+    else:
+        slot_tok = torch.empty((M_alloc,), dtype=torch.int32, device=dev)
+        slot_score = torch.empty((M_alloc,), dtype=torch.float32, device=dev)
     if cursor.ndim == 2:
         blk_s = 2048 if n_pairs >= 65536 else 1024
         _contig_scatter_slots_noatomic_kernel[(cursor.shape[0],)](
             expert_ids, scores, offsets, cursor, pair_dst, slot_tok, slot_score,
             n_pairs, ep_start, E_loc, TOPK=topk, BLOCK=blk_s, num_warps=8,
         )
-        chunks_m = 16 if M_alloc >= 8192 else 4
-        _contig_fill_mind_par_kernel[(E_loc, chunks_m)](
-            counts, offsets, m_ind, slot_tok, slot_score, E_loc, CHUNKS=chunks_m, num_warps=4
-        )
+        if use_fused_zs:
+            chunks_m = 4
+            _contig_fill_mind_zs_kernel[(E_loc * chunks_m + 64,)](
+                counts,
+                offsets,
+                total_pad,
+                m_ind,
+                slot_tok,
+                slot_score,
+                M_alloc,
+                E_loc,
+                CHUNKS=chunks_m,
+                TAIL_BLK=256,
+                num_warps=4,
+            )
+        else:
+            chunks_m = 16 if M_alloc >= 8192 else 4
+            _contig_fill_mind_par_kernel[(E_loc, chunks_m)](
+                counts, offsets, m_ind, slot_tok, slot_score, E_loc, CHUNKS=chunks_m, num_warps=4
+            )
     else:
         _contig_scatter_slots_kernel[(triton.cdiv(n_pairs, 256),)](
             expert_ids, scores, offsets, cursor, pair_dst, slot_tok, slot_score,
@@ -1455,10 +1696,23 @@ def _deepgemm_moe_contiguous_chunk(
             x, xq, sx, T, x.stride(0), xq.stride(0), sx.stride(0), BLOCK_T=bt, num_warps=4
         )
 
-    a1 = torch.empty((M_alloc, latent), dtype=torch.float8_e4m3fn, device=dev)
-    sa1_cm = torch.empty((latent // 128, M_alloc), dtype=torch.float32, device=dev)
+    if use_arena:
+        mp = arena["main_pool"]
+        ap = arena["aux_pool"]
+        h1_off = arena["h1_off"]
+        a1 = mp[: M_alloc * latent].view(torch.float8_e4m3fn).view(M_alloc, latent)
+        sa1_cm = arena["sa1_flat"][: (latent // 128) * M_alloc].view(latent // 128, M_alloc)
+    else:
+        a1 = torch.empty((M_alloc, latent), dtype=torch.float8_e4m3fn, device=dev)
+        sa1_cm = torch.empty((latent // 128, M_alloc), dtype=torch.float32, device=dev)
     total_kb = latent // 128
-    if M_alloc >= 4096 and total_kb >= 2 and (total_kb % 2 == 0):
+    if zero_sync and total_kb >= 2 and (total_kb % 2 == 0):
+        _contig_scatter_fp8_v2_zs_kernel[(triton.cdiv(M_alloc, 64), total_kb // 2)](
+            xq, sx, slot_tok, m_ind, total_pad, a1, sa1_cm, M_alloc,
+            xq.stride(0), sx.stride(0), a1.stride(0), sa1_cm.stride(0),
+            BLOCK_M=64, K_UNROLL=2, TOTAL_KB=total_kb, num_warps=8,
+        )
+    elif M_alloc >= 4096 and total_kb >= 2 and (total_kb % 2 == 0):
         _contig_scatter_fp8_v2_kernel[(triton.cdiv(M_alloc, 64), total_kb // 2)](
             xq, sx, slot_tok, m_ind, a1, sa1_cm, M_alloc,
             xq.stride(0), sx.stride(0), a1.stride(0), sa1_cm.stride(0),
@@ -1474,21 +1728,38 @@ def _deepgemm_moe_contiguous_chunk(
     del slot_tok
     if x_fp8 is None:
         del xq, sx
-    h1 = torch.empty((M_alloc, inter), dtype=torch.bfloat16, device=dev)
+    if use_arena:
+        h1 = mp[h1_off : h1_off + M_alloc * inter * 2].view(torch.bfloat16).view(M_alloc, inter)
+    else:
+        h1 = torch.empty((M_alloc, inter), dtype=torch.bfloat16, device=dev)
     _dg_grouped_contig(deep_gemm, (a1, sa1_cm.t()), (up_w_128, up_s_128), h1, m_ind, M_alloc)
     del a1, sa1_cm
 
     # 2. Linear coalesced clamped-ReLU^2 * score + 1x128 quant (skips m_ind < 0 blocks & negative tanh)
-    a2 = torch.empty((M_alloc, inter), dtype=torch.float8_e4m3fn, device=dev)
-    sa2_cm = torch.empty((inter // 128, M_alloc), dtype=torch.float32, device=dev)
+    if use_arena:
+        a2 = ap[: M_alloc * inter].view(torch.float8_e4m3fn).view(M_alloc, inter)
+        sa2_cm = arena["sa2_flat"][: (inter // 128) * M_alloc].view(inter // 128, M_alloc)
+    else:
+        a2 = torch.empty((M_alloc, inter), dtype=torch.float8_e4m3fn, device=dev)
+        sa2_cm = torch.empty((inter // 128, M_alloc), dtype=torch.float32, device=dev)
     bm = 32
-    _contig_act_quant_linear_1x128_kernel[(triton.cdiv(M_alloc, bm), inter // 128)](
-        h1, slot_score, m_ind, a2, sa2_cm, M_alloc,
-        h1.stride(0), a2.stride(0), sa2_cm.stride(0),
-        CLAMP=float(clamp), INV_CLAMP=float(1.0 / clamp), BLOCK_M=bm, num_warps=4,
-    )
+    if zero_sync:
+        _contig_act_quant_linear_1x128_zs_kernel[(triton.cdiv(M_alloc, bm), inter // 128)](
+            h1, slot_score, m_ind, total_pad, a2, sa2_cm, M_alloc,
+            h1.stride(0), a2.stride(0), sa2_cm.stride(0),
+            CLAMP=float(clamp), INV_CLAMP=float(1.0 / clamp), BLOCK_M=bm, num_warps=4,
+        )
+    else:
+        _contig_act_quant_linear_1x128_kernel[(triton.cdiv(M_alloc, bm), inter // 128)](
+            h1, slot_score, m_ind, a2, sa2_cm, M_alloc,
+            h1.stride(0), a2.stride(0), sa2_cm.stride(0),
+            CLAMP=float(clamp), INV_CLAMP=float(1.0 / clamp), BLOCK_M=bm, num_warps=4,
+        )
     del h1, slot_score
-    y2 = torch.empty((M_alloc, latent), dtype=torch.bfloat16, device=dev)
+    if use_arena:
+        y2 = mp[: M_alloc * latent * 2].view(torch.bfloat16).view(M_alloc, latent)
+    else:
+        y2 = torch.empty((M_alloc, latent), dtype=torch.bfloat16, device=dev)
     _dg_grouped_contig(deep_gemm, (a2, sa2_cm.t()), (dn_w_128, dn_s_128), y2, m_ind, M_alloc)
     del a2, sa2_cm, m_ind
 
@@ -1543,6 +1814,8 @@ def deepgemm_moe_contiguous_sm90(
     # chunk=32768 (EP8) / 16384 (EP4) avoids 8x redundant weight reads (3.46x faster on H200 SXM).
     if in_graph:
         chunk = 4096 if ep_size >= 4 else 16384
+    elif _TAIL_ZERO_SYNC_MOE.get() and E_loc <= 64:
+        chunk = 8192
     elif ep_size >= 8:
         chunk = 65536
     else:

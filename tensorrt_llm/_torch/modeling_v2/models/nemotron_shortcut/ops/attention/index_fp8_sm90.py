@@ -662,7 +662,7 @@ def index_scores_fp8_sm90(
             if logits.shape[1] >= 131072 and 1 <= num_tiles <= 32:
                 bal_bn = 128
                 bal_ctas = 528
-                bal_stages = 4 if num_stages is None else num_stages
+                bal_stages = (5 if num_tiles >= 14 else 4) if num_stages is None else num_stages
                 _index_scores_fp8_balanced_decode_sm90_kernel[(bal_ctas,)](
                     q,
                     q.stride(0),

@@ -27,6 +27,7 @@ from .mxfp8_deepgemm_moe_sm90 import (
     _contig_gather_sum_kernel,
     _contig_scatter_slots_kernel,
     _contig_scatter_slots_noatomic_kernel,
+    _get_bf16_shared_masked_scratch,
     _masked_assign_slots_v2_kernel,
     _masked_gather_sum_reset_kernel,
     _tanh_approx_sm90,
@@ -280,8 +281,10 @@ def _alloc_bf16_entry(
 
 
 def _get_bf16_masked_scratch(
-    dev: torch.device, E_loc: int, max_m: int, K: int, N: int, n_pairs: int
+    dev: torch.device, E_loc: int, max_m: int, K: int, N: int, n_pairs: int, T: int = 1
 ) -> dict[str, torch.Tensor]:
+    if K % 128 == 0 and N % 128 == 0:
+        return _get_bf16_shared_masked_scratch(dev, E_loc, max_m, K, N, n_pairs, T)
     if torch.cuda.is_current_stream_capturing():
         b = _alloc_bf16_entry(dev, E_loc, max_m, K, N, n_pairs)
     else:
@@ -637,12 +640,12 @@ def bf16_grouped_experts_sm90(
         scores = scores.contiguous()
     topk = expert_ids.shape[1]
     n_pairs = T * topk
-    use_dg = T >= 80 and _has_dg_bf16_masked()
+    use_dg = T >= 176 and _has_dg_bf16_masked()
     # Top-k experts per token are distinct, so cnt_e <= T <= max_m holds for all routing distributions.
     # DeepGEMM masked BF16 TMA requires max_m aligned to 128; Triton 3D path only needs 16.
     align_m = 128 if use_dg else 16
     max_m = max(align_m, ((T + align_m - 1) // align_m) * align_m)
-    b = _get_bf16_masked_scratch(dev, E_loc, max_m, K, N, n_pairs)
+    b = _get_bf16_masked_scratch(dev, E_loc, max_m, K, N, n_pairs, T)
     masked_m = b["masked_m"]
     pair_e, pair_slot = b["pair_e"], b["pair_slot"]
     slot_tok, slot_score = b["slot_tok"], b["slot_score"]
@@ -708,8 +711,10 @@ def bf16_grouped_experts_sm90(
     else:
         if T <= 32:
             bm, bn, bk, nw = 16, 64, 128, 4
-        elif T <= 128:
+        elif T <= 64:
             bm, bn, bk, nw = 32, 64, 128, 4
+        elif T <= 175:
+            bm, bn, bk, nw = 32, 128, 128, 4
         else:
             bm, bn, bk, nw = 64, 128, 64, 8
         n_mt = triton.cdiv(max_m, bm)

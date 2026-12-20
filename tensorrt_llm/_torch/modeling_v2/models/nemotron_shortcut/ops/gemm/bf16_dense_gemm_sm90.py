@@ -37,7 +37,7 @@ def can_use_bf16_dense_gemm_sm90(M: int, N: int, K: int) -> bool:
     if N >= 16384:
         return M <= 80 and K >= 4096
     if M > 64:
-        return False
+        return M <= 80 and N >= 6144 and 4096 <= K <= 8192
     if N > 8448:
         return K >= 3072
     if N >= 5632:
@@ -47,6 +47,64 @@ def can_use_bf16_dense_gemm_sm90(M: int, N: int, K: int) -> bool:
     if _USE_SM90_BF16_DENSE_FSK and 1024 <= N <= 2048 and K >= 4096 and (N % 64) == 0:
         return M <= 48 if N == 1024 else M <= 32
     return False
+
+
+@triton.jit
+def _bf16_gemm_dual80_sk1_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    xs0,
+    ws0,
+    os0,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    BM1: tl.constexpr,
+):
+    """Single-weight-read flipped WGMMA for 64 < M <= 80 (tiles 64 + BM1 rows per CTA)."""
+    pid_n = tl.program_id(0)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    n_mask = offs_n < N
+    offs_m0 = tl.arange(0, 64)
+    offs_m1 = 64 + tl.arange(0, BM1)
+    m0_mask = offs_m0 < M
+    m1_mask = offs_m1 < M
+    acc0 = tl.zeros((BN, 64), dtype=tl.float32)
+    acc1 = tl.zeros((BN, BM1), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        offs_k = k0 + tl.arange(0, BK)
+        k_mask = offs_k < K
+        w = tl.load(
+            w_ptr + offs_n[:, None].to(tl.int64) * ws0 + offs_k[None, :],
+            mask=n_mask[:, None] & k_mask[None, :],
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        x0 = tl.load(
+            x_ptr + offs_m0[:, None].to(tl.int64) * xs0 + offs_k[None, :],
+            mask=m0_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+        x1 = tl.load(
+            x_ptr + offs_m1[:, None].to(tl.int64) * xs0 + offs_k[None, :],
+            mask=m1_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+        acc0 = tl.dot(w, tl.trans(x0), acc=acc0, out_dtype=tl.float32)
+        acc1 = tl.dot(w, tl.trans(x1), acc=acc1, out_dtype=tl.float32)
+    tl.store(
+        out_ptr + offs_m0[:, None].to(tl.int64) * os0 + offs_n[None, :],
+        tl.trans(acc0).to(tl.bfloat16),
+        mask=m0_mask[:, None] & n_mask[None, :],
+    )
+    tl.store(
+        out_ptr + offs_m1[:, None].to(tl.int64) * os0 + offs_n[None, :],
+        tl.trans(acc1).to(tl.bfloat16),
+        mask=m1_mask[:, None] & n_mask[None, :],
+    )
 
 
 @triton.jit
@@ -251,6 +309,26 @@ def bf16_dense_gemm_sm90(x: torch.Tensor, weight_nk: torch.Tensor) -> torch.Tens
             BK=bk,
             SK=sk,
             num_warps=4,
+            num_stages=4,
+        )
+        return out
+
+    if 64 < M <= 80 and N >= 6144 and 4096 <= K <= 8192:
+        bn, nw = (128, 8) if N > 8448 else (64, 4)
+        _bf16_gemm_dual80_sk1_kernel[(triton.cdiv(N, bn),)](
+            x,
+            weight_nk,
+            out,
+            M,
+            N,
+            K,
+            x.stride(0),
+            weight_nk.stride(0),
+            out.stride(0),
+            BN=bn,
+            BK=128,
+            BM1=16,
+            num_warps=nw,
             num_stages=4,
         )
         return out
