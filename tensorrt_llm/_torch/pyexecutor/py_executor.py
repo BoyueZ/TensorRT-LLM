@@ -1363,6 +1363,8 @@ class PyExecutor:
             os.environ.get("TLLM_ADP_PREFILL_ZERO_GEN_CADENCE", "0") or 0)
         self._adp_prefill_zero_gen_min_total_gen = int(
             os.environ.get("TLLM_ADP_PREFILL_ZERO_GEN_MIN_TOTAL_GEN", "4") or 4)
+        self._adp_prefill_zero_gen_max_total_gen = int(
+            os.environ.get("TLLM_ADP_PREFILL_ZERO_GEN_MAX_TOTAL_GEN", "0") or 0)
         if self.attention_dp_enable_balance:
             adp_cfg = self.llm_args.attention_dp_config
             assert adp_cfg is not None
@@ -12085,6 +12087,9 @@ class PyExecutor:
                   and min_gen < self.attention_dp_prefill_cadence_min_gen_requests
                   and sum(row[1] for row in dp_stats)
                   >= self._adp_prefill_zero_gen_min_total_gen
+                  and (self._adp_prefill_zero_gen_max_total_gen <= 0
+                       or sum(row[1] for row in dp_stats)
+                       <= self._adp_prefill_zero_gen_max_total_gen)
                   and (self.adp_prefill_cadence_step %
                        self._adp_prefill_zero_gen_cadence) != 0):
                 set_hold(True)

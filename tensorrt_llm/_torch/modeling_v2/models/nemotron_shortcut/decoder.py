@@ -80,6 +80,7 @@ _USE_SM90_LAMPORT = os.environ.get("TLLM_SHORTCUT_SM90_LAMPORT", "1") != "0"
 _USE_SM90_MOE_OVERLAP = os.environ.get("TLLM_SHORTCUT_SM90_MOE_OVERLAP", "1") != "0"
 _USE_SM90_DEP_SHARDED_HEAD = os.environ.get("TLLM_SHORTCUT_SM90_DEP_SHARDED_HEAD", "1") != "0"
 _USE_SM90_CUTE_BF16_GEMV = os.environ.get("TLLM_SHORTCUT_SM90_CUTE_BF16_GEMV", "1") != "0"
+_USE_SM90_BF16_DENSE_GEMM = os.environ.get("TLLM_SHORTCUT_SM90_BF16_DENSE_GEMM", "1") != "0"
 _USE_SM90_FUSE_TP_WR = os.environ.get("TLLM_SHORTCUT_SM90_FUSE_TP_WR", "1") != "0"
 _USE_BREAKABLE_PREFILL = os.environ.get("TLLM_SHORTCUT_BREAKABLE_PREFILL", "1") != "0"
 _USE_BCG_MOE_OVERLAP = os.environ.get("TLLM_SHORTCUT_BCG_MOE_OVERLAP", "1") != "0"
@@ -198,12 +199,24 @@ def _project_bf16_sm90(
         and out_dtype is None
         and 1 <= x.shape[0] <= 3
         and x.shape[1] >= 2048
+        and weight_nk.shape[0] <= 2048
         and x.dtype == torch.bfloat16
         and x.is_cuda
     ):
         from .ops.gemm.mxfp8_cute_sm90 import bf16_cute_dense_gemv_sm90
 
         return bf16_cute_dense_gemv_sm90(x.contiguous(), weight_nk)
+    if (
+        _USE_SM90_BF16_DENSE_GEMM
+        and out_dtype is None
+        and 1 <= x.shape[0] <= 64
+        and x.shape[1] >= 1024
+        and x.dtype == torch.bfloat16
+        and x.is_cuda
+    ):
+        from .ops.gemm.bf16_dense_gemm_sm90 import bf16_dense_gemm_sm90
+
+        return bf16_dense_gemm_sm90(x, weight_nk)
     return cublas_mm(x, weight, out_dtype=out_dtype)
 
 
@@ -735,7 +748,7 @@ class ShortcutDecoder(DecoderModel):
         weight = self.w[name]
         if weight.ndim == 2:
             if (
-                _USE_SM90_CUTE_BF16_GEMV
+                (_USE_SM90_BF16_DENSE_GEMM or _USE_SM90_CUTE_BF16_GEMV)
                 and not self.batch_invariant
                 and weight.dtype == torch.bfloat16
                 and weight.shape[0] >= 1024
@@ -3011,6 +3024,10 @@ class TpDraftHeadSm90:
             from .ops.gemm.mxfp8_cute_sm90 import bf16_cute_dense_gemv_sm90
 
             shard_out = bf16_cute_dense_gemv_sm90(x.contiguous(), w)
+        elif _USE_SM90_BF16_DENSE_GEMM and 4 <= m <= 64 and w.shape[0] >= 16384:
+            from .ops.gemm.bf16_dense_gemm_sm90 import bf16_dense_gemm_sm90
+
+            shard_out = bf16_dense_gemm_sm90(x, w)
         else:
             from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 

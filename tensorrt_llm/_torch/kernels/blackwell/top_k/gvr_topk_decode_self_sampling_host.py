@@ -1638,6 +1638,17 @@ def _route_16bit(
             return _halve_u_streaming_16bit(_clus_plan_bf16(b, n, npad, k, 4, wave), b, n, k)
         if k == 2048 and b in (16, 32) and n >= 163000 and cluster_fits(4, b, num_sms, sm_version):
             return _halve_u_streaming_16bit(_clus_plan_bf16(b, n, npad, k, 4, wave), b, n, k)
+        if (
+            sm_version == 90
+            and k == 2048
+            and 16 <= b <= 66
+            and ((b > 32 and n >= 65536) or n >= 131072)
+        ):
+            for _cs in (4, 3, 2):
+                if cluster_fits(_cs, b, num_sms, sm_version):
+                    return _halve_u_streaming_16bit(
+                        _clus_plan_bf16(b, n, npad, k, _cs, wave), b, n, k
+                    )
     override = _route_override_16bit(b, n, npad, k, plan["kernel"], dtype, num_sms, sm_version)
     if override is not None:
         return override

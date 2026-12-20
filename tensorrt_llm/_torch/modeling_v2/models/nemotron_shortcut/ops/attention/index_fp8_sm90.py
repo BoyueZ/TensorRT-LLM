@@ -461,6 +461,7 @@ def _index_scores_fp8_balanced_decode_sm90_kernel(
                 qt = tl.clamp(qf * q_inv[:, None], -_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(
                     tl.float8e4nv
                 )
+                qt_t = tl.trans(qt)
 
                 bt_row = offsets + b * offsets_stride
                 min_len = tl.minimum(tl.min(tl.where(row_ok, lens, ext), axis=0), ext)
@@ -506,7 +507,7 @@ def _index_scores_fp8_balanced_decode_sm90_kernel(
                         )
                     k_fp8 = tl.reshape(k_fp8_3d, (BN, D))
                     k_scale = tl.reshape(k_scale_2d, (BN,))
-                    s = tl.dot(qt, tl.trans(k_fp8), out_dtype=tl.float32)
+                    s = tl.trans(tl.dot(k_fp8, qt_t, out_dtype=tl.float32))
                     s = s * (q_scale[:, None] * k_scale[None, :])
                     out_s = s.to(tl.bfloat16) if OUT_BF16 else s
                     tl.store(
@@ -551,7 +552,7 @@ def _index_scores_fp8_balanced_decode_sm90_kernel(
                     )
                     k_fp8 = tl.reshape(k_fp8_3d, (BN, D))
                     k_scale = tl.reshape(k_scale_2d, (BN,))
-                    s = tl.dot(qt, tl.trans(k_fp8), out_dtype=tl.float32)
+                    s = tl.trans(tl.dot(k_fp8, qt_t, out_dtype=tl.float32))
                     s = s * (q_scale[:, None] * k_scale[None, :])
                     out_s = s.to(tl.bfloat16) if OUT_BF16 else s
                     tl.store(
@@ -659,10 +660,9 @@ def index_scores_fp8_sm90(
         max_tiles = max(1, triton.cdiv(logits.shape[1], bn))
         if is_decode:
             if logits.shape[1] >= 131072 and 1 <= num_tiles <= 32:
-                use_bal_bn256 = num_tiles >= 5 and tpb <= 256 and (256 % tpb) == 0
-                bal_bn = 256 if use_bal_bn256 else 128
-                bal_ctas = 792 if use_bal_bn256 else 528
-                bal_stages = 3 if num_stages is None else num_stages
+                bal_bn = 128
+                bal_ctas = 528
+                bal_stages = 4 if num_stages is None else num_stages
                 _index_scores_fp8_balanced_decode_sm90_kernel[(bal_ctas,)](
                     q,
                     q.stride(0),
