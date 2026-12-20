@@ -20,7 +20,33 @@ import triton.language as tl
 
 _USE_SM90_BF16_DENSE_GEMM = os.environ.get("TLLM_SHORTCUT_SM90_BF16_DENSE_GEMM", "1") != "0"
 _USE_SM90_BF16_DENSE_FSK = os.environ.get("TLLM_SHORTCUT_SM90_BF16_DENSE_FSK", "1") != "0"
-_FSK_SCRATCH: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_FSK_POOL: dict[tuple[torch.device, int], tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]] = {}
+_FSK_SIDE_STREAMS: set[int] = set()
+
+
+def register_bf16_fsk_side_stream(stream: torch.cuda.Stream) -> None:
+    """Register a concurrent side stream so FSK uses a dedicated scratch slot without races."""
+    _FSK_SIDE_STREAMS.add(int(stream.cuda_stream))
+    _ensure_fsk_pool(stream.device, 6, 64, 2048)
+
+
+def can_use_bf16_dense_gemm_sm90(M: int, N: int, K: int) -> bool:
+    """Return True iff Flipped-WGMMA SM90 beats cuBLASLt under H200 CUDAGraph."""
+    if not _USE_SM90_BF16_DENSE_GEMM or M <= 0 or K < 1024 or (K % 128) != 0:
+        return False
+    if N >= 16384:
+        return M <= 80 and K >= 4096
+    if M > 64:
+        return False
+    if N > 8448:
+        return K >= 3072
+    if N >= 5632:
+        return M <= 32 if K >= 12288 else True
+    if N >= 4096:
+        return K >= 4096 and (M <= 32 or M >= 48)
+    if _USE_SM90_BF16_DENSE_FSK and 1024 <= N <= 2048 and K >= 4096 and (N % 64) == 0:
+        return M <= 48 if N == 1024 else M <= 32
+    return False
 
 
 @triton.jit
@@ -149,31 +175,49 @@ def _bf16_gemm_flipped_sk_fused_kernel(
         )
 
 
+def _ensure_fsk_pool(
+    dev: torch.device, sk: int, cap_m: int, cap_n: int
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None:
+    key = (dev, sk)
+    pool = _FSK_POOL.get(key)
+    if pool is not None and pool[0][0].shape[1] >= cap_m and pool[0][0].shape[2] >= cap_n:
+        return pool
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    cap_tiles = ((cap_m + 15) // 16) * ((cap_n + 63) // 64)
+    new_pool = (
+        (
+            torch.empty((sk, cap_m, cap_n), dtype=torch.float32, device=dev),
+            torch.zeros((cap_tiles,), dtype=torch.int32, device=dev),
+        ),
+        (
+            torch.empty((sk, cap_m, cap_n), dtype=torch.float32, device=dev),
+            torch.zeros((cap_tiles,), dtype=torch.int32, device=dev),
+        ),
+    )
+    _FSK_POOL[key] = new_pool
+    return new_pool
+
+
 def _get_fsk_scratch(
     dev: torch.device, sk: int, max_m: int, max_n: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # Always allocate fixed graph-safe capacity sized for N<=2048, M<=64, SK<=6 (~3 MB total).
+    # Reuse pre-zeroed persistent main/side scratch slots (zero torch.zeros nodes in CUDA Graph!).
     cap_m = max(64, max_m)
     cap_n = max(2048, max_n)
-    cap_tiles = ((cap_m + 15) // 16) * ((cap_n + 63) // 64)
-    if torch.cuda.is_current_stream_capturing():
+    pool = _ensure_fsk_pool(dev, sk, cap_m, cap_n)
+    if pool is None:
+        cap_tiles = ((cap_m + 15) // 16) * ((cap_n + 63) // 64)
         return (
             torch.empty((sk, cap_m, cap_n), dtype=torch.float32, device=dev),
             torch.zeros((cap_tiles,), dtype=torch.int32, device=dev),
         )
-    key = (dev, sk)
-    entry = _FSK_SCRATCH.get(key)
-    if entry is None or entry[0].shape[1] < cap_m or entry[0].shape[2] < cap_n:
-        part = torch.empty((sk, cap_m, cap_n), dtype=torch.float32, device=dev)
-        flag = torch.zeros((cap_tiles,), dtype=torch.int32, device=dev)
-        if entry is None:
-            _FSK_SCRATCH[key] = (part, flag)
-        return part, flag
-    return entry
+    sid = int(torch.cuda.current_stream(dev).cuda_stream)
+    return pool[1 if sid in _FSK_SIDE_STREAMS else 0]
 
 
 def bf16_dense_gemm_sm90(x: torch.Tensor, weight_nk: torch.Tensor) -> torch.Tensor:
-    """Flipped-WGMMA BF16 dense GEMM for 1 <= M <= 64 on Hopper SM90."""
+    """Flipped-WGMMA BF16 dense GEMM for 1 <= M <= 80 on Hopper SM90."""
     if x.stride(1) != 1:
         x = x.contiguous()
     M, K = x.shape
@@ -182,8 +226,8 @@ def bf16_dense_gemm_sm90(x: torch.Tensor, weight_nk: torch.Tensor) -> torch.Tens
     if M == 0:
         return out
 
-    bm = 16 if M <= 16 else (32 if M <= 32 else 64)
     if _USE_SM90_BF16_DENSE_FSK and N <= 2048 and K >= 4096 and (N % 64) == 0:
+        bm = 16 if M <= 16 else (32 if M <= 32 else 64)
         bn, bk, sk = 64, 128, 6
         part, flag = _get_fsk_scratch(x.device, sk, M, N)
         n_tiles = triton.cdiv(N, bn)
@@ -211,7 +255,20 @@ def bf16_dense_gemm_sm90(x: torch.Tensor, weight_nk: torch.Tensor) -> torch.Tens
         )
         return out
 
-    bn = 128 if (N >= 11264 and K >= 4096) else 64
+    if N >= 16384:
+        if M <= 16:
+            bm, bn, nw, ns = 16, 128, 4, 4
+        elif M <= 32:
+            bm, bn, nw, ns = 32, 128, 4, 4
+        elif M <= 64:
+            bm, bn, nw, ns = 64, 128, 8, 4
+        else:
+            bm, bn, nw, ns = 128, 128, 8, 3
+    else:
+        bm = 16 if M <= 16 else (32 if M <= 32 else 64)
+        # Keep <= 132 CTAs on H200 (132*64 = 8448) to avoid the 2-wave occupancy cliff.
+        bn = 128 if N > 8448 else 64
+        nw, ns = 4, 4
     bk = 128
     _bf16_gemm_flipped_sk1_kernel[(triton.cdiv(N, bn), triton.cdiv(M, bm))](
         x,
@@ -226,7 +283,7 @@ def bf16_dense_gemm_sm90(x: torch.Tensor, weight_nk: torch.Tensor) -> torch.Tens
         BM=bm,
         BN=bn,
         BK=bk,
-        num_warps=4,
-        num_stages=4,
+        num_warps=nw,
+        num_stages=ns,
     )
     return out

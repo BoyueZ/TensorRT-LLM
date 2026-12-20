@@ -209,14 +209,18 @@ def _project_bf16_sm90(
     if (
         _USE_SM90_BF16_DENSE_GEMM
         and out_dtype is None
-        and 1 <= x.shape[0] <= 64
+        and 1 <= x.shape[0] <= 80
         and x.shape[1] >= 1024
         and x.dtype == torch.bfloat16
         and x.is_cuda
     ):
-        from .ops.gemm.bf16_dense_gemm_sm90 import bf16_dense_gemm_sm90
+        from .ops.gemm.bf16_dense_gemm_sm90 import (
+            bf16_dense_gemm_sm90,
+            can_use_bf16_dense_gemm_sm90,
+        )
 
-        return bf16_dense_gemm_sm90(x, weight_nk)
+        if can_use_bf16_dense_gemm_sm90(x.shape[0], weight_nk.shape[0], x.shape[1]):
+            return bf16_dense_gemm_sm90(x, weight_nk)
     return cublas_mm(x, weight, out_dtype=out_dtype)
 
 
@@ -858,9 +862,11 @@ class ShortcutDecoder(DecoderModel):
                     )
                 if _USE_SM90_MOE_OVERLAP and self._moe_stream is None and len(self._layers) > 0:
                     self._moe_stream = torch.cuda.Stream(device=dev)
+                    from .ops.gemm.bf16_dense_gemm_sm90 import register_bf16_fsk_side_stream
                     from .ops.gemm.mxfp8_sm90 import register_dense128_side_stream
 
                     register_dense128_side_stream(self._moe_stream)
+                    register_bf16_fsk_side_stream(self._moe_stream)
                     self._fork_evs = [torch.cuda.Event() for _ in range(len(self._layers))]
                     self._join_evs = [torch.cuda.Event() for _ in range(len(self._layers))]
                     self._mtp_fork_ev = torch.cuda.Event()
@@ -3024,7 +3030,7 @@ class TpDraftHeadSm90:
             from .ops.gemm.mxfp8_cute_sm90 import bf16_cute_dense_gemv_sm90
 
             shard_out = bf16_cute_dense_gemv_sm90(x.contiguous(), w)
-        elif _USE_SM90_BF16_DENSE_GEMM and 4 <= m <= 64 and w.shape[0] >= 16384:
+        elif _USE_SM90_BF16_DENSE_GEMM and 4 <= m <= 80 and w.shape[0] >= 16384:
             from .ops.gemm.bf16_dense_gemm_sm90 import bf16_dense_gemm_sm90
 
             shard_out = bf16_dense_gemm_sm90(x, w)
