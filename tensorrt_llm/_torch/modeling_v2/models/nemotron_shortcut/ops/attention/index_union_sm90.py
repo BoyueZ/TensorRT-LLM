@@ -157,6 +157,48 @@ if _HAS_CUTE_HASH:
         )
 
     @dsl_user_op
+    def _st_s_v4_i32(smem_addr: Int32, val: Int32, *, loc=None, ip=None):
+        v = Int32(val).ir_value(loc=loc, ip=ip)
+        llvm.inline_asm(
+            res=None,
+            operands_=[Int32(smem_addr).ir_value(loc=loc, ip=ip), v, v, v, v],
+            asm_string="st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
+            constraints="r,r,r,r,r",
+            has_side_effects=True,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _st_s_vol_s16(smem_addr: Int32, val: Int32, *, loc=None, ip=None):
+        llvm.inline_asm(
+            res=None,
+            operands_=[Int32(smem_addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
+            asm_string="{ .reg .s16 r16; cvt.s16.s32 r16, $1; st.volatile.shared.s16 [$0], r16; }",
+            constraints="r,r",
+            has_side_effects=True,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def _ld_s_vol_s16(smem_addr: Int32, *, loc=None, ip=None) -> Int32:
+        return Int32(
+            llvm.inline_asm(
+                res=T.i32(),
+                operands_=[Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+                asm_string="{ .reg .s16 r16; ld.volatile.shared.s16 r16, [$1]; cvt.s32.s16 $0, r16; }",
+                constraints="=r,r",
+                has_side_effects=True,
+                asm_dialect=llvm.AsmDialect.AD_ATT,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
+    @dsl_user_op
     def _st_s_vol_i32(smem_addr: Int32, val: Int32, *, loc=None, ip=None):
         llvm.inline_asm(
             res=None,
@@ -318,14 +360,17 @@ if _HAS_CUTE_HASH:
 
     @functools.lru_cache(maxsize=16)
     def _compile_mtp_union_hash(w: int, topk: int):
+        from ..moe.tp_nvls_sm90 import _FastCuteLauncher
+
         k = MtpUnionHashSm90Kernel(w=w, topk=topk)
         k.kernel.set_name_prefix(
             MtpUnionHashSm90Kernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
         )
         s = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False)
-        return cute.compile(
+        fn = cute.compile(
             k, Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int32(0), s
         )
+        return _FastCuteLauncher(fn, ("i64",) * 7 + ("i32",))
 
     class PrefillUnionHashSm90Kernel:
         """O(1)-in-seqlen SMEM open-addressing hash union for ragged prefill tiles (bq <= 4)."""
@@ -334,8 +379,10 @@ if _HAS_CUTE_HASH:
             self.bq = bq
             self.topk = topk
             self.table_size = 1 << (max(2 * bq * topk, 16) - 1).bit_length()
+            self.slot_words = (self.table_size + 1) // 2
             self.mask_words = (bq * topk + 3) // 4
-            self.threads = 256
+            self.mask_words_v4 = ((self.mask_words + 3) // 4) * 4
+            self.threads = 512 if (topk % 512 == 0 and self.table_size >= 4096) else 256
 
         @cute.jit
         def __call__(
@@ -385,8 +432,8 @@ if _HAS_CUTE_HASH:
 
             smem = _SmemAllocator()
             ht_key = smem.allocate_tensor(Int32, cute.make_layout((self.table_size,)), byte_alignment=16)
-            ht_slot = smem.allocate_tensor(Int32, cute.make_layout((self.table_size,)), byte_alignment=16)
-            sm_mask = smem.allocate_tensor(Int32, cute.make_layout((self.mask_words,)), byte_alignment=16)
+            ht_slot = smem.allocate_tensor(Int32, cute.make_layout((self.slot_words,)), byte_alignment=16)
+            sm_mask = smem.allocate_tensor(Int32, cute.make_layout((self.mask_words_v4,)), byte_alignment=16)
             sm_cnt = smem.allocate_tensor(Int32, cute.make_layout((4,)), byte_alignment=16)
 
             key_base = ht_key.iterator.toint()
@@ -397,14 +444,18 @@ if _HAS_CUTE_HASH:
             tmask = Int32(self.table_size - 1)
             empty_k = Int32(-1)
 
-            for it in cutlass.range_constexpr(self.table_size // self.threads):
-                i = it * self.threads + tid
-                _st_s_i32(key_base + i * Int32(4), empty_k)
-                _st_s_i32(slot_base + i * Int32(4), empty_k)
-            for it in cutlass.range_constexpr((self.mask_words + self.threads - 1) // self.threads):
-                i = it * self.threads + tid
-                if i < self.mask_words:
-                    _st_s_i32(mask_base + i * Int32(4), Int32(0))
+            for it in cutlass.range_constexpr((self.table_size + self.threads * 4 - 1) // (self.threads * 4)):
+                wi = (it * self.threads + tid) * Int32(4)
+                if wi < Int32(self.table_size):
+                    _st_s_v4_i32(key_base + wi * Int32(4), empty_k)
+            for it in cutlass.range_constexpr((self.slot_words + self.threads * 4 - 1) // (self.threads * 4)):
+                wi = (it * self.threads + tid) * Int32(4)
+                if wi < Int32(self.slot_words):
+                    _st_s_v4_i32(slot_base + wi * Int32(4), empty_k)
+            for it in cutlass.range_constexpr((self.mask_words_v4 + self.threads * 4 - 1) // (self.threads * 4)):
+                wi = (it * self.threads + tid) * Int32(4)
+                if wi < Int32(self.mask_words_v4):
+                    _st_s_v4_i32(mask_base + wi * Int32(4), Int32(0))
             if tid == 0:
                 _st_s_i32(cnt_base, Int32(0))
             cute.arch.sync_threads()
@@ -433,13 +484,13 @@ if _HAS_CUTE_HASH:
                                     old = _atom_shared_cas_i32(key_base + h * Int32(4), empty_k, pos)
                                     if old == empty_k:
                                         slot = _atom_shared_add_i32(cnt_base, Int32(1))
-                                        _st_s_vol_i32(slot_base + h * Int32(4), slot)
+                                        _st_s_vol_s16(slot_base + h * Int32(2), slot)
                                         _st_g_i32(u_row + Int64(slot) * Int64(4), pos)
                                         done = Int32(1)
                                     elif old == pos:
-                                        slot = _ld_s_vol_i32(slot_base + h * Int32(4))
+                                        slot = _ld_s_vol_s16(slot_base + h * Int32(2))
                                         while slot < Int32(0):
-                                            slot = _ld_s_vol_i32(slot_base + h * Int32(4))
+                                            slot = _ld_s_vol_s16(slot_base + h * Int32(2))
                                         done = Int32(1)
                                     else:
                                         h = (h + Int32(1)) & tmask
@@ -466,12 +517,14 @@ if _HAS_CUTE_HASH:
 
     @functools.lru_cache(maxsize=16)
     def _compile_prefill_union_hash(bq: int, topk: int):
+        from ..moe.tp_nvls_sm90 import _FastCuteLauncher
+
         k = PrefillUnionHashSm90Kernel(bq=bq, topk=topk)
         k.kernel.set_name_prefix(
             PrefillUnionHashSm90Kernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
         )
         s = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False)
-        return cute.compile(
+        fn = cute.compile(
             k,
             Int64(0),
             Int64(0),
@@ -486,6 +539,7 @@ if _HAS_CUTE_HASH:
             Int32(0),
             s,
         )
+        return _FastCuteLauncher(fn, ("i64",) * 10 + ("i32",))
 
 
 def can_prefill_union_hash_sm90(bq: int, topk: int) -> bool:
@@ -506,24 +560,24 @@ def prefill_union_hash_sm90(
     num_tiles = tile_starts.numel()
     if num_tiles == 0:
         return union_count
-    from cuda.bindings import driver as _drv
 
     topk = indices.shape[1]
-    fn = _compile_prefill_union_hash(bq, topk)
-    stream = _drv.CUstream(torch.cuda.current_stream(indices.device).cuda_stream)
-    fn(
-        Int64(indices.data_ptr()),
-        Int64(indices.stride(0)),
-        Int64(lengths.data_ptr()),
-        Int64(tile_starts.data_ptr()),
-        Int64(tile_sizes.data_ptr()),
-        Int64(union.data_ptr()),
-        Int64(union.stride(0)),
-        Int64(union_mask.data_ptr()),
-        Int64(union_mask.stride(0)),
-        Int64(union_count.data_ptr()),
-        Int32(num_tiles),
-        stream,
+    launcher = _compile_prefill_union_hash(bq, topk)
+    launcher.launch(
+        (
+            indices.data_ptr(),
+            indices.stride(0),
+            lengths.data_ptr(),
+            tile_starts.data_ptr(),
+            tile_sizes.data_ptr(),
+            union.data_ptr(),
+            union.stride(0),
+            union_mask.data_ptr(),
+            union_mask.stride(0),
+            union_count.data_ptr(),
+            num_tiles,
+        ),
+        torch.cuda.current_stream(indices.device).cuda_stream,
     )
     return union_count
 
@@ -542,20 +596,19 @@ def mtp_union_hash_sm90(
     if num_tiles == 0:
         return union_count
     if _HAS_CUTE_HASH and 2 <= w <= 4 and (topk % 256) == 0 and (w * topk) <= 8192:
-        from cuda.bindings import driver as _drv
-
-        fn = _compile_mtp_union_hash(w, topk)
-        stream = _drv.CUstream(torch.cuda.current_stream(indices.device).cuda_stream)
-        fn(
-            Int64(indices.data_ptr()),
-            Int64(indices.stride(0)),
-            Int64(union.data_ptr()),
-            Int64(union.stride(0)),
-            Int64(union_mask.data_ptr()),
-            Int64(union_mask.stride(0)),
-            Int64(union_count.data_ptr()),
-            Int32(num_tiles),
-            stream,
+        launcher = _compile_mtp_union_hash(w, topk)
+        launcher.launch(
+            (
+                indices.data_ptr(),
+                indices.stride(0),
+                union.data_ptr(),
+                union.stride(0),
+                union_mask.data_ptr(),
+                union_mask.stride(0),
+                union_count.data_ptr(),
+                num_tiles,
+            ),
+            torch.cuda.current_stream(indices.device).cuda_stream,
         )
         return union_count
     return mtp_union_smem_sm90(indices, scratch, union, union_mask, union_count, w)

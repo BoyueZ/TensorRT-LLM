@@ -914,6 +914,8 @@ if _CUTE_READY:
 
     @functools.cache
     def _compile_verify_conv(width: int, block_c: int, use_pdl: bool):
+        from ..moe.tp_nvls_sm90 import _FastCuteLauncher
+
         kobj = FusedVerifyConvSm90Kernel(width=width, block_c=block_c, use_pdl=use_pdl)
         if hasattr(kobj.kernel, "set_name_prefix"):
             kobj.kernel.set_name_prefix(
@@ -921,7 +923,7 @@ if _CUTE_READY:
                 remove_cutlass_symbol=True,
                 keep_mangled_name=False,
             )
-        return cute.compile(
+        fn = cute.compile(
             kobj,
             Int64(0),
             Int64(0),
@@ -939,11 +941,28 @@ if _CUTE_READY:
             Int32(1),
             _drv.CUstream(0),
         )
+        return _FastCuteLauncher(fn, ("i64",) * 7 + ("i32",) + ("i64",) * 5 + ("i32",))
 
     @functools.cache
-    def _compile_gdp_decode(tokens: int, m: int, h: int, dv: int, use_pdl: bool):
+    def _compile_gdp_decode(
+        tokens: int,
+        m: int,
+        h: int,
+        dv: int,
+        use_pdl: bool,
+        warps: int = 1,
+        rows_per_warp: int = 4,
+    ):
+        from ..moe.tp_nvls_sm90 import _FastCuteLauncher
+
         kobj = GdpDecodeWarpSm90Kernel(
-            tokens=tokens, m=m, h=h, dv=dv, warps=2, rows_per_warp=4, use_pdl=use_pdl
+            tokens=tokens,
+            m=m,
+            h=h,
+            dv=dv,
+            warps=warps,
+            rows_per_warp=rows_per_warp,
+            use_pdl=use_pdl,
         )
         if hasattr(kobj.kernel, "set_name_prefix"):
             kobj.kernel.set_name_prefix(
@@ -951,7 +970,7 @@ if _CUTE_READY:
                 remove_cutlass_symbol=True,
                 keep_mangled_name=False,
             )
-        return cute.compile(
+        fn = cute.compile(
             kobj,
             Int64(0),
             Int64(0),
@@ -978,6 +997,7 @@ if _CUTE_READY:
             Int32(1),
             _drv.CUstream(0),
         )
+        return _FastCuteLauncher(fn, ("i64",) * 21 + ("f32", "i32"))
 
 
 def fused_verify_conv_cute_sm90(
@@ -1006,7 +1026,11 @@ def fused_verify_conv_cute_sm90(
     ):
         return None
     C = raw.shape[-1]
-    if C % 256 == 0:
+    B = slots.numel()
+    if B <= 2 and C % 64 == 0:
+        block_c = 64
+        row_align_mask = 3
+    elif C % 256 == 0:
         block_c = 256
         row_align_mask = 7
     elif C % 64 == 0:
@@ -1047,24 +1071,25 @@ def fused_verify_conv_cute_sm90(
     out = torch.empty((B * width, C), dtype=torch.bfloat16, device=raw.device)
     if (out.data_ptr() & row_align_mask) != 0:
         return None
-    fn = _compile_verify_conv(width, block_c, _USE_SM90_PDL)
-    stream = _drv.CUstream(torch.cuda.current_stream(raw.device).cuda_stream)
-    fn(
-        Int64(raw.data_ptr()),
-        Int64(weight.data_ptr()),
-        Int64(conv_pool.data_ptr()),
-        Int64(inter_conv.data_ptr()),
-        Int64(slots.data_ptr()),
-        Int64(inter_rows.data_ptr()),
-        Int64(out.data_ptr()),
-        Int32(C),
-        Int64(raw_row_b),
-        Int64(pool_s_b),
-        Int64(inter_r_b),
-        Int64(inter_w_b),
-        Int64(out.stride(0) * 2),
-        Int32(B),
-        stream,
+    launcher = _compile_verify_conv(width, block_c, _USE_SM90_PDL)
+    launcher.launch(
+        (
+            raw.data_ptr(),
+            weight.data_ptr(),
+            conv_pool.data_ptr(),
+            inter_conv.data_ptr(),
+            slots.data_ptr(),
+            inter_rows.data_ptr(),
+            out.data_ptr(),
+            C,
+            raw_row_b,
+            pool_s_b,
+            inter_r_b,
+            inter_w_b,
+            out.stride(0) * 2,
+            B,
+        ),
+        torch.cuda.current_stream(raw.device).cuda_stream,
     )
     return out
 
@@ -1183,33 +1208,41 @@ def gdp_decode_cute_sm90(
         inter_tok_b = 0
         use_pdl = False
 
-    fn = _compile_gdp_decode(tokens_per_decode, m, h, dv, use_pdl)
-    stream = _drv.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
-    fn(
-        Int64(q.data_ptr()),
-        Int64(k.data_ptr()),
-        Int64(v.data_ptr()),
-        Int64(raw_time.data_ptr()),
-        Int64(raw_beta.data_ptr()),
-        Int64(a_log.data_ptr()),
-        Int64(dt_bias.data_ptr()),
-        Int64(state.data_ptr()),
-        Int64(slots.data_ptr()),
-        Int64(out.data_ptr()),
-        Int64(inter_ptr),
-        Int64(rows_ptr),
-        Int64(q_row_b),
-        Int64(k_row_b),
-        Int64(v_row_b),
-        Int64(time_row_b),
-        Int64(beta_row_b),
-        Int64(slot_stride_b),
-        Int64(head_stride_b),
-        Int64(inter_row_b),
-        Int64(inter_tok_b),
-        Float32(-float(g_clamp)),
-        Int32(slots.numel()),
-        stream,
+    batch = slots.numel()
+    if batch <= 2:
+        warps, rows_per_warp = 2, 2
+    else:
+        warps, rows_per_warp = 1, 4
+    launcher = _compile_gdp_decode(
+        tokens_per_decode, m, h, dv, use_pdl, warps, rows_per_warp
+    )
+    launcher.launch(
+        (
+            q.data_ptr(),
+            k.data_ptr(),
+            v.data_ptr(),
+            raw_time.data_ptr(),
+            raw_beta.data_ptr(),
+            a_log.data_ptr(),
+            dt_bias.data_ptr(),
+            state.data_ptr(),
+            slots.data_ptr(),
+            out.data_ptr(),
+            inter_ptr,
+            rows_ptr,
+            q_row_b,
+            k_row_b,
+            v_row_b,
+            time_row_b,
+            beta_row_b,
+            slot_stride_b,
+            head_stride_b,
+            inter_row_b,
+            inter_tok_b,
+            -float(g_clamp),
+            batch,
+        ),
+        torch.cuda.current_stream(q.device).cuda_stream,
     )
     return True
 
@@ -1228,8 +1261,12 @@ def warmup_cute_gdp_sm90(
     if dk != 128 or dv % 8 != 0:
         return
     conv_c = m * h * dv + m * h * dk + h * dk
-    block_c = 256 if (conv_c % 256 == 0) else (64 if (conv_c % 64 == 0) else 0)
     for w in widths:
-        if w > 1 and block_c > 0:
-            _compile_verify_conv(w, block_c, _USE_SM90_PDL)
-        _compile_gdp_decode(w, m, h, dv, _USE_SM90_PDL if w > 1 else False)
+        if w > 1:
+            if conv_c % 256 == 0:
+                _compile_verify_conv(w, 256, _USE_SM90_PDL)
+            if conv_c % 64 == 0:
+                _compile_verify_conv(w, 64, _USE_SM90_PDL)
+        pdl = _USE_SM90_PDL if w > 1 else False
+        _compile_gdp_decode(w, m, h, dv, pdl, 2, 2)
+        _compile_gdp_decode(w, m, h, dv, pdl, 1, 4)

@@ -493,7 +493,7 @@ def wide_residual_norm_reads_fp8_sm90(
         WRITE_BF16_1=wb1,
         WRITE_FP8_1=wf1,
         USE_PDL=pdl,
-        num_warps=16 if h_pad >= 8192 else 8,
+        num_warps=(32 if rows <= 64 else 16) if h_pad >= 8192 else 8,
         launch_pdl=pdl,
     )
     bf_outs: list[torch.Tensor | None] = [out0 if wb0 else None]

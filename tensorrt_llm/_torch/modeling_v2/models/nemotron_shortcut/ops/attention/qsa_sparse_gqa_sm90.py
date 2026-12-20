@@ -313,19 +313,24 @@ def _qsa_sm90_launch_config(
     rows: int,
     num_kv_heads: int,
     selected_width: int,
+    head_dim: int = 128,
 ) -> tuple[int, int, int, int]:
     """Verified H200 (132-SM) launch config: (block_n, num_splits, num_warps, num_stages)."""
+    use_bn64 = head_dim >= 256 and rows > 8 and selected_width >= 128
     block_n = (
-        128 if selected_width >= 128 else max(16, triton.next_power_of_2(max(1, selected_width)))
+        64
+        if use_bn64
+        else (128 if selected_width >= 128 else max(16, triton.next_power_of_2(max(1, selected_width))))
     )
-    num_tiles = triton.cdiv(selected_width, block_n)
+    sp_tiles = triton.cdiv(selected_width, 128 if use_bn64 else block_n)
     base_ctas = rows * num_kv_heads
     sp = 1
-    if _USE_QSA_SPLITK and num_tiles >= 2 and 0 < base_ctas < 256:
+    if _USE_QSA_SPLITK and sp_tiles >= 2 and 0 < base_ctas < 256:
         target_sp = 256 // base_ctas
-        while (sp << 1) <= target_sp and (sp << 1) <= 16 and (sp << 1) <= num_tiles:
+        while (sp << 1) <= target_sp and (sp << 1) <= 16 and (sp << 1) <= sp_tiles:
             sp <<= 1
-    return block_n, sp, 4, 2
+    num_stages = 4 if use_bn64 else 2
+    return block_n, sp, 4, num_stages
 
 
 def qsa_sparse_gqa_bf16_sm90(
@@ -374,7 +379,7 @@ def qsa_sparse_gqa_bf16_sm90(
         sa = output
 
     cfg_bn, cfg_sp, cfg_nw, cfg_ns = _qsa_sm90_launch_config(
-        rows, num_kv_heads, selected_tokens.shape[1]
+        rows, num_kv_heads, selected_tokens.shape[1], head_dim
     )
     bn = cfg_bn if block_n is None else int(block_n)
     sp = cfg_sp if num_splits is None else int(num_splits)
@@ -461,7 +466,7 @@ def qsa_sparse_gqa_bf16_sm90(
             HEAD_DIM=head_dim,
             USE_PDL=use_pdl,
             WRITE_FP8=return_fp8,
-            num_warps=4,
+            num_warps=2 if sp <= 4 else 4,
             num_stages=1,
             launch_pdl=use_pdl,
         )

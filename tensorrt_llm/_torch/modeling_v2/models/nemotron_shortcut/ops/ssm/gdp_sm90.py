@@ -15,6 +15,7 @@ from triton.language.extra.cuda import libdevice
 from tensorrt_llm.logger import logger
 
 _CHUNKED_MIN_TOKENS = int(os.environ.get("TLLM_SHORTCUT_SM90_GDP_CHUNK_MIN", "128"))
+_USE_FUSED_SOLVE_WY = os.environ.get("TLLM_SHORTCUT_SM90_GDP_FUSED_SOLVE_WY", "1") != "0"
 
 
 # ---------------------------------------------------------------------------
@@ -570,12 +571,25 @@ def _fla_chunk_ops():
     if os.environ.get("TRTLLM_NEMOTRON_SHORTCUT_GDP_CHUNKED_PREFILL", "1") == "0":
         return None
     try:
-        from tensorrt_llm._torch.modules.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+        from tensorrt_llm._torch.modules.fla.chunk_delta_h import (
+            chunk_gated_delta_rule_fwd_h,
+            chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
+        )
         from tensorrt_llm._torch.modules.fla.chunk_o import chunk_fwd_o
-        from tensorrt_llm._torch.modules.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
+        from tensorrt_llm._torch.modules.fla.chunk_scaled_dot_kkt import (
+            chunk_scaled_dot_kkt_fwd,
+            chunk_scaled_dot_kkt_fwd_kernel,
+        )
         from tensorrt_llm._torch.modules.fla.index import prepare_chunk_indices
-        from tensorrt_llm._torch.modules.fla.solve_tril import solve_tril
-        from tensorrt_llm._torch.modules.fla.wy_fast import recompute_w_u_fwd
+        from tensorrt_llm._torch.modules.fla.solve_tril import (
+            merge_16x16_to_64x64_inverse_kernel,
+            solve_tril,
+            solve_tril_16x16_kernel,
+        )
+        from tensorrt_llm._torch.modules.fla.wy_fast import (
+            recompute_w_u_fwd,
+            recompute_w_u_fwd_kernel,
+        )
 
         return (
             prepare_chunk_indices,
@@ -584,10 +598,298 @@ def _fla_chunk_ops():
             recompute_w_u_fwd,
             chunk_gated_delta_rule_fwd_h,
             chunk_fwd_o,
+            chunk_scaled_dot_kkt_fwd_kernel,
+            solve_tril_16x16_kernel,
+            merge_16x16_to_64x64_inverse_kernel,
+            recompute_w_u_fwd_kernel,
+            chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
         )
     except ImportError as err:
         logger.info(f"FLA chunked GDR stages unavailable: {err}")
         return None
+
+
+@triton.jit
+def _inv16_sq_sm90(A_pp, I16, PREC: tl.constexpr):
+    """Exact 16x16 unit lower-triangular inverse (I + A_pp)^{-1} via 3 repeated squarings."""
+    L = -A_pp
+    M = I16 + L
+    L2 = tl.dot(L, L, input_precision=PREC)
+    M = M + tl.dot(M, L2, input_precision=PREC)
+    L4 = tl.dot(L2, L2, input_precision=PREC)
+    M = M + tl.dot(M, L4, input_precision=PREC)
+    L8 = tl.dot(L4, L4, input_precision=PREC)
+    M = M + tl.dot(M, L8, input_precision=PREC)
+    return M
+
+
+@triton.jit
+def _join_4x16_cols_sm90(c0, c1, c2, c3, R: tl.constexpr):
+    l32 = tl.reshape(tl.permute(tl.join(c0, c1), (0, 2, 1)), (R, 32))
+    r32 = tl.reshape(tl.permute(tl.join(c2, c3), (0, 2, 1)), (R, 32))
+    return tl.reshape(tl.permute(tl.join(l32, r32), (0, 2, 1)), (R, 64))
+
+
+@triton.jit
+def _join_lower10_to_64x64_sm90(B11, B21, B22, B31, B32, B33, B41, B42, B43, B44, Z16):
+    r0 = _join_4x16_cols_sm90(B11, Z16, Z16, Z16, 16)
+    r1 = _join_4x16_cols_sm90(B21, B22, Z16, Z16, 16)
+    r2 = _join_4x16_cols_sm90(B31, B32, B33, Z16, 16)
+    r3 = _join_4x16_cols_sm90(B41, B42, B43, B44, 16)
+    top32 = tl.reshape(tl.permute(tl.join(r0, r1), (2, 0, 1)), (32, 64))
+    bot32 = tl.reshape(tl.permute(tl.join(r2, r3), (2, 0, 1)), (32, 64))
+    return tl.reshape(tl.permute(tl.join(top32, bot32), (2, 0, 1)), (64, 64))
+
+
+@triton.jit(do_not_specialize=["T"])
+def _solve64_wy_fused_wgmma_sm90_kernel(
+    A_ptr,
+    k_ptr,
+    v_ptr,
+    beta_ptr,
+    g_ptr,
+    w_ptr,
+    u_ptr,
+    cu_seqlens_ptr,
+    chunk_indices_ptr,
+    T,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    PREC_DIAG: tl.constexpr,
+    PREC_SCHUR: tl.constexpr,
+):
+    """Fused 64x64 lower-triangular inverse + WY (w, u) without materializing Ad or Ai to HBM."""
+    i_t = tl.program_id(0)
+    i_h = tl.program_id(1)
+    i_n = tl.load(chunk_indices_ptr + i_t * 2).to(tl.int32)
+    c_t = tl.load(chunk_indices_ptr + i_t * 2 + 1).to(tl.int32)
+    bos = tl.load(cu_seqlens_ptr + i_n).to(tl.int64)
+    eos = tl.load(cu_seqlens_ptr + i_n + 1).to(tl.int64)
+    seq_len = eos - bos
+    c0 = c_t.to(tl.int64) * 64
+
+    o16 = tl.arange(0, 16)
+    o64 = tl.arange(0, 64)
+    I16 = tl.where(o16[:, None] == o16[None, :], 1.0, 0.0)
+    tril_strict = o16[:, None] > o16[None, :]
+    stride = H * 64
+    a_base = A_ptr + (bos * H + i_h) * 64
+
+    t0, t1, t2, t3 = c0 + o16, c0 + 16 + o16, c0 + 32 + o16, c0 + 48 + o16
+    m0, m1, m2, m3 = t0 < seq_len, t1 < seq_len, t2 < seq_len, t3 < seq_len
+
+    A11 = tl.where(
+        tril_strict, tl.load(a_base + t0[:, None] * stride + o16[None, :], mask=m0[:, None], other=0.0), 0.0
+    )
+    A22 = tl.where(
+        tril_strict,
+        tl.load(a_base + t1[:, None] * stride + (16 + o16)[None, :], mask=m1[:, None], other=0.0),
+        0.0,
+    )
+    A33 = tl.where(
+        tril_strict,
+        tl.load(a_base + t2[:, None] * stride + (32 + o16)[None, :], mask=m2[:, None], other=0.0),
+        0.0,
+    )
+    A44 = tl.where(
+        tril_strict,
+        tl.load(a_base + t3[:, None] * stride + (48 + o16)[None, :], mask=m3[:, None], other=0.0),
+        0.0,
+    )
+
+    Ai11 = _inv16_sq_sm90(A11, I16, PREC_DIAG)
+    Ai22 = _inv16_sq_sm90(A22, I16, PREC_DIAG)
+    Ai33 = _inv16_sq_sm90(A33, I16, PREC_DIAG)
+    Ai44 = _inv16_sq_sm90(A44, I16, PREC_DIAG)
+
+    A21 = tl.load(a_base + t1[:, None] * stride + o16[None, :], mask=m1[:, None], other=0.0)
+    A31 = tl.load(a_base + t2[:, None] * stride + o16[None, :], mask=m2[:, None], other=0.0)
+    A32 = tl.load(a_base + t2[:, None] * stride + (16 + o16)[None, :], mask=m2[:, None], other=0.0)
+    A41 = tl.load(a_base + t3[:, None] * stride + o16[None, :], mask=m3[:, None], other=0.0)
+    A42 = tl.load(a_base + t3[:, None] * stride + (16 + o16)[None, :], mask=m3[:, None], other=0.0)
+    A43 = tl.load(a_base + t3[:, None] * stride + (32 + o16)[None, :], mask=m3[:, None], other=0.0)
+
+    Ai21 = -tl.dot(tl.dot(Ai22, A21, input_precision=PREC_SCHUR), Ai11, input_precision=PREC_SCHUR)
+    Ai32 = -tl.dot(tl.dot(Ai33, A32, input_precision=PREC_SCHUR), Ai22, input_precision=PREC_SCHUR)
+    Ai43 = -tl.dot(tl.dot(Ai44, A43, input_precision=PREC_SCHUR), Ai33, input_precision=PREC_SCHUR)
+    Ai31 = -tl.dot(
+        Ai33,
+        tl.dot(A31, Ai11, input_precision=PREC_SCHUR)
+        + tl.dot(A32, Ai21, input_precision=PREC_SCHUR),
+        input_precision=PREC_SCHUR,
+    )
+    Ai42 = -tl.dot(
+        Ai44,
+        tl.dot(A42, Ai22, input_precision=PREC_SCHUR)
+        + tl.dot(A43, Ai32, input_precision=PREC_SCHUR),
+        input_precision=PREC_SCHUR,
+    )
+    Ai41 = -tl.dot(
+        Ai44,
+        tl.dot(A41, Ai11, input_precision=PREC_SCHUR)
+        + tl.dot(A42, Ai21, input_precision=PREC_SCHUR)
+        + tl.dot(A43, Ai31, input_precision=PREC_SCHUR),
+        input_precision=PREC_SCHUR,
+    )
+
+    dt = k_ptr.dtype.element_ty
+    Z16 = tl.zeros([16, 16], dtype=dt)
+    Ai64 = _join_lower10_to_64x64_sm90(
+        Ai11.to(dt, fp_downcast_rounding="rtne"),
+        Ai21.to(dt, fp_downcast_rounding="rtne"),
+        Ai22.to(dt, fp_downcast_rounding="rtne"),
+        Ai31.to(dt, fp_downcast_rounding="rtne"),
+        Ai32.to(dt, fp_downcast_rounding="rtne"),
+        Ai33.to(dt, fp_downcast_rounding="rtne"),
+        Ai41.to(dt, fp_downcast_rounding="rtne"),
+        Ai42.to(dt, fp_downcast_rounding="rtne"),
+        Ai43.to(dt, fp_downcast_rounding="rtne"),
+        Ai44.to(dt, fp_downcast_rounding="rtne"),
+        Z16,
+    )
+
+    t64 = c0 + o64
+    m64 = t64 < seq_len
+    gb_base = bos * H + i_h
+    b_beta = tl.load(beta_ptr + gb_base + t64 * H, mask=m64, other=0.0).to(tl.float32)
+    b_g = tl.load(g_ptr + gb_base + t64 * H, mask=m64, other=0.0).to(tl.float32)
+    b_bg = b_beta * tl.exp(tl.minimum(b_g, 0.0))
+
+    k_base = k_ptr + (bos * H + i_h) * K
+    w_base = w_ptr + (bos * H + i_h) * K
+    stride_hk = H * K
+    for k0 in tl.static_range(0, K, BK):
+        ok = k0 + tl.arange(0, BK)
+        mk = m64[:, None] & (ok[None, :] < K)
+        bk = tl.load(k_base + t64[:, None] * stride_hk + ok[None, :], mask=mk, other=0.0)
+        b_ks = (bk * b_bg[:, None]).to(dt)
+        b_w = tl.dot(Ai64, b_ks, out_dtype=tl.float32)
+        tl.store(w_base + t64[:, None] * stride_hk + ok[None, :], b_w.to(dt), mask=mk)
+
+    v_base = v_ptr + (bos * H + i_h) * V
+    u_base = u_ptr + (bos * H + i_h) * V
+    stride_hv = H * V
+    for v0 in tl.static_range(0, V, BV):
+        ov = v0 + tl.arange(0, BV)
+        mv = m64[:, None] & (ov[None, :] < V)
+        bv = tl.load(v_base + t64[:, None] * stride_hv + ov[None, :], mask=mv, other=0.0)
+        b_vs = (bv * b_beta[:, None]).to(dt)
+        b_u = tl.dot(Ai64, b_vs, out_dtype=tl.float32)
+        tl.store(u_base + t64[:, None] * stride_hv + ov[None, :], b_u.to(dt), mask=mv)
+
+
+@triton.jit
+def _chunk_fwd_h_sm90_fullk_kernel(
+    k_ptr,
+    u_ptr,
+    w_ptr,
+    v_new_ptr,
+    g_ptr,
+    h_ptr,
+    pool_ptr,
+    slots_ptr,
+    cu_seqlens_ptr,
+    chunk_offsets_ptr,
+    stride_h0,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+):
+    """Bit-exact SM90 full-K chunk_fwd_h with wave-aligned BV occupancy and streaming loads."""
+    i_v = tl.program_id(0)
+    i_nh = tl.program_id(1)
+    i_n = i_nh // H
+    i_h = i_nh % H
+
+    bos = tl.load(cu_seqlens_ptr + i_n).to(tl.int64)
+    eos = tl.load(cu_seqlens_ptr + i_n + 1).to(tl.int64)
+    seq_v = eos - bos
+    nt = tl.cdiv(seq_v, BT)
+    boh = tl.load(chunk_offsets_ptr + i_n).to(tl.int64)
+
+    slot = tl.load(slots_ptr + i_n).to(tl.int64)
+    slot_ok = slot >= 0
+    h0_base = pool_ptr + tl.where(slot_ok, slot, 0) * stride_h0 + i_h.to(tl.int64) * (K * V)
+
+    k_offs = tl.arange(0, K)
+    v_offs = i_v * BV + tl.arange(0, BV)
+    v_mask = v_offs < V
+    t_offs = tl.arange(0, BT)
+
+    b_h = tl.load(
+        h0_base + k_offs[:, None].to(tl.int64) + v_offs[None, :].to(tl.int64) * K,
+        mask=v_mask[None, :] & slot_ok,
+        other=0.0,
+    ).to(tl.float32)
+
+    k_base = k_ptr + (bos * H + i_h) * K
+    w_base = w_ptr + (bos * H + i_h) * K
+    u_base = u_ptr + (bos * H + i_h) * V
+    vnew_base = v_new_ptr + (bos * H + i_h) * V
+    g_base = g_ptr + bos * H + i_h
+    h_base = h_ptr + (boh * H + i_h) * (K * V)
+    stride_h = H * K * V
+    stride_k = H * K
+    stride_v = H * V
+    in_dt = k_ptr.dtype.element_ty
+
+    for i_t in range(nt):
+        b_h_bf = b_h.to(in_dt)
+        h_dst = (
+            h_base
+            + i_t.to(tl.int64) * stride_h
+            + k_offs[:, None].to(tl.int64) * V
+            + v_offs[None, :].to(tl.int64)
+        )
+        tl.store(h_dst, b_h_bf, mask=v_mask[None, :])
+
+        c0 = i_t.to(tl.int64) * BT
+        vt = c0 + t_offs
+        t_mask = vt < seq_v
+
+        b_w = tl.load(
+            w_base + vt[:, None] * stride_k + k_offs[None, :],
+            mask=t_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        b_u = tl.load(
+            u_base + vt[:, None] * stride_v + v_offs[None, :],
+            mask=t_mask[:, None] & v_mask[None, :],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        b_v_new = b_u - tl.dot(b_w, b_h_bf)
+        tl.store(
+            vnew_base + vt[:, None] * stride_v + v_offs[None, :],
+            b_v_new.to(in_dt),
+            mask=t_mask[:, None] & v_mask[None, :],
+        )
+
+        last_idx = tl.minimum(c0 + BT, seq_v) - 1
+        b_g_last = tl.load(g_base + last_idx * H).to(tl.float32)
+        b_g = tl.load(g_base + vt * H, mask=t_mask, other=0.0).to(tl.float32)
+        g_dec = tl.where(t_mask & (b_g_last - b_g <= 0.0), tl.exp(tl.minimum(b_g_last - b_g, 0.0)), 0.0)
+        b_v_dec = (b_v_new * g_dec[:, None]).to(in_dt)
+
+        b_k = tl.load(
+            k_base + k_offs[:, None] + vt[None, :] * stride_k,
+            mask=t_mask[None, :],
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        b_h = b_h * tl.exp(b_g_last) + tl.dot(b_k, b_v_dec)
+
+    tl.store(
+        h0_base + k_offs[:, None].to(tl.int64) + v_offs[None, :].to(tl.int64) * K,
+        b_h.to(pool_ptr.dtype.element_ty),
+        mask=v_mask[None, :] & slot_ok,
+    )
 
 
 @triton.jit
@@ -923,6 +1225,9 @@ def _run_fla_chunked_gdr_monotonic(
     *,
     g_cumsum: torch.Tensor | None = None,
     chunk_indices: torch.Tensor | None = None,
+    chunk_indices_16: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
+    active_long_seqs: int = 0,
 ) -> torch.Tensor:
     (
         prepare_chunk_indices,
@@ -931,6 +1236,11 @@ def _run_fla_chunked_gdr_monotonic(
         recompute_w_u_fwd,
         chunk_gated_delta_rule_fwd_h,
         _chunk_fwd_o,
+        kkt_kernel,
+        solve_16_kernel,
+        merge_64_kernel,
+        wy_kernel,
+        fwd_h_kernel,
     ) = ops
     bt = 64
     h = b_pack.shape[-1]
@@ -952,33 +1262,201 @@ def _run_fla_chunked_gdr_monotonic(
             BT=bt,
             num_warps=1,
         )
-    a_mat = chunk_scaled_dot_kkt_fwd(
-        k=k_pack,
-        beta=b_pack,
-        g_cumsum=g_cumsum,
-        cu_seqlens=cu,
-        output_dtype=torch.float32,
-    )
-    a_inv = solve_tril(A=a_mat, cu_seqlens=cu, output_dtype=k_pack.dtype)
-    w_mat, u_mat = recompute_w_u_fwd(
-        k=k_pack,
-        v=v_pack,
-        beta=b_pack,
-        A=a_inv,
-        g_cumsum=g_cumsum,
-        cu_seqlens=cu,
-    )
-    h_chunks, v_new, _ = chunk_gated_delta_rule_fwd_h(
-        k=k_pack,
-        w=w_mat,
-        u=u_mat,
-        g=g_cumsum,
-        initial_state=pool,
-        initial_state_indices=slots,
-        output_final_state=False,
-        inplace_indexed_state_update=True,
-        cu_seqlens=cu,
-    )
+    if (
+        chunk_indices_16 is not None
+        and chunk_offsets is not None
+        and k_pack.shape[0] == 1
+        and k_pack.shape[2] == h
+    ):
+        vt = k_pack.shape[1]
+        nt64 = len(chunk_indices)
+        nt16 = len(chunk_indices_16)
+        n_seqs = cu.shape[0] - 1
+        dev = k_pack.device
+        a_mat = torch.empty((1, vt, h, bt), device=dev, dtype=torch.float32)
+        kkt_kernel[(nt64, h)](
+            k=k_pack,
+            beta=b_pack,
+            g_cumsum=g_cumsum,
+            A=a_mat,
+            cu_seqlens=cu,
+            chunk_indices=chunk_indices,
+            T=vt,
+            H=h,
+            Hg=h,
+            K=dk,
+            BT=bt,
+            BK=64,
+            num_warps=4 if vt >= 1024 else 8,
+            num_stages=1,
+        )
+        u_mat = torch.empty_like(v_pack)
+        w_mat = k_pack.new_empty((1, vt, h, dk))
+        if (
+            _USE_FUSED_SOLVE_WY
+            and k_pack.dtype in (torch.bfloat16, torch.float16)
+            and v_pack.dtype == k_pack.dtype
+            and dk >= 16
+            and dv >= 16
+        ):
+            _solve64_wy_fused_wgmma_sm90_kernel[(nt64, h)](
+                a_mat,
+                k_pack,
+                v_pack,
+                b_pack,
+                g_cumsum,
+                w_mat,
+                u_mat,
+                cu,
+                chunk_indices,
+                vt,
+                H=h,
+                K=dk,
+                V=dv,
+                BK=64,
+                BV=64,
+                PREC_DIAG="ieee",
+                PREC_SCHUR="tf32",
+                num_warps=4,
+                num_stages=3,
+            )
+        else:
+            ad_mat = torch.empty((1, vt, h, 16), device=dev, dtype=torch.float32)
+            solve_16_kernel[(nt16, h)](
+                A=a_mat,
+                Ad=ad_mat,
+                cu_seqlens=cu,
+                chunk_indices=chunk_indices_16,
+                T=vt,
+                H=h,
+                BT=bt,
+                num_warps=1,
+                num_stages=4,
+            )
+            a_inv = torch.empty((1, vt, h, bt), device=dev, dtype=k_pack.dtype)
+            merge_64_kernel[(nt64, h)](
+                A=a_mat,
+                Ad=ad_mat,
+                Ai=a_inv,
+                cu_seqlens=cu,
+                chunk_indices=chunk_indices,
+                T=vt,
+                H=h,
+                BT=bt,
+                num_warps=4,
+                num_stages=3,
+            )
+            wy_kernel[(nt64, h)](
+                k=k_pack,
+                v=v_pack,
+                beta=b_pack,
+                w=w_mat,
+                u=u_mat,
+                A=a_inv,
+                g=g_cumsum,
+                cu_seqlens=cu,
+                chunk_indices=chunk_indices,
+                T=vt,
+                H=h,
+                Hg=h,
+                K=dk,
+                V=dv,
+                BT=bt,
+                BK=64,
+                BV=64,
+                num_warps=4,
+                num_stages=3,
+            )
+        h_chunks = k_pack.new_empty((1, nt64, h, dk, dv))
+        v_new = torch.empty_like(u_mat)
+        if (
+            dk == 128
+            and dv == 64
+            and k_pack.dtype in (torch.bfloat16, torch.float16)
+            and pool.stride(1) == dk * dv
+            and pool.stride(2) == dk
+            and pool.stride(3) == 1
+        ):
+            eff_n = active_long_seqs if active_long_seqs > 0 else n_seqs
+            nh_eff = eff_n * h
+            if nh_eff <= 32:
+                bv_h = 16
+                ns_h = 4 if (h <= 16 or vt >= 8192) else 3
+            elif nh_eff <= 64:
+                bv_h = 32
+                ns_h = 3
+            else:
+                bv_h = 64
+                ns_h = 3
+            _chunk_fwd_h_sm90_fullk_kernel[(triton.cdiv(dv, bv_h), n_seqs * h)](
+                k_pack,
+                u_mat,
+                w_mat,
+                v_new,
+                g_cumsum,
+                h_chunks,
+                pool,
+                slots,
+                cu,
+                chunk_offsets,
+                pool.stride(0),
+                H=h,
+                K=dk,
+                V=dv,
+                BT=bt,
+                BV=bv_h,
+                num_warps=4,
+                num_stages=ns_h,
+            )
+        else:
+            fwd_h_kernel[lambda meta: (triton.cdiv(dv, meta["BV"]), n_seqs * h)](
+                k=k_pack,
+                v=u_mat,
+                w=w_mat,
+                v_new=v_new,
+                g=g_cumsum,
+                h=h_chunks,
+                h0=pool,
+                h0_i=slots,
+                ht=None,
+                cu_seqlens=cu,
+                chunk_offsets=chunk_offsets,
+                T=vt,
+                stride_h0=pool.stride(0),
+                H=h,
+                Hg=h,
+                K=dk,
+                V=dv,
+                BT=bt,
+            )
+    else:
+        a_mat = chunk_scaled_dot_kkt_fwd(
+            k=k_pack,
+            beta=b_pack,
+            g_cumsum=g_cumsum,
+            cu_seqlens=cu,
+            output_dtype=torch.float32,
+        )
+        a_inv = solve_tril(A=a_mat, cu_seqlens=cu, output_dtype=k_pack.dtype)
+        w_mat, u_mat = recompute_w_u_fwd(
+            k=k_pack,
+            v=v_pack,
+            beta=b_pack,
+            A=a_inv,
+            g_cumsum=g_cumsum,
+            cu_seqlens=cu,
+        )
+        h_chunks, v_new, _ = chunk_gated_delta_rule_fwd_h(
+            k=k_pack,
+            w=w_mat,
+            u=u_mat,
+            g=g_cumsum,
+            initial_state=pool,
+            initial_state_indices=slots,
+            output_final_state=False,
+            inplace_indexed_state_update=True,
+            cu_seqlens=cu,
+        )
     bq = 32 if M >= 2 else 64
     _chunk_fwd_o_last_m_sm90_kernel[(len(chunk_indices), h)](
         q_in,
@@ -1156,8 +1634,50 @@ def warm_chunked_gdp_sm90(
         pool = torch.zeros((2, h, dv, dk), dtype=pool_dtype, device=device)
         slots = torch.zeros((1,), dtype=torch.int32, device=device)
         cu = torch.tensor([0, vt], dtype=torch.long, device=device)
+        ci64 = torch.tensor([(0, i) for i in range((vt + 63) // 64)], dtype=torch.long, device=device)
+        ci16 = torch.tensor([(0, i) for i in range((vt + 15) // 16)], dtype=torch.long, device=device)
+        co64 = torch.tensor([0, (vt + 63) // 64], dtype=torch.long, device=device)
         out_w = torch.empty((64, h, dv), dtype=torch.bfloat16, device=device)
-        _run_fla_chunked_gdr_monotonic(ops, q, k, v, g, b, dk**-0.5, pool, slots, cu, out_w, m)
+        _run_fla_chunked_gdr_monotonic(
+            ops,
+            q,
+            k,
+            v,
+            g,
+            b,
+            dk**-0.5,
+            pool,
+            slots,
+            cu,
+            out_w,
+            m,
+            chunk_indices=ci64,
+            chunk_indices_16=ci16,
+            chunk_offsets=co64,
+        )
+        h_w = torch.empty((1, len(ci64), h, dk, dv), dtype=torch.bfloat16, device=device)
+        v_w = torch.empty_like(v)
+        for bv_w, ns_w in ((16, 3), (16, 4), (32, 3), (64, 3)):
+            _chunk_fwd_h_sm90_fullk_kernel[(triton.cdiv(dv, bv_w), h)](
+                k,
+                v,
+                k,
+                v_w,
+                g,
+                h_w,
+                pool,
+                slots,
+                cu,
+                co64,
+                pool.stride(0),
+                H=h,
+                K=dk,
+                V=dv,
+                BT=64,
+                BV=bv_w,
+                num_warps=4,
+                num_stages=ns_w,
+            )
         torch.cuda.synchronize(device)
         logger.info(
             f"Nemotron Shortcut SM90 FLA chunked GDP prefill warmed (H={h}, M={m}, pool={pool_dtype})"
@@ -1209,6 +1729,9 @@ def chunked_gdp_prefill_sm90(
     dt_bias: torch.Tensor | None = None,
     g_clamp: float = 10.0,
     chunk_indices: torch.Tensor | None = None,
+    chunk_indices_16: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
+    active_long_seqs: int = 0,
 ) -> torch.Tensor | None:
     """Run Hopper SM90 Tensor-Core chunked GDP prefill via vendored FLA stages with monotonic cumsum."""
     if _FLA_STATE["disabled"]:
@@ -1344,6 +1867,9 @@ def chunked_gdp_prefill_sm90(
             M,
             g_cumsum=g_cumsum,
             chunk_indices=chunk_indices,
+            chunk_indices_16=chunk_indices_16,
+            chunk_offsets=chunk_offsets,
+            active_long_seqs=active_long_seqs,
         )
     except Exception as err:
         _FLA_STATE["disabled"] = True

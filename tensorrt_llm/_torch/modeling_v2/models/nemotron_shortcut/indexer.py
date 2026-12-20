@@ -181,6 +181,8 @@ class IndexPlan:
         mtp_splits: int = 1,
         kv_lens: torch.Tensor | None = None,
         varlen_ok: bool = False,
+        num_sms: int = 132,
+        pick_tiles: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         self.layout = layout
         self.offsets = offsets
@@ -201,6 +203,8 @@ class IndexPlan:
         self.mtp_splits = mtp_splits
         self.kv_lens = kv_lens
         self.varlen_ok = varlen_ok
+        self.num_sms = num_sms
+        self.pick_tiles = pick_tiles
         self.use_bf16_logits = (
             _SM90_FP8_INDEX_KEY
             and _SM90_BF16_INDEX_LOGITS
@@ -584,6 +588,142 @@ class IndexPlan:
             )
         return (aq, sa) if use_fp8 else out.flatten(1)
 
+    def _attend_bf16_picked(
+        self,
+        layer: int,
+        q: torch.Tensor,
+        index_q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        page_size: int,
+        scale: float,
+        pick_rows: torch.Tensor,
+        *,
+        return_fp8: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Attend only on ``pick_rows`` after KV and index-K have been stored for every row."""
+        n_p = pick_rows.shape[0]
+        q_p = q.index_select(0, pick_rows)
+        req_p = self.requests.index_select(0, pick_rows)
+        len_p = self.lengths.index_select(0, pick_rows)
+        if not self.passes:
+            if self.causal_indices is not None:
+                selected_p = self.causal_indices.index_select(0, pick_rows)
+            else:
+                cols = torch.arange(self.topk, dtype=torch.int32, device=q.device)
+                selected_p = torch.where(cols < len_p[:, None], cols, -1)
+        else:
+            iq_p = index_q.index_select(0, pick_rows)
+            width = max(w.width for w in self.passes)
+            if self.pick_tiles is not None and n_p <= self.pick_tiles[0].numel():
+                tile_starts = self.pick_tiles[0][:n_p]
+                tile_sizes = self.pick_tiles[1][:n_p]
+            else:
+                tile_starts = torch.arange(n_p, dtype=torch.int32, device=q.device)
+                tile_sizes = torch.ones(n_p, dtype=torch.int32, device=q.device)
+            dec_cta = 4 * self.num_sms if self.use_bf16_logits else 32 * self.num_sms
+            splits = max(
+                1,
+                min(
+                    264 if self.use_bf16_logits else triton.cdiv(width, _SCORE_COLS),
+                    triton.cdiv(dec_cta, max(1, n_p)),
+                    triton.cdiv(width, _SCORE_COLS),
+                ),
+            )
+            use_buf = (
+                self.buffers is not None
+                and n_p <= self.buffers.logits.shape[0]
+                and self.buffers.logits.shape[1] >= width
+            )
+            if use_buf:
+                logits_p = self.buffers.logits[:n_p, :width]
+                selected_p = self.buffers.indices[:n_p]
+            else:
+                logit_dtype = torch.bfloat16 if self.use_bf16_logits else torch.float32
+                col_align = 8 if self.use_bf16_logits else 4
+                aligned_w = triton.cdiv(width, col_align) * col_align
+                logits_full_p = torch.empty((n_p, aligned_w), dtype=logit_dtype, device=q.device)
+                logits_p = logits_full_p[:, :width]
+                selected_p = torch.empty((n_p, self.topk), dtype=torch.int32, device=q.device)
+            if _SM90_FP8_INDEX_KEY:
+                index_scores_fp8_sm90(
+                    iq_p,
+                    self.layout.views[layer],
+                    self.offsets[:, 0],
+                    self.layout.slot_scale,
+                    req_p,
+                    len_p,
+                    tile_starts,
+                    tile_sizes,
+                    logits_p,
+                    splits,
+                    _DECODE_ROWS,
+                    decode_max_rows=1,
+                    contig_split=True,
+                    force_splits=self.use_bf16_logits,
+                )
+            else:
+                index_scores(
+                    iq_p,
+                    self.layout.views[layer],
+                    self.offsets[:, 0],
+                    self.layout.slot_scale,
+                    req_p,
+                    len_p,
+                    tile_starts,
+                    tile_sizes,
+                    logits_p,
+                    splits,
+                    _DECODE_ROWS,
+                )
+            if (
+                use_buf
+                and self.use_bf16_logits
+                and self.varlen_ok
+                and self.buffers.logits_full is not None
+                and 1 <= n_p <= _VARLEN_MAX_REQS
+            ):
+                index_topk_decode_varlen(
+                    self.buffers.logits_full[:n_p],
+                    len_p,
+                    selected_p,
+                    next_n=1,
+                    max_seq_len=width,
+                )
+            else:
+                index_topk_rows(
+                    logits_p,
+                    len_p,
+                    selected_p,
+                    sort=False,
+                    deterministic=not self.use_bf16_logits,
+                )
+        head_dim = q_p.shape[2]
+        if q_p.is_cuda and head_dim in (128, 256):
+            res = qsa_sparse_gqa_bf16_sm90(
+                q_p,
+                k_cache,
+                v_cache,
+                self.block_table,
+                selected_p,
+                req_p,
+                page_size,
+                scale,
+                return_fp8=return_fp8,
+            )
+            return res if return_fp8 else res.flatten(1)
+        return qsa_paged_sparse_gqa_bf16(
+            q_p,
+            k_cache,
+            v_cache,
+            self.block_table,
+            selected_p,
+            req_p,
+            page_size,
+            scale,
+            batch_invariant=False,
+        ).flatten(1)
+
     def attend_bf16(
         self,
         layer: int,
@@ -591,6 +731,7 @@ class IndexPlan:
         index_q: torch.Tensor,
         *,
         return_fp8: bool = False,
+        pick_rows: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Append BF16 K/V into HND pages and attend to the selected logical token indices."""
         k_cache, v_cache = self.layout.bf16_planes[layer]
@@ -609,6 +750,10 @@ class IndexPlan:
         )
         scale = head_dim**-0.5
         want_fp8 = return_fp8 and not self.batch_invariant and (head_dim % 128 == 0)
+        if pick_rows is not None and not self.batch_invariant:
+            return self._attend_bf16_picked(
+                layer, q, index_q, k_cache, v_cache, page_size, scale, pick_rows, return_fp8=want_fp8
+            )
         if self.bf16_causal_tiles is not None and not self.batch_invariant:
             c_starts, c_sizes, c_splits = self.bf16_causal_tiles
             fp8_pair = self._alloc_attn_fp8(q) if want_fp8 else None
@@ -1057,6 +1202,8 @@ class IndexState:
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
             bf16_union_bq=self.union_bq,
             bf16_causal_tiles=causal_tiles,
+            num_sms=self.num_sms,
+            pick_tiles=self._decode_tiles.get(1),
         )
 
     def plan(self, md: Any, n_rows: int) -> IndexPlan:
@@ -1185,4 +1332,6 @@ class IndexState:
             mtp_splits=mtp_splits,
             kv_lens=kv_lens_slice,
             varlen_ok=varlen_ok,
+            num_sms=self.num_sms,
+            pick_tiles=self._decode_tiles.get(1),
         )

@@ -965,13 +965,15 @@ def mxfp8_sm90_fused_experts(
     x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     w8a16_bn: int | None = None,
     out_dtype: torch.dtype = torch.float32,
+    out: torch.Tensor | None = None,
+    precount: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """Fused SM90 active-expert MXFP8 routed MoE with zero HBM weight dequantization."""
     ref = x_fp8[0] if x_fp8 is not None else x
     assert ref is not None
     T, latent = ref.shape
     if T == 0:
-        return ref.new_empty((0, latent), dtype=out_dtype)
+        return out if (out is not None and out.shape == (0, latent)) else ref.new_empty((0, latent), dtype=out_dtype)
     if x is not None and not x.is_contiguous():
         x = x.contiguous()
     if not expert_ids.is_contiguous():
@@ -1020,6 +1022,9 @@ def mxfp8_sm90_fused_experts(
             res = _CUTE_MOE_PAIR128_FN(
                 x, expert_ids, scores, up_weight, up_scale, down_weight, down_scale, ep_rank, clamp, inter
             )
+            if out is not None and out.shape == (T, latent):
+                out.copy_(res)
+                return out
             return res.to(out_dtype) if res.dtype != out_dtype else res
         if T <= 6 and n_pairs <= 64:
             bufs = _get_moe_scratch(dev, n_pairs, num_local, 1, inter_dim, x.dtype, scores.dtype, use_w8a8=False)
@@ -1078,6 +1083,9 @@ def mxfp8_sm90_fused_experts(
                 num_stages=2,
             )
             res = out_buf if use_atomic else out_buf.view(T, topk, latent).sum(1)
+            if out is not None and out.shape == (T, latent):
+                out.copy_(res)
+                return out
             return res.to(out_dtype) if res.dtype != out_dtype else res
 
     # DeepGEMM SM90 grouped FP8 MoE fast path when weights are 128x128 aligned.
@@ -1113,6 +1121,8 @@ def mxfp8_sm90_fused_experts(
                     clamp,
                     x_fp8=x_fp8,
                     out_dtype=out_dtype,
+                    out=out,
+                    precount=precount,
                 )
         else:
             masked_min_t = 17 if inter_dim >= 2048 else 288
@@ -1132,6 +1142,7 @@ def mxfp8_sm90_fused_experts(
                     num_experts=e_tot,
                     x_fp8=x_fp8,
                     out_dtype=out_dtype,
+                    out=out,
                 )
 
     if x is None:
@@ -1283,6 +1294,9 @@ def mxfp8_sm90_fused_experts(
             num_stages=4,
         )
         res = out_buf if use_atomic else out_buf.view(T, topk, latent).sum(1)
+        if out is not None and out.shape == (T, latent):
+            out.copy_(res)
+            return out
         return res.to(out_dtype) if res.dtype != out_dtype else res
 
     inter = bufs["inter"]
@@ -1344,4 +1358,7 @@ def mxfp8_sm90_fused_experts(
         num_stages=3,
     )
     res = out_buf if use_atomic else out_buf.view(T, topk, latent).sum(1)
+    if out is not None and out.shape == (T, latent):
+        out.copy_(res)
+        return out
     return res.to(out_dtype) if res.dtype != out_dtype else res

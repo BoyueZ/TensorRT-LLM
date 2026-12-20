@@ -299,11 +299,14 @@ def bf16_grouped_experts_sm90(
     clamp: float,
     *,
     out_dtype: torch.dtype = torch.float32,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Active-expert SM90 BF16 grouped MoE with fused clamped-ReLU^2 scaling."""
     T, K = x.shape
     dev = x.device
     if T == 0:
+        if out is not None:
+            return out[:0]
         return torch.empty((0, K), dtype=out_dtype, device=dev)
     E_loc, N, up_k = up.shape
     max_t = 1024 if E_loc <= 64 else 512
@@ -321,8 +324,11 @@ def bf16_grouped_experts_sm90(
         or not down.is_contiguous()
         or x.stride(1) != 1
     ):
-        out = grouped_experts(x, expert_ids, scores, up, down, ep_rank, clamp)
-        return out.to(out_dtype) if out_dtype != out.dtype else out
+        res = grouped_experts(x, expert_ids, scores, up, down, ep_rank, clamp)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res.to(out_dtype) if out_dtype != res.dtype else res
 
     if not expert_ids.is_contiguous():
         expert_ids = expert_ids.contiguous()
@@ -330,7 +336,7 @@ def bf16_grouped_experts_sm90(
         scores = scores.contiguous()
     topk = expert_ids.shape[1]
     n_pairs = T * topk
-    use_dg = T >= 64 and _has_dg_bf16_masked()
+    use_dg = T >= 80 and _has_dg_bf16_masked()
     # Top-k experts per token are distinct, so cnt_e <= T <= max_m holds for all routing distributions.
     # DeepGEMM masked BF16 TMA requires max_m aligned to 128; Triton 3D path only needs 16.
     align_m = 128 if use_dg else 16
@@ -340,7 +346,10 @@ def bf16_grouped_experts_sm90(
     pair_e, pair_slot = b["pair_e"], b["pair_slot"]
     slot_tok, slot_score = b["slot_tok"], b["slot_score"]
     a1, a2, y2 = b["a1"], b["a2"], b["y2"]
-    out = torch.empty((T, K), dtype=out_dtype, device=dev)
+    if out is None:
+        out = torch.empty((T, K), dtype=out_dtype, device=dev)
+    else:
+        assert out.shape == (T, K) and out.dtype == out_dtype and out.is_contiguous()
 
     _masked_assign_slots_v2_kernel[(triton.cdiv(n_pairs, 256),)](
         expert_ids,
@@ -467,3 +476,4 @@ def bf16_grouped_experts_sm90(
 
 
 bf16_grouped_experts_sm90._accepts_out_dtype = True
+bf16_grouped_experts_sm90._accepts_out = True

@@ -1250,7 +1250,7 @@ def _route_table_16bit(
 
     # ====================== streaming / collect path ========================
     R = 1
-    if b <= 32:
+    if b <= 32 or (sm_version == 90 and b <= wave // 2 and n >= 524288):
         r1 = wave // b
         if r1 < 1:
             r1 = 1

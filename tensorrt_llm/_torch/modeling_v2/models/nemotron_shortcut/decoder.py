@@ -44,6 +44,7 @@ from .ops.clamped_relu2_triton import fused_clamped_relu2, fused_clamped_relu2_f
 from .ops.gemm.mxfp8_deepgemm_moe_sm90 import (
     bcg_eager_moe_scope,
     pack_routed_ag_fp8_sm90,
+    precount_contig_sm90,
     unpack_routed_ag_fp8_sm90,
 )
 from .ops.gemm.mxfp8_sm90 import quant_fp8_1x128_colmajor_into
@@ -673,7 +674,11 @@ class ShortcutDecoder(DecoderModel):
                     _run_bcg_gdp_inner(li, mix_in, mix_out)
                 if self._moe_stream is not None:
                     max_masked_t = 1024 if self.local_experts <= 64 else 512
-                    if routed_out is not None and ag_state[1].shape[0] <= max_masked_t:
+                    if (
+                        routed_out is not None
+                        and ag_state[0] in ("fp8_packed", "raw")
+                        and ag_state[1].shape[0] <= max_masked_t
+                    ):
                         moe_s = self._moe_stream
                         with torch.cuda.stream(moe_s):
                             routed = self._moe_routed_dep_nccl_tail(p, ag_state, sizes=None)
@@ -906,10 +911,16 @@ class ShortcutDecoder(DecoderModel):
                         moe_inter=self.expert_inter,
                         moe_clamp=self.clamp,
                     )
-                    if self._dep_lam is not None and self._dep_lam.ag_nvls is not None:
-                        from .ops.moe.tp_nvls_sm90 import warmup_dep_nvls_ag_sm90
+                    if self._dep_lam is not None:
+                        from .ops.moe.tp_nvls_sm90 import (
+                            warmup_dep_nvls_ag_sm90,
+                            warmup_dep_nvls_rs_sm90,
+                        )
 
-                        warmup_dep_nvls_ag_sm90(self._dep_lam.ag_nvls)
+                        if self._dep_lam.ag_nvls is not None:
+                            warmup_dep_nvls_ag_sm90(self._dep_lam.ag_nvls)
+                        if self._dep_lam.rs_nvls is not None:
+                            warmup_dep_nvls_rs_sm90(self._dep_lam.rs_nvls)
                 except Exception:
                     pass
 
@@ -1110,6 +1121,7 @@ class ShortcutDecoder(DecoderModel):
         lora_params: Any = None,
         *,
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        pick_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Store every index key and use the selected causal keys on sparse steps."""
         if x_fp8 is not None and not lora_params and _supports_prequant_fp8(p["qkv"]):
@@ -1133,19 +1145,30 @@ class ShortcutDecoder(DecoderModel):
             else:
                 iq, ik = self.mm(x, p["idx"]).split(self.index_dim, dim=-1)
             plan.store(layer, ik)
+        out_rows = qkv.shape[0] if pick_rows is None else pick_rows.shape[0]
         if (
             plan is not None
             and not lora_params
             and not self.batch_invariant
             and self._attend is self._attention_bf16_triton
-            and qkv.shape[0] >= 5
+            and out_rows >= 5
             and _supports_prequant_fp8(p["o"])
         ):
-            out = plan.attend_bf16(layer, qkv, iq, return_fp8=True)
+            out = plan.attend_bf16(layer, qkv, iq, return_fp8=True, pick_rows=pick_rows)
             if isinstance(out, tuple):
                 return tp_reduce(_apply_prequant_fp8(out, p["o"]))
             return tp_reduce(self._adapted_mm(out, p["o"], "o", layer, lora_params))
+        if (
+            pick_rows is not None
+            and plan is not None
+            and not self.batch_invariant
+            and self._attend is self._attention_bf16_triton
+        ):
+            out = plan.attend_bf16(layer, qkv, iq, return_fp8=False, pick_rows=pick_rows)
+            return tp_reduce(self._adapted_mm(out, p["o"], "o", layer, lora_params))
         out = self._attend(local_layer, p, qkv, iq, step, md, plan, layer)
+        if pick_rows is not None:
+            out = out.index_select(0, pick_rows)
         return tp_reduce(self._adapted_mm(out, p["o"], "o", layer, lora_params))
 
     @staticmethod
@@ -1311,6 +1334,19 @@ class ShortcutDecoder(DecoderModel):
             ids = torch.empty((0, self.topk), dtype=torch.int32, device=dev)
             weights = torch.empty((0, self.topk), dtype=torch.float32, device=dev)
         total_m = (my_rows * self._dep_lam.world) if sizes is None else sum(sizes)
+        my_off = (
+            my_rows * self._dep_lam.rank
+            if sizes is None
+            else sum(int(x) for x in sizes[: self._dep_lam.rank])
+        )
+        rs_nvls = self._dep_lam.rs_nvls
+        use_rs_nvls = (
+            rs_nvls is not None
+            and not self.batch_invariant
+            and rs_nvls.fits_total(total_m)
+            and p["fc2_norm"].dtype == torch.bfloat16
+            and bool(getattr(p["expert_op"], "_accepts_out", False))
+        )
         use_ag_fp8 = (
             _USE_SM90_COMM_FP8
             and not self.batch_invariant
@@ -1322,6 +1358,8 @@ class ShortcutDecoder(DecoderModel):
             )
             and bool(getattr(p["expert_op"], "_accepts_x_fp8", False))
         )
+        rs_slot = -1
+        rs_uc_out = None
         if use_ag_fp8:
             if sizes is None:
                 x_fp8, ids, weights = dep_lamport_allgather_fp8_sm90(
@@ -1331,13 +1369,30 @@ class ShortcutDecoder(DecoderModel):
                 x_fp8, ids, weights = dep_lamport_allgather_ragged_fp8_sm90(
                     latent, ids, weights, sizes, self._dep_lam, overlapped=overlapped
                 )
+            if use_rs_nvls:
+                rs_slot, rs_uc_out = rs_nvls.acquire_slot(total_m)
             with eplb_call(p.get("placement"), ids) as (slot_ids, _):
                 use_bf16_wire_out = (
                     not self.batch_invariant
                     and (self.latent % 2 == 0)
                     and bool(getattr(p["expert_op"], "_accepts_out_dtype", False))
                 )
-                if use_bf16_wire_out:
+                if rs_uc_out is not None:
+                    mixed = p["expert_op"](
+                        None,
+                        slot_ids,
+                        weights,
+                        p["experts_up"],
+                        p["experts_down"],
+                        self.moe_ep_rank,
+                        self.clamp,
+                        x_fp8=x_fp8,
+                        out_dtype=torch.bfloat16,
+                        out=rs_uc_out,
+                    )
+                    if mixed.data_ptr() != rs_uc_out.data_ptr():
+                        rs_uc_out.copy_(mixed)
+                elif use_bf16_wire_out:
                     mixed = p["expert_op"](
                         None,
                         slot_ids,
@@ -1369,13 +1424,29 @@ class ShortcutDecoder(DecoderModel):
                 latent, ids, weights = dep_lamport_allgather_ragged_sm90(
                     latent, ids, weights, sizes, self._dep_lam, overlapped=overlapped
                 )
+            if use_rs_nvls:
+                rs_slot, rs_uc_out = rs_nvls.acquire_slot(total_m)
             with eplb_call(p.get("placement"), ids) as (slot_ids, _):
                 use_bf16_wire_out = (
                     not self.batch_invariant
                     and (self.latent % 2 == 0)
                     and bool(getattr(p["expert_op"], "_accepts_out_dtype", False))
                 )
-                if use_bf16_wire_out:
+                if rs_uc_out is not None:
+                    mixed = p["expert_op"](
+                        latent,
+                        slot_ids,
+                        weights,
+                        p["experts_up"],
+                        p["experts_down"],
+                        self.moe_ep_rank,
+                        self.clamp,
+                        out_dtype=torch.bfloat16,
+                        out=rs_uc_out,
+                    )
+                    if mixed.data_ptr() != rs_uc_out.data_ptr():
+                        rs_uc_out.copy_(mixed)
+                elif use_bf16_wire_out:
                     mixed = p["expert_op"](
                         latent,
                         slot_ids,
@@ -1404,7 +1475,174 @@ class ShortcutDecoder(DecoderModel):
             and (self.latent % 128 == 0)
             and _supports_prequant_fp8(p["fc2_latent"])
         )
-        if sizes is None:
+        if rs_uc_out is not None:
+            from .ops.moe.tp_nvls_sm90 import dep_nvls_rs_rmsnorm_sm90
+
+            normed = dep_nvls_rs_rmsnorm_sm90(
+                p["fc2_norm"],
+                self.eps,
+                rs_nvls,
+                slot=rs_slot,
+                my_off=my_off,
+                my_rows=my_rows,
+                overlapped=overlapped,
+                return_fp8=use_rs_fp8,
+            )
+        elif sizes is None:
+            normed = dep_lamport_reducescatter_rmsnorm_sm90(
+                mixed,
+                p["fc2_norm"],
+                self.eps,
+                self._dep_lam,
+                overlapped=overlapped,
+                return_fp8=use_rs_fp8,
+            )
+        else:
+            normed = dep_lamport_reducescatter_rmsnorm_ragged_sm90(
+                mixed,
+                p["fc2_norm"],
+                self.eps,
+                sizes,
+                self._dep_lam,
+                overlapped=overlapped,
+                return_fp8=use_rs_fp8,
+            )
+        if use_rs_fp8 and isinstance(normed, tuple):
+            return _apply_prequant_fp8(normed, p["fc2_latent"])
+        return self.mm(normed, p["fc2_latent"])
+
+    def _moe_routed_dep_lamport_ag(
+        self,
+        p: Mapping[str, Any],
+        routed_in: torch.Tensor,
+        sizes: Sequence[int] | None = None,
+        *,
+        overlapped: bool = False,
+        routed_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[Any, ...]:
+        """Async NVLS/Lamport AG + contig precount prologue (zero host sync for 2-stream MIXED_CTX overlap)."""
+        my_rows = routed_in.shape[0]
+        if my_rows > 0:
+            latent, ids, weights = self._route_and_latent(p, routed_in, routed_fp8=routed_fp8)
+        else:
+            dev = routed_in.device
+            latent = routed_in.new_empty((0, self.latent))
+            ids = torch.empty((0, self.topk), dtype=torch.int32, device=dev)
+            weights = torch.empty((0, self.topk), dtype=torch.float32, device=dev)
+        total_m = (my_rows * self._dep_lam.world) if sizes is None else sum(sizes)
+        my_off = (
+            my_rows * self._dep_lam.rank
+            if sizes is None
+            else sum(int(x) for x in sizes[: self._dep_lam.rank])
+        )
+        use_ag_fp8 = (
+            _USE_SM90_COMM_FP8
+            and not self.batch_invariant
+            and total_m >= 17
+            and (self.latent % 128 == 0)
+            and (
+                self._dep_lam.ag_nvls is not None
+                or (self.latent & (self.latent - 1)) == 0
+            )
+            and bool(getattr(p["expert_op"], "_accepts_x_fp8", False))
+        )
+        if use_ag_fp8:
+            if sizes is None:
+                x_in, ids, weights = dep_lamport_allgather_fp8_sm90(
+                    latent, ids, weights, self._dep_lam, overlapped=overlapped
+                )
+            else:
+                x_in, ids, weights = dep_lamport_allgather_ragged_fp8_sm90(
+                    latent, ids, weights, sizes, self._dep_lam, overlapped=overlapped
+                )
+        else:
+            if sizes is None:
+                x_in, ids, weights = dep_lamport_allgather_sm90(
+                    latent, ids, weights, self._dep_lam, overlapped=overlapped
+                )
+            else:
+                x_in, ids, weights = dep_lamport_allgather_ragged_sm90(
+                    latent, ids, weights, sizes, self._dep_lam, overlapped=overlapped
+                )
+        precount = None
+        if (
+            p.get("placement") is None
+            and not self.batch_invariant
+            and bool(getattr(p["expert_op"], "_accepts_precount", False))
+            and (2560 if self.local_experts <= 64 else 512) < total_m <= 65536
+        ):
+            precount = precount_contig_sm90(ids, self.local_experts, self.moe_ep_rank)
+        return (use_ag_fp8, x_in, ids, weights, my_rows, my_off, total_m, precount)
+
+    def _moe_routed_dep_lamport_tail(
+        self,
+        p: Mapping[str, Any],
+        lam_state: tuple[Any, ...],
+        sizes: Sequence[int] | None = None,
+        *,
+        overlapped: bool = False,
+    ) -> torch.Tensor:
+        """EP routed MoE + fused NVLS/Lamport RS+RMSNorm epilogue paired with _moe_routed_dep_lamport_ag."""
+        use_ag_fp8, x_in, ids, weights, my_rows, my_off, total_m, precount = lam_state
+        rs_nvls = self._dep_lam.rs_nvls
+        use_rs_nvls = (
+            rs_nvls is not None
+            and not self.batch_invariant
+            and rs_nvls.fits_total(total_m)
+            and p["fc2_norm"].dtype == torch.bfloat16
+            and bool(getattr(p["expert_op"], "_accepts_out", False))
+        )
+        rs_slot, rs_uc_out = rs_nvls.acquire_slot(total_m) if use_rs_nvls else (-1, None)
+        use_bf16_wire_out = (
+            not self.batch_invariant
+            and (self.latent % 2 == 0)
+            and bool(getattr(p["expert_op"], "_accepts_out_dtype", False))
+        )
+        kw: dict[str, Any] = {}
+        if use_ag_fp8:
+            kw["x_fp8"] = x_in
+        if precount is not None and bool(getattr(p["expert_op"], "_accepts_precount", False)):
+            kw["precount"] = precount
+        if rs_uc_out is not None:
+            kw["out_dtype"] = torch.bfloat16
+            kw["out"] = rs_uc_out
+        elif use_bf16_wire_out:
+            kw["out_dtype"] = torch.bfloat16
+        with eplb_call(p.get("placement"), ids) as (slot_ids, _):
+            mixed = p["expert_op"](
+                None if use_ag_fp8 else x_in,
+                slot_ids,
+                weights,
+                p["experts_up"],
+                p["experts_down"],
+                self.moe_ep_rank,
+                self.clamp,
+                **kw,
+            )
+            if rs_uc_out is not None and mixed.data_ptr() != rs_uc_out.data_ptr():
+                rs_uc_out.copy_(mixed)
+        use_rs_fp8 = (
+            _USE_SM90_COMM_FP8
+            and _USE_SM90_PREQUANT_FP8
+            and not self.batch_invariant
+            and my_rows >= 5
+            and (self.latent % 128 == 0)
+            and _supports_prequant_fp8(p["fc2_latent"])
+        )
+        if rs_uc_out is not None:
+            from .ops.moe.tp_nvls_sm90 import dep_nvls_rs_rmsnorm_sm90
+
+            normed = dep_nvls_rs_rmsnorm_sm90(
+                p["fc2_norm"],
+                self.eps,
+                rs_nvls,
+                slot=rs_slot,
+                my_off=my_off,
+                my_rows=my_rows,
+                overlapped=overlapped,
+                return_fp8=use_rs_fp8,
+            )
+        elif sizes is None:
             normed = dep_lamport_reducescatter_rmsnorm_sm90(
                 mixed,
                 p["fc2_norm"],
@@ -1435,8 +1673,15 @@ class ShortcutDecoder(DecoderModel):
         *,
         routed_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[Any, ...]:
-        """Async NCCL AllGather prologue for DEP routed branch (1-call FP8-wire packed when eligible)."""
+        """Async NCCL AllGather + contig precount prologue for DEP routed branch."""
         latent, ids, weights = self._route_and_latent(p, routed_in, routed_fp8=routed_fp8)
+        can_precount = (
+            p.get("placement") is None
+            and not self.batch_invariant
+            and bool(getattr(p["expert_op"], "_accepts_precount", False))
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        masked_max_t = 2560 if self.local_experts <= 64 else 512
         if (
             _USE_SM90_NCCL_FP8_AG
             and not self.batch_invariant
@@ -1448,13 +1693,22 @@ class ShortcutDecoder(DecoderModel):
         ):
             packed = pack_routed_ag_fp8_sm90(latent, ids, weights)
             packed_ag = allgather(packed, sizes, self.tp_group, self.process_group)
+            if can_precount and masked_max_t < packed_ag.shape[0] <= 65536:
+                x_fp8, ids_ag, weights_ag = unpack_routed_ag_fp8_sm90(
+                    packed_ag, latent.shape[1], ids.shape[1], weights.dtype
+                )
+                precount = precount_contig_sm90(ids_ag, self.local_experts, self.moe_ep_rank)
+                return ("fp8_unpacked", x_fp8, ids_ag, weights_ag, precount)
             return ("fp8_packed", packed_ag, latent.shape[1], ids.shape[1], weights.dtype)
-        return (
-            "raw",
-            allgather(latent, sizes, self.tp_group, self.process_group),
-            allgather(ids, sizes, self.tp_group, self.process_group),
-            allgather(weights, sizes, self.tp_group, self.process_group),
+        lat_ag = allgather(latent, sizes, self.tp_group, self.process_group)
+        ids_ag = allgather(ids, sizes, self.tp_group, self.process_group)
+        w_ag = allgather(weights, sizes, self.tp_group, self.process_group)
+        precount = (
+            precount_contig_sm90(ids_ag, self.local_experts, self.moe_ep_rank)
+            if (can_precount and masked_max_t < ids_ag.shape[0] <= 65536)
+            else None
         )
+        return ("raw", lat_ag, ids_ag, w_ag, precount)
 
     def _moe_routed_dep_nccl_tail(
         self,
@@ -1462,63 +1716,110 @@ class ShortcutDecoder(DecoderModel):
         ag_state: tuple[Any, ...],
         sizes: Sequence[int] | None = None,
     ) -> torch.Tensor:
-        """EP routed MoE + direct BF16 wire ReduceScatter + fused RMSNorm+FP8 fc2_latent epilogue."""
+        """EP routed MoE + zero-copy NVLS-RS (or BF16 NCCL RS) + fused RMSNorm+FP8 fc2_latent."""
         use_bf16_out = (not self.batch_invariant) and bool(
             getattr(p["expert_op"], "_accepts_out_dtype", False)
         )
-        if ag_state[0] == "fp8_packed":
-            _, packed_ag, K, topk, w_dtype = ag_state
-            x_fp8, ids, weights = unpack_routed_ag_fp8_sm90(packed_ag, K, topk, w_dtype)
+        rs_nvls = self._dep_lam.rs_nvls if self._dep_lam is not None else None
+        precount = None
+        if ag_state[0] in ("fp8_packed", "fp8_unpacked"):
+            if ag_state[0] == "fp8_packed":
+                _, packed_ag, K, topk, w_dtype = ag_state
+                x_fp8, ids, weights = unpack_routed_ag_fp8_sm90(packed_ag, K, topk, w_dtype)
+            else:
+                _, x_fp8, ids, weights, precount = ag_state
+            total_m = ids.shape[0]
+            use_rs_nvls = (
+                rs_nvls is not None
+                and not self.batch_invariant
+                and rs_nvls.fits_total(total_m)
+                and p["fc2_norm"].dtype == torch.bfloat16
+                and bool(getattr(p["expert_op"], "_accepts_out", False))
+            )
+            rs_slot, rs_uc_out = rs_nvls.acquire_slot(total_m) if use_rs_nvls else (-1, None)
+            kw: dict[str, Any] = {"x_fp8": x_fp8}
+            if precount is not None and bool(getattr(p["expert_op"], "_accepts_precount", False)):
+                kw["precount"] = precount
+            if rs_uc_out is not None:
+                kw["out_dtype"] = torch.bfloat16
+                kw["out"] = rs_uc_out
+            elif use_bf16_out:
+                kw["out_dtype"] = torch.bfloat16
             with eplb_call(p.get("placement"), ids) as (slot_ids, _):
-                mixed = (
-                    p["expert_op"](
-                        None,
-                        slot_ids,
-                        weights,
-                        p["experts_up"],
-                        p["experts_down"],
-                        self.moe_ep_rank,
-                        self.clamp,
-                        x_fp8=x_fp8,
-                        out_dtype=torch.bfloat16,
-                    )
-                    if use_bf16_out
-                    else p["expert_op"](
-                        None,
-                        slot_ids,
-                        weights,
-                        p["experts_up"],
-                        p["experts_down"],
-                        self.moe_ep_rank,
-                        self.clamp,
-                        x_fp8=x_fp8,
-                    )
+                mixed = p["expert_op"](
+                    None,
+                    slot_ids,
+                    weights,
+                    p["experts_up"],
+                    p["experts_down"],
+                    self.moe_ep_rank,
+                    self.clamp,
+                    **kw,
                 )
+                if rs_uc_out is not None and mixed.data_ptr() != rs_uc_out.data_ptr():
+                    rs_uc_out.copy_(mixed)
         else:
-            _, latent, ids, weights = ag_state
+            _, latent, ids, weights, precount = ag_state
+            total_m = ids.shape[0]
+            use_rs_nvls = (
+                rs_nvls is not None
+                and not self.batch_invariant
+                and rs_nvls.fits_total(total_m)
+                and p["fc2_norm"].dtype == torch.bfloat16
+                and bool(getattr(p["expert_op"], "_accepts_out", False))
+            )
+            rs_slot, rs_uc_out = rs_nvls.acquire_slot(total_m) if use_rs_nvls else (-1, None)
+            kw = {}
+            if precount is not None and bool(getattr(p["expert_op"], "_accepts_precount", False)):
+                kw["precount"] = precount
+            if rs_uc_out is not None:
+                kw["out_dtype"] = torch.bfloat16
+                kw["out"] = rs_uc_out
+            elif use_bf16_out:
+                kw["out_dtype"] = torch.bfloat16
             with eplb_call(p.get("placement"), ids) as (slot_ids, _):
-                mixed = (
-                    p["expert_op"](
-                        latent,
-                        slot_ids,
-                        weights,
-                        p["experts_up"],
-                        p["experts_down"],
-                        self.moe_ep_rank,
-                        self.clamp,
-                        out_dtype=torch.bfloat16,
-                    )
-                    if use_bf16_out
-                    else p["expert_op"](
-                        latent,
-                        slot_ids,
-                        weights,
-                        p["experts_up"],
-                        p["experts_down"],
-                        self.moe_ep_rank,
-                        self.clamp,
-                    )
+                mixed = p["expert_op"](
+                    latent,
+                    slot_ids,
+                    weights,
+                    p["experts_up"],
+                    p["experts_down"],
+                    self.moe_ep_rank,
+                    self.clamp,
+                    **kw,
                 )
+                if rs_uc_out is not None and mixed.data_ptr() != rs_uc_out.data_ptr():
+                    rs_uc_out.copy_(mixed)
+        if rs_uc_out is not None:
+            from .ops.moe.tp_nvls_sm90 import dep_nvls_rs_rmsnorm_sm90
+
+            if sizes is None:
+                my_rows = total_m // rs_nvls.world
+                my_off = my_rows * rs_nvls.rank
+            else:
+                my_rows = int(sizes[rs_nvls.rank])
+                my_off = sum(int(x) for x in sizes[: rs_nvls.rank])
+            use_rs_fp8 = (
+                _USE_SM90_COMM_FP8
+                and _USE_SM90_PREQUANT_FP8
+                and not self.batch_invariant
+                and my_rows >= 5
+                and (self.latent % 128 == 0)
+                and _supports_prequant_fp8(p["fc2_latent"])
+            )
+            normed = dep_nvls_rs_rmsnorm_sm90(
+                p["fc2_norm"],
+                self.eps,
+                rs_nvls,
+                slot=rs_slot,
+                my_off=my_off,
+                my_rows=my_rows,
+                overlapped=False,
+                return_fp8=use_rs_fp8,
+            )
+            if use_rs_fp8 and isinstance(normed, tuple):
+                return _apply_prequant_fp8(normed, p["fc2_latent"])
+            return self.mm(normed, p["fc2_latent"])
         rs_in = (
             mixed.to(torch.bfloat16)
             if (not self.batch_invariant and mixed.dtype == torch.float32)
@@ -1571,8 +1872,8 @@ class ShortcutDecoder(DecoderModel):
         shared_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if self.attn_dp and self._dep_lam is not None and (
-            (sizes is None and self._dep_lam.fits_rows(routed_in.shape[0]))
-            or (sizes is not None and self._dep_lam.fits_ragged(sizes))
+            (sizes is None and self._dep_lam.fits_rows(routed_in.shape[0], require_ipc=self.batch_invariant))
+            or (sizes is not None and self._dep_lam.fits_ragged(sizes, require_ipc=self.batch_invariant))
         ):
             routed = self._moe_routed_dep_lamport(
                 p, routed_in, sizes=sizes, routed_fp8=routed_fp8
@@ -1776,8 +2077,8 @@ class _DecoderTarget:
         n_rows = streams.shape[0]
         in_bcg = not self.decode and is_in_breakable_cuda_graph()
         dep_lam_ok = core._dep_lam is not None and (
-            (prepared.dp_sizes is None and core._dep_lam.fits_rows(n_rows))
-            or (prepared.dp_sizes is not None and core._dep_lam.fits_ragged(prepared.dp_sizes))
+            (prepared.dp_sizes is None and core._dep_lam.fits_rows(n_rows, require_ipc=core.batch_invariant))
+            or (prepared.dp_sizes is not None and core._dep_lam.fits_ragged(prepared.dp_sizes, require_ipc=core.batch_invariant))
         )
         dep_ovl = (
             not in_bcg
@@ -1798,7 +2099,7 @@ class _DecoderTarget:
             bcg_ovl
             and core.attn_dp
             and core._dep_lam is not None
-            and core._dep_lam.fits_rows(n_rows)
+            and core._dep_lam.fits_rows(n_rows, require_ipc=core.batch_invariant)
         )
         bcg_eager_moe = (
             in_bcg
@@ -2249,16 +2550,35 @@ class _DecoderTarget:
                             routed_fp8[0].record_stream(moe_stream)
                             routed_fp8[1].record_stream(moe_stream)
                     ag_state = None
+                    lam_state = None
                     if dep_lam_ok:
+                        total_m_lam = (
+                            (n_rows * core._dep_lam.world)
+                            if prepared.dp_sizes is None
+                            else sum(prepared.dp_sizes)
+                        )
+                        lam_split = (
+                            not torch.cuda.is_current_stream_capturing()
+                            and total_m_lam > (2560 if core.local_experts <= 64 else 512)
+                        )
                         with torch.cuda.stream(moe_stream):
-                            routed = core._moe_routed_dep_lamport(
-                                p,
-                                routed_in,
-                                sizes=prepared.dp_sizes,
-                                overlapped=True,
-                                routed_fp8=routed_fp8,
-                            )
-                            join_evs[li].record(moe_stream)
+                            if lam_split:
+                                lam_state = core._moe_routed_dep_lamport_ag(
+                                    p,
+                                    routed_in,
+                                    sizes=prepared.dp_sizes,
+                                    overlapped=True,
+                                    routed_fp8=routed_fp8,
+                                )
+                            else:
+                                routed = core._moe_routed_dep_lamport(
+                                    p,
+                                    routed_in,
+                                    sizes=prepared.dp_sizes,
+                                    overlapped=True,
+                                    routed_fp8=routed_fp8,
+                                )
+                                join_evs[li].record(moe_stream)
                     else:
                         # Launch async NCCL AG first (zero host sync), enqueue main_stream mixer+shared
                         # so GPU executes both streams concurrently even while eager MoE queries total_pad.
@@ -2283,7 +2603,8 @@ class _DecoderTarget:
                         u = tp_reduce(_run_gdp_out(p, x, x_fp8, i))
                     tail_early = (
                         ag_state is not None
-                        and ag_state[1].shape[0] <= (1024 if core.local_experts <= 64 else 512)
+                        and ag_state[0] in ("fp8_packed", "raw")
+                        and ag_state[1].shape[0] <= (2560 if core.local_experts <= 64 else 512)
                     )
                     if tail_early:
                         with torch.cuda.stream(moe_stream):
@@ -2301,7 +2622,13 @@ class _DecoderTarget:
                     shared = core._mlp(
                         shared_in, p["shared_up"], p["shared_down"], tp_reduce, x_fp8=shared_fp8
                     )
-                    if ag_state is not None and not tail_early:
+                    if lam_state is not None:
+                        with torch.cuda.stream(moe_stream):
+                            routed = core._moe_routed_dep_lamport_tail(
+                                p, lam_state, sizes=prepared.dp_sizes, overlapped=True
+                            )
+                            join_evs[li].record(moe_stream)
+                    elif ag_state is not None and not tail_early:
                         with torch.cuda.stream(moe_stream):
                             routed = core._moe_routed_dep_nccl_tail(
                                 p, ag_state, sizes=prepared.dp_sizes

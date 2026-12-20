@@ -539,10 +539,11 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         self._draft_folds_kv_lens_increment = (
             self.is_mtp_eagle and isinstance(draft_model, MTPForCausalLM)
             and draft_model.folds_kv_lens_increment)
-        self._draft_takes_kept_rows = (self.is_mtp_eagle and isinstance(
-            draft_model, MTPForCausalLM) and draft_model.takes_kept_rows)
-        if (self.is_mtp_eagle and isinstance(draft_model, MTPForCausalLM)
-                and draft_model.promotes_target_state_beside
+        self._draft_takes_kept_rows = (
+            self.is_mtp_eagle
+            and getattr(draft_model, "takes_kept_rows", False))
+        if (self.is_mtp_eagle
+                and getattr(draft_model, "promotes_target_state_beside", False)
                 and not self._uses_external_shared_target_kv):
             self._promotion_stream = torch.cuda.Stream()
             self._promotion_done = torch.cuda.Event()

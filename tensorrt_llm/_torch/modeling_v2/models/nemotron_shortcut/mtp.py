@@ -18,6 +18,8 @@ from .ops.wide_residual_sm90 import fused_add_rmsnorm_sm90
 
 
 class DraftLayer:
+    supports_pick_rows = True
+
     def __init__(self, core: Any, logits_processor: Any) -> None:
         self.core = core
         self.shared_head = logits_processor
@@ -30,20 +32,46 @@ class DraftLayer:
         input_ids: torch.Tensor,
         hidden_states: torch.Tensor,
         attn_metadata: Any,
+        pick_rows: torch.Tensor | None = None,
+        kept_rows: Any = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         core = self.core
         rows = hidden_states.shape[0]
-        sizes = core._dp_sizes(all_rank_num_tokens, rows) if core.attn_dp else None
-        peer_active = core.attn_dp and any(all_rank_num_tokens)
+        if kept_rows is not None and pick_rows is None:
+            pick_rows = kept_rows.ids
+            counts = (
+                kept_rows.all_rank_counts
+                if kept_rows.all_rank_counts is not None
+                else all_rank_num_tokens
+            )
+        else:
+            counts = all_rank_num_tokens
+        picked = rows if pick_rows is None else pick_rows.shape[0]
+        sizes = core._dp_sizes(counts, picked) if core.attn_dp else None
+        peer_active = core.attn_dp and any(counts)
         md = attn_metadata
         layer = core.num_layers
         local_layer = md.kv_cache_manager.layer_offsets[layer] if rows else None
         step = attention_step_args(md, decode=md.num_contexts == 0, n_rows=rows) if rows else None
         plan = core.index.plan(md, rows) if rows and core.index is not None else None
-        return self.forward(
-            embed_tokens, input_ids, hidden_states, md, local_layer, step, plan, sizes, peer_active
+        out = self.forward(
+            embed_tokens,
+            input_ids,
+            hidden_states,
+            md,
+            local_layer,
+            step,
+            plan,
+            sizes,
+            peer_active,
+            pick_rows=pick_rows,
         )
+        if kept_rows is not None and not kept_rows.compact and rows > 0:
+            full = out.new_empty((rows, out.shape[-1]))
+            full.index_copy_(0, pick_rows, out)
+            return full
+        return out
 
     def forward(
         self,
@@ -56,6 +84,8 @@ class DraftLayer:
         plan: Any,
         sizes: list[int] | None,
         peer_active: bool,
+        *,
+        pick_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the MTP Target in checkpoint order on the core's prediction-layer weights."""
         core = self.core
@@ -87,7 +117,7 @@ class DraftLayer:
             )
 
         layer = core.num_layers
-        n_rows = x.shape[0]
+        n_rows = x.shape[0] if pick_rows is None else pick_rows.shape[0]
         fuse_tp = (
             _USE_SM90_FUSE_TP_WR
             and core._tp_lam is not None
@@ -108,7 +138,10 @@ class DraftLayer:
                 core._identity_reduce,
                 plan,
                 layer,
+                pick_rows=pick_rows,
             )
+            if pick_rows is not None:
+                x = x.index_select(0, pick_rows)
             fused_a = tp_lamport_ar_add_rmsnorm_sm90(
                 attn_loc, x, weights["pre_moe_norm"], core.eps, core._tp_lam, store_x=True
             )
@@ -138,7 +171,10 @@ class DraftLayer:
                 core.tp_reduce,
                 plan,
                 layer,
+                pick_rows=pick_rows,
             )
+            if pick_rows is not None:
+                x = x.index_select(0, pick_rows)
             # Both expert paths consume the post-attention state of this ordinary residual block.
             fused_ar = (
                 fused_add_rmsnorm_sm90(
@@ -162,8 +198,11 @@ class DraftLayer:
             and core.attn_dp
             and core._dep_lam is not None
             and (
-                (sizes is None and core._dep_lam.fits_rows(n_rows))
-                or (sizes is not None and core._dep_lam.fits_ragged(sizes))
+                (sizes is None and core._dep_lam.fits_rows(n_rows, require_ipc=core.batch_invariant))
+                or (
+                    sizes is not None
+                    and core._dep_lam.fits_ragged(sizes, require_ipc=core.batch_invariant)
+                )
             )
         )
         tp_ovl = moe_stream is not None and ev_fork is not None and not core.attn_dp
@@ -237,6 +276,9 @@ class DraftLayer:
 
 class DraftModel:
     """Expose the repeated layer and the target's embedding and head to MTPEagleWorker."""
+
+    takes_kept_rows = True
+    promotes_target_state_beside = True
 
     def __init__(self, core: Any, lm_head: Any, logits_processor: Any) -> None:
         self.core = core

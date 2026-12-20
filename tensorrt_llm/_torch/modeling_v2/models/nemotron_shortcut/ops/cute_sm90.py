@@ -1553,6 +1553,8 @@ if _CUTE_READY:
 
     @functools.cache
     def _compile_gated_rmsnorm(heads: int, dv: int, block_r: int, eps: float, use_pdl: bool):
+        from .moe.tp_nvls_sm90 import _FastCuteLauncher
+
         kobj = GatedRmsnormSm90Kernel(heads=heads, dv=dv, block_r=block_r, eps=eps, use_pdl=use_pdl)
         if hasattr(kobj.kernel, "set_name_prefix"):
             kobj.kernel.set_name_prefix(
@@ -1560,7 +1562,7 @@ if _CUTE_READY:
                 remove_cutlass_symbol=True,
                 keep_mangled_name=False,
             )
-        return cute.compile(
+        fn = cute.compile(
             kobj,
             Int64(0),
             Int64(0),
@@ -1571,11 +1573,14 @@ if _CUTE_READY:
             Int64(0),
             _drv.CUstream(0),
         )
+        return _FastCuteLauncher(fn, ("i64", "i64", "i64", "i64", "i32", "i64", "i64"))
 
     @functools.cache
     def _compile_masked_act_quant(
         e_loc: int, inter: int, clamp: float, kb_chunk: int, num_ctas: int, use_pdl: bool
     ):
+        from .moe.tp_nvls_sm90 import _FastCuteLauncher
+
         kobj = MaskedActQuantSm90Kernel(
             e_loc=e_loc,
             inter=inter,
@@ -1590,7 +1595,7 @@ if _CUTE_READY:
                 remove_cutlass_symbol=True,
                 keep_mangled_name=False,
             )
-        return cute.compile(
+        fn = cute.compile(
             kobj,
             Int64(0),
             Int64(0),
@@ -1606,11 +1611,14 @@ if _CUTE_READY:
             Int64(0),
             _drv.CUstream(0),
         )
+        return _FastCuteLauncher(fn, ("i64",) * 5 + ("i32",) + ("i64",) * 6)
 
     @functools.cache
     def _compile_select_experts(
         experts: int, splits: int, topk: int, scale: float, warps_per_cta: int, use_pdl: bool
     ):
+        from .moe.tp_nvls_sm90 import _FastCuteLauncher
+
         kobj = SelectExpertsSm90Kernel(
             experts=experts,
             splits=splits,
@@ -1625,7 +1633,7 @@ if _CUTE_READY:
                 remove_cutlass_symbol=True,
                 keep_mangled_name=False,
             )
-        return cute.compile(
+        fn = cute.compile(
             kobj,
             Int64(0),
             Int64(0),
@@ -1635,6 +1643,7 @@ if _CUTE_READY:
             Int64(0),
             _drv.CUstream(0),
         )
+        return _FastCuteLauncher(fn, ("i64", "i64", "i64", "i64", "i32", "i64"))
 
     @functools.cache
     def _compile_wide_residual(
@@ -1650,6 +1659,8 @@ if _CUTE_READY:
         threads: int,
         use_pdl: bool,
     ):
+        from .moe.tp_nvls_sm90 import _FastCuteLauncher
+
         kobj = WideResidualFp8Sm90Kernel(
             hidden=hidden,
             num_reads=num_reads,
@@ -1669,7 +1680,7 @@ if _CUTE_READY:
                 remove_cutlass_symbol=True,
                 keep_mangled_name=False,
             )
-        return cute.compile(
+        fn = cute.compile(
             kobj,
             Int64(0),
             Int64(0),
@@ -1698,6 +1709,7 @@ if _CUTE_READY:
             Float32(1e-6),
             _drv.CUstream(0),
         )
+        return _FastCuteLauncher(fn, ("i64",) * 22 + ("i32", "i64", "f32"))
 
 
 def gated_rmsnorm_cute_sm90(
@@ -1729,17 +1741,18 @@ def gated_rmsnorm_cute_sm90(
         return False
     block_r = 16 if rows >= 512 else 8
     use_pdl = get_env_enable_pdl()
-    fn = _compile_gated_rmsnorm(heads, dv, block_r, float(eps), use_pdl)
-    stream = _drv.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
-    fn(
-        Int64(x.data_ptr()),
-        Int64(z.data_ptr()),
-        Int64(weight.data_ptr()),
-        Int64(out.data_ptr()),
-        Int32(rows),
-        Int64(x.stride(0) * 2),
-        Int64(z.stride(0) * 2),
-        stream,
+    launcher = _compile_gated_rmsnorm(heads, dv, block_r, float(eps), use_pdl)
+    launcher.launch(
+        (
+            x.data_ptr(),
+            z.data_ptr(),
+            weight.data_ptr(),
+            out.data_ptr(),
+            rows,
+            x.stride(0) * 2,
+            z.stride(0) * 2,
+        ),
+        torch.cuda.current_stream(x.device).cuda_stream,
     )
     return True
 
@@ -1757,11 +1770,11 @@ def masked_act_quant_cute_sm90(
     inter: int,
     clamp: float,
 ) -> bool:
-    """Run persistent CuTe DSL masked act-quant for SM90 when T <= 256 and E_loc <= 128."""
+    """Run persistent CuTe DSL masked act-quant for SM90 when T <= 128 and E_loc <= 128."""
     if not (_CUTE_READY and _USE_CUTE_OPS):
         return False
     if (
-        T > 256
+        T > 128
         or e_loc < 1
         or e_loc > 128
         or inter % 128 != 0
@@ -1775,22 +1788,24 @@ def masked_act_quant_cute_sm90(
     ):
         return False
     use_pdl = get_env_enable_pdl()
-    fn = _compile_masked_act_quant(e_loc, inter, float(clamp), 1, 528, use_pdl)
-    stream = _drv.CUstream(torch.cuda.current_stream(h1.device).cuda_stream)
-    fn(
-        Int64(h1.data_ptr()),
-        Int64(masked_m.data_ptr()),
-        Int64(slot_score.data_ptr()),
-        Int64(a2.data_ptr()),
-        Int64(sa2_cm.data_ptr()),
-        Int32(max_m),
-        Int64(h1.stride(0) * 2),
-        Int64(h1.stride(1) * 2),
-        Int64(a2.stride(0)),
-        Int64(a2.stride(1)),
-        Int64(sa2_cm.stride(0) * 4),
-        Int64(sa2_cm.stride(1) * 4),
-        stream,
+    kb_chunk = 2 if (inter // 128) % 2 == 0 else 1
+    launcher = _compile_masked_act_quant(e_loc, inter, float(clamp), kb_chunk, 1584, use_pdl)
+    launcher.launch(
+        (
+            h1.data_ptr(),
+            masked_m.data_ptr(),
+            slot_score.data_ptr(),
+            a2.data_ptr(),
+            sa2_cm.data_ptr(),
+            max_m,
+            h1.stride(0) * 2,
+            h1.stride(1) * 2,
+            a2.stride(0),
+            a2.stride(1),
+            sa2_cm.stride(0) * 4,
+            sa2_cm.stride(1) * 4,
+        ),
+        torch.cuda.current_stream(h1.device).cuda_stream,
     )
     return True
 
@@ -1821,16 +1836,17 @@ def select_experts_cute_sm90(
     weights = torch.empty((rows, topk), dtype=torch.float32, device=part.device)
     ids = torch.empty((rows, topk), dtype=torch.int32, device=part.device)
     use_pdl = get_env_enable_pdl()
-    fn = _compile_select_experts(experts, splits, topk, float(scale), 2, use_pdl)
-    stream = _drv.CUstream(torch.cuda.current_stream(part.device).cuda_stream)
-    fn(
-        Int64(part.data_ptr()),
-        Int64(bias.data_ptr()),
-        Int64(weights.data_ptr()),
-        Int64(ids.data_ptr()),
-        Int32(rows),
-        Int64(rows * experts),
-        stream,
+    launcher = _compile_select_experts(experts, splits, topk, float(scale), 2, use_pdl)
+    launcher.launch(
+        (
+            part.data_ptr(),
+            bias.data_ptr(),
+            weights.data_ptr(),
+            ids.data_ptr(),
+            rows,
+            rows * experts,
+        ),
+        torch.cuda.current_stream(part.device).cuda_stream,
     )
     return weights, ids
 
@@ -1888,7 +1904,7 @@ def wide_residual_cute_sm90(
     ):
         return False
     use_pdl = get_env_enable_pdl()
-    fn = _compile_wide_residual(
+    launcher = _compile_wide_residual(
         hidden,
         num_reads,
         has_write,
@@ -1901,34 +1917,35 @@ def wide_residual_cute_sm90(
         256,
         use_pdl,
     )
-    stream = _drv.CUstream(torch.cuda.current_stream(streams.device).cuda_stream)
-    fn(
-        Int64(streams.data_ptr()),
-        Int64(out_streams.data_ptr()),
-        Int64(u.data_ptr()),
-        Int64(u2.data_ptr()),
-        Int64(wr.data_ptr()),
-        Int64(rt.data_ptr()),
-        Int64(r0_f.data_ptr()),
-        Int64(w0.data_ptr()),
-        Int64(out0.data_ptr()),
-        Int64(aq0.data_ptr()),
-        Int64(sa0.data_ptr()),
-        Int64(r1_f.data_ptr()),
-        Int64(w1.data_ptr()),
-        Int64(out1.data_ptr()),
-        Int64(aq1.data_ptr()),
-        Int64(sa1.data_ptr()),
-        Int64(streams.stride(0)),
-        Int64(streams.stride(1)),
-        Int64(out_streams.stride(0)),
-        Int64(out_streams.stride(1)),
-        Int64(u.stride(0) if has_write else 0),
-        Int64(u2.stride(0) if has_u2 else 0),
-        Int32(rows),
-        Int64(m_pad),
-        Float32(eps),
-        stream,
+    launcher.launch(
+        (
+            streams.data_ptr(),
+            out_streams.data_ptr(),
+            u.data_ptr(),
+            u2.data_ptr(),
+            wr.data_ptr(),
+            rt.data_ptr(),
+            r0_f.data_ptr(),
+            w0.data_ptr(),
+            out0.data_ptr(),
+            aq0.data_ptr(),
+            sa0.data_ptr(),
+            r1_f.data_ptr(),
+            w1.data_ptr(),
+            out1.data_ptr(),
+            aq1.data_ptr(),
+            sa1.data_ptr(),
+            streams.stride(0),
+            streams.stride(1),
+            out_streams.stride(0),
+            out_streams.stride(1),
+            u.stride(0) if has_write else 0,
+            u2.stride(0) if has_u2 else 0,
+            rows,
+            m_pad,
+            float(eps),
+        ),
+        torch.cuda.current_stream(streams.device).cuda_stream,
     )
     return True
 
@@ -1950,4 +1967,5 @@ def warmup_cute_ops_sm90(
         _compile_gated_rmsnorm(gdp_heads, gdp_dv, 8, float(eps), use_pdl)
         _compile_gated_rmsnorm(gdp_heads, gdp_dv, 16, float(eps), use_pdl)
     if 1 <= e_loc <= 128 and moe_inter % 128 == 0:
-        _compile_masked_act_quant(e_loc, moe_inter, float(moe_clamp), 1, 528, use_pdl)
+        kb_chunk = 2 if (moe_inter // 128) % 2 == 0 else 1
+        _compile_masked_act_quant(e_loc, moe_inter, float(moe_clamp), kb_chunk, 1584, use_pdl)

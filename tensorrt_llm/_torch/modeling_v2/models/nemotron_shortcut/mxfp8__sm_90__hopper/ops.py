@@ -62,6 +62,8 @@ def grouped_mxfp8_hopper_experts(
     *,
     x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
     out_dtype: torch.dtype = torch.float32,
+    out: torch.Tensor | None = None,
+    precount: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """Run Hopper-native CuTe Pair128 / DeepGEMM zero-sync routed experts."""
     return mxfp8_sm90_fused_experts(
@@ -76,8 +78,12 @@ def grouped_mxfp8_hopper_experts(
         clamp,
         x_fp8=x_fp8,
         out_dtype=out_dtype,
+        out=out,
+        precount=precount,
     )
 
 
 grouped_mxfp8_hopper_experts._accepts_x_fp8 = True
 grouped_mxfp8_hopper_experts._accepts_out_dtype = True
+grouped_mxfp8_hopper_experts._accepts_out = True
+grouped_mxfp8_hopper_experts._accepts_precount = True

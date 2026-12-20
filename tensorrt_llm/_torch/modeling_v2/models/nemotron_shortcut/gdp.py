@@ -107,6 +107,9 @@ class GdpStep:
     longest_context: int = 0
     virt_bounds: torch.Tensor | None = None
     fla_chunk_indices: torch.Tensor | None = None
+    fla_chunk_indices_16: torch.Tensor | None = None
+    fla_chunk_offsets: torch.Tensor | None = None
+    active_long_seqs: int = 0
 
 
 def prepare_gdp_step(md: Any, n_rows: int, m: int = 1) -> GdpStep:
@@ -122,15 +125,30 @@ def prepare_gdp_step(md: Any, n_rows: int, m: int = 1) -> GdpStep:
     long_bounds = meta.query_start_loc_long[: contexts + 1] if contexts else None
     virt_bounds = (long_bounds * m) if (long_bounds is not None and m > 1) else long_bounds
     fla_chunk_indices = None
+    fla_chunk_indices_16 = None
+    fla_chunk_offsets = None
+    active_long_seqs = 0
     if contexts and long_bounds is not None and longest >= 128 and not torch.cuda.is_current_stream_capturing():
         lens_list = ctx_lens.tolist() if hasattr(ctx_lens, "tolist") else [int(x) for x in ctx_lens]
+        min_active = max(64, longest // 4)
+        active_long_seqs = sum(1 for x in lens_list if int(x) >= min_active)
         pairs = []
+        pairs16 = []
+        offsets = [0]
         for req_i, seq_len in enumerate(lens_list):
-            n_chunks = (int(seq_len) * m + 63) // 64
+            vlen = int(seq_len) * m
+            n_chunks = (vlen + 63) // 64
+            offsets.append(offsets[-1] + n_chunks)
             for chunk_i in range(n_chunks):
                 pairs.append((req_i, chunk_i))
+            n_chunks16 = (vlen + 15) // 16
+            for chunk_i in range(n_chunks16):
+                pairs16.append((req_i, chunk_i))
         if pairs:
-            fla_chunk_indices = torch.tensor(pairs, dtype=torch.long, device=long_bounds.device)
+            dev = long_bounds.device
+            fla_chunk_indices = torch.tensor(pairs, dtype=torch.long, device=dev)
+            fla_chunk_indices_16 = torch.tensor(pairs16, dtype=torch.long, device=dev)
+            fla_chunk_offsets = torch.tensor(offsets, dtype=torch.long, device=dev)
     return GdpStep(
         contexts,
         ctx_tokens,
@@ -144,6 +162,9 @@ def prepare_gdp_step(md: Any, n_rows: int, m: int = 1) -> GdpStep:
         longest,
         virt_bounds,
         fla_chunk_indices,
+        fla_chunk_indices_16,
+        fla_chunk_offsets,
+        active_long_seqs,
     )
 
 
@@ -362,6 +383,9 @@ def gdp_mixer(
                     dt_bias=layer["gdp_dt_bias"] if inline_ctx_db else None,
                     g_clamp=core.gdp_g_clamp_value,
                     chunk_indices=step.fla_chunk_indices,
+                    chunk_indices_16=step.fla_chunk_indices_16,
+                    chunk_offsets=step.fla_chunk_offsets,
+                    active_long_seqs=step.active_long_seqs,
                 )
             if prefilled is None:
                 if log_decay is None:

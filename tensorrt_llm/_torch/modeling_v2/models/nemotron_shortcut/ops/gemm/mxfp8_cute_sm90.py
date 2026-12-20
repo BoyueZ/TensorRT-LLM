@@ -1218,82 +1218,100 @@ def _set_prefix(ker, cls) -> None:
 
 @functools.lru_cache(maxsize=64)
 def _compile_dense(m_static: int, k_dim: int, warps_per_cta: int = 1, use_f16x2: bool = False):
+    from ..moe.tp_nvls_sm90 import _FastCuteLauncher
+
     ker = Mxfp8DenseGemvSm90Kernel(m_static, k_dim, warps_per_cta, use_f16x2)
     _set_prefix(ker, Mxfp8DenseGemvSm90Kernel)
     from cuda.bindings import driver as _drv
-    return cute.compile(
+    fn = cute.compile(
         ker,
         Int64(0), Int64(0), Int64(0), Int64(0),
         Int32(0), Int64(0), Int64(0), Int64(0), Int64(0),
         _drv.CUstream(0),
     )
+    return _FastCuteLauncher(fn, ("i64",) * 4 + ("i32",) + ("i64",) * 4)
 
 
 @functools.lru_cache(maxsize=64)
 def _compile_dense_128(m_static: int, k_dim: int, warps_per_cta: int = 1):
+    from ..moe.tp_nvls_sm90 import _FastCuteLauncher
+
     ker = Mxfp8Dense128GemvSm90Kernel(m_static, k_dim, warps_per_cta)
     _set_prefix(ker, Mxfp8Dense128GemvSm90Kernel)
     from cuda.bindings import driver as _drv
-    return cute.compile(
+    fn = cute.compile(
         ker,
         Int64(0), Int64(0), Int64(0), Int64(0),
         Int32(0), Int64(0), Int64(0), Int64(0), Int64(0),
         _drv.CUstream(0),
     )
+    return _FastCuteLauncher(fn, ("i64",) * 4 + ("i32",) + ("i64",) * 4)
 
 
 @functools.lru_cache(maxsize=64)
 def _compile_bf16_dense(m_static: int, k_dim: int, warps_per_cta: int = 1):
+    from ..moe.tp_nvls_sm90 import _FastCuteLauncher
+
     ker = Bf16DenseGemvSm90Kernel(m_static, k_dim, warps_per_cta)
     _set_prefix(ker, Bf16DenseGemvSm90Kernel)
     from cuda.bindings import driver as _drv
-    return cute.compile(
+    fn = cute.compile(
         ker,
         Int64(0), Int64(0), Int64(0),
         Int32(0), Int64(0), Int64(0), Int64(0),
         _drv.CUstream(0),
     )
+    return _FastCuteLauncher(fn, ("i64",) * 3 + ("i32",) + ("i64",) * 3)
 
 
 @functools.lru_cache(maxsize=64)
 def _compile_bf16_ksplit(m_static: int, k_dim: int, split_k: int = 4, out_f32: bool = False):
+    from ..moe.tp_nvls_sm90 import _FastCuteLauncher
+
     ker = Bf16KSplitGemvSm90Kernel(m_static, k_dim, split_k, out_f32=out_f32)
     _set_prefix(ker, Bf16KSplitGemvSm90Kernel)
     from cuda.bindings import driver as _drv
-    return cute.compile(
+    fn = cute.compile(
         ker,
         Int64(0), Int64(0), Int64(0),
         Int32(0), Int64(0), Int64(0), Int64(0),
         _drv.CUstream(0),
     )
+    return _FastCuteLauncher(fn, ("i64",) * 3 + ("i32",) + ("i64",) * 3)
 
 
 @functools.lru_cache(maxsize=32)
 def _compile_moe_fc1_128(k_dim: int, topk: int, clamp: float, warps_per_cta: int = 4):
+    from ..moe.tp_nvls_sm90 import _FastCuteLauncher
+
     ker = Mxfp8MoePair128Fc1Sm90Kernel(k_dim, topk, clamp, warps_per_cta)
     _set_prefix(ker, Mxfp8MoePair128Fc1Sm90Kernel)
     from cuda.bindings import driver as _drv
-    return cute.compile(
+    fn = cute.compile(
         ker,
         Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
         Int32(0), Int32(0), Int32(0), Int32(0),
         Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
         _drv.CUstream(0),
     )
+    return _FastCuteLauncher(fn, ("i64",) * 6 + ("i32",) * 4 + ("i64",) * 6)
 
 
 @functools.lru_cache(maxsize=32)
 def _compile_moe_fc2_128(k_dim: int, topk: int, warps_per_cta: int = 4):
+    from ..moe.tp_nvls_sm90 import _FastCuteLauncher
+
     ker = Mxfp8MoePair128Fc2Sm90Kernel(k_dim, topk, warps_per_cta)
     _set_prefix(ker, Mxfp8MoePair128Fc2Sm90Kernel)
     from cuda.bindings import driver as _drv
-    return cute.compile(
+    fn = cute.compile(
         ker,
         Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
         Int32(0), Int32(0), Int32(0), Int32(0),
         Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
         _drv.CUstream(0),
     )
+    return _FastCuteLauncher(fn, ("i64",) * 5 + ("i32",) * 4 + ("i64",) * 6)
 
 
 def _pick_bf16_split_k(m: int, n: int, k: int) -> int:
@@ -1352,20 +1370,20 @@ def mxfp8_cute_dense_128_gemv_sm90(
     N = int(out_features) if out_features is not None else weight_128.shape[0]
     assert 1 <= M <= 4 and K % 128 == 0 and x.dtype == torch.bfloat16
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
-    fn = _compile_dense_128(M, K, warps_per_cta)
-    from cuda.bindings import driver as _drv
-    stream = _drv.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
-    fn(
-        Int64(x.data_ptr()),
-        Int64(weight_128.data_ptr()),
-        Int64(weight_scale_128.data_ptr()),
-        Int64(out.data_ptr()),
-        Int32(N),
-        Int64(x.stride(0) * 2),
-        Int64(weight_128.stride(0)),
-        Int64(weight_scale_128.stride(0) * 4),
-        Int64(out.stride(0) * 2),
-        stream,
+    launcher = _compile_dense_128(M, K, warps_per_cta)
+    launcher.launch(
+        (
+            x.data_ptr(),
+            weight_128.data_ptr(),
+            weight_scale_128.data_ptr(),
+            out.data_ptr(),
+            N,
+            x.stride(0) * 2,
+            weight_128.stride(0),
+            weight_scale_128.stride(0) * 4,
+            out.stride(0) * 2,
+        ),
+        torch.cuda.current_stream(x.device).cuda_stream,
     )
     return out
 
@@ -1377,20 +1395,20 @@ def mxfp8_cute_dense_gemv_sm90(
     N = weight.shape[0]
     assert 1 <= M <= 4 and K % 32 == 0 and x.dtype == torch.bfloat16
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
-    fn = _compile_dense(M, K, warps_per_cta, use_f16x2=False)
-    from cuda.bindings import driver as _drv
-    stream = _drv.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
-    fn(
-        Int64(x.data_ptr()),
-        Int64(weight.data_ptr()),
-        Int64(weight_scale.data_ptr()),
-        Int64(out.data_ptr()),
-        Int32(N),
-        Int64(x.stride(0) * 2),
-        Int64(weight.stride(0)),
-        Int64(weight_scale.stride(0)),
-        Int64(out.stride(0) * 2),
-        stream,
+    launcher = _compile_dense(M, K, warps_per_cta, use_f16x2=False)
+    launcher.launch(
+        (
+            x.data_ptr(),
+            weight.data_ptr(),
+            weight_scale.data_ptr(),
+            out.data_ptr(),
+            N,
+            x.stride(0) * 2,
+            weight.stride(0),
+            weight_scale.stride(0),
+            out.stride(0) * 2,
+        ),
+        torch.cuda.current_stream(x.device).cuda_stream,
     )
     return out
 
@@ -1403,18 +1421,18 @@ def bf16_cute_dense_gemv_f32_sm90(
     N = weight_nk.shape[0]
     assert 1 <= M <= 3 and K % 128 == 0 and x.dtype == torch.bfloat16
     out = torch.empty((M, N), dtype=torch.float32, device=x.device)
-    fn = _compile_bf16_ksplit(M, K, _pick_bf16_split_k(M, N, K), out_f32=True)
-    from cuda.bindings import driver as _drv
-    stream = _drv.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
-    fn(
-        Int64(x.data_ptr()),
-        Int64(weight_nk.data_ptr()),
-        Int64(out.data_ptr()),
-        Int32(N),
-        Int64(x.stride(0) * 2),
-        Int64(weight_nk.stride(0) * 2),
-        Int64(out.stride(0) * 4),
-        stream,
+    launcher = _compile_bf16_ksplit(M, K, _pick_bf16_split_k(M, N, K), out_f32=True)
+    launcher.launch(
+        (
+            x.data_ptr(),
+            weight_nk.data_ptr(),
+            out.data_ptr(),
+            N,
+            x.stride(0) * 2,
+            weight_nk.stride(0) * 2,
+            out.stride(0) * 4,
+        ),
+        torch.cuda.current_stream(x.device).cuda_stream,
     )
     return out
 
@@ -1428,20 +1446,20 @@ def bf16_cute_dense_gemv_sm90(
     assert 1 <= M <= 3 and K % 128 == 0 and x.dtype == torch.bfloat16
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
     if N >= 16384:
-        fn = _compile_bf16_dense(M, K, 1 if M == 1 else 2)
+        launcher = _compile_bf16_dense(M, K, 1 if M == 1 else 2)
     else:
-        fn = _compile_bf16_ksplit(M, K, _pick_bf16_split_k(M, N, K))
-    from cuda.bindings import driver as _drv
-    stream = _drv.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
-    fn(
-        Int64(x.data_ptr()),
-        Int64(weight_nk.data_ptr()),
-        Int64(out.data_ptr()),
-        Int32(N),
-        Int64(x.stride(0) * 2),
-        Int64(weight_nk.stride(0) * 2),
-        Int64(out.stride(0) * 2),
-        stream,
+        launcher = _compile_bf16_ksplit(M, K, _pick_bf16_split_k(M, N, K))
+    launcher.launch(
+        (
+            x.data_ptr(),
+            weight_nk.data_ptr(),
+            out.data_ptr(),
+            N,
+            x.stride(0) * 2,
+            weight_nk.stride(0) * 2,
+            out.stride(0) * 2,
+        ),
+        torch.cuda.current_stream(x.device).cuda_stream,
     )
     return out
 
@@ -1464,46 +1482,49 @@ def mxfp8_cute_moe_pair128_sm90(
     n_pairs = T * topk
     num_local, inter_dim, _ = up_weight.shape
     ep_start = ep_rank * num_local
-    from cuda.bindings import driver as _drv
-    stream = _drv.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
-    fn1 = _compile_moe_fc1_128(latent, topk, float(clamp), warps_per_cta)
-    fn1(
-        Int64(x.data_ptr()),
-        Int64(expert_ids.data_ptr()),
-        Int64(scores.data_ptr()),
-        Int64(up_weight.data_ptr()),
-        Int64(up_scale_128.data_ptr()),
-        Int64(inter_buf.data_ptr()),
-        Int32(n_pairs),
-        Int32(ep_start),
-        Int32(num_local),
-        Int32(inter_dim),
-        Int64(x.stride(0) * 2),
-        Int64(up_weight.stride(0)),
-        Int64(up_weight.stride(1)),
-        Int64(up_scale_128.stride(0) * 4),
-        Int64(up_scale_128.stride(1) * 4),
-        Int64(inter_buf.stride(0) * 2),
-        stream,
+    stream_ptr = torch.cuda.current_stream(x.device).cuda_stream
+    l1 = _compile_moe_fc1_128(latent, topk, float(clamp), warps_per_cta)
+    l1.launch(
+        (
+            x.data_ptr(),
+            expert_ids.data_ptr(),
+            scores.data_ptr(),
+            up_weight.data_ptr(),
+            up_scale_128.data_ptr(),
+            inter_buf.data_ptr(),
+            n_pairs,
+            ep_start,
+            num_local,
+            inter_dim,
+            x.stride(0) * 2,
+            up_weight.stride(0),
+            up_weight.stride(1),
+            up_scale_128.stride(0) * 4,
+            up_scale_128.stride(1) * 4,
+            inter_buf.stride(0) * 2,
+        ),
+        stream_ptr,
     )
     out = torch.zeros((T, latent), dtype=torch.float32, device=x.device)
-    fn2 = _compile_moe_fc2_128(inter_dim, topk, warps_per_cta)
-    fn2(
-        Int64(inter_buf.data_ptr()),
-        Int64(expert_ids.data_ptr()),
-        Int64(down_weight.data_ptr()),
-        Int64(down_scale_128.data_ptr()),
-        Int64(out.data_ptr()),
-        Int32(n_pairs),
-        Int32(ep_start),
-        Int32(num_local),
-        Int32(latent),
-        Int64(inter_buf.stride(0) * 2),
-        Int64(down_weight.stride(0)),
-        Int64(down_weight.stride(1)),
-        Int64(down_scale_128.stride(0) * 4),
-        Int64(down_scale_128.stride(1) * 4),
-        Int64(out.stride(0) * 4),
-        stream,
+    l2 = _compile_moe_fc2_128(inter_dim, topk, warps_per_cta)
+    l2.launch(
+        (
+            inter_buf.data_ptr(),
+            expert_ids.data_ptr(),
+            down_weight.data_ptr(),
+            down_scale_128.data_ptr(),
+            out.data_ptr(),
+            n_pairs,
+            ep_start,
+            num_local,
+            latent,
+            inter_buf.stride(0) * 2,
+            down_weight.stride(0),
+            down_weight.stride(1),
+            down_scale_128.stride(0) * 4,
+            down_scale_128.stride(1) * 4,
+            out.stride(0) * 4,
+        ),
+        stream_ptr,
     )
     return out

@@ -191,8 +191,8 @@ def gated_rmsnorm_fp8_sm90(
         m_pad = ((rows + 3) // 4) * 4
         aq = torch.empty((rows, H), dtype=torch.float8_e4m3fn, device=dev)
         sa = torch.empty((H // 128, m_pad), dtype=torch.float32, device=dev)
-    if rows >= 64:
-        br = 8
+    if rows > 32:
+        br = 16 if rows > 1024 else (8 if rows > 128 else 4)
         _gated_rmsnorm_fp8_pair_tiled[(triton.cdiv(rows, br), heads // 2)](
             x,
             z,
@@ -223,7 +223,7 @@ def gated_rmsnorm_fp8_sm90(
             DV=dv,
             LEVELS=dv.bit_length() - 1,
             EPS=float(eps),
-            num_warps=2,
+            num_warps=1,
             enable_fp_fusion=False,
         )
     return aq, sa
@@ -278,6 +278,38 @@ def _gated_rmsnorm_tiled(
     )
 
 
+@triton.jit
+def _gated_rmsnorm_mh(
+    x,
+    z,
+    weight,
+    out,
+    x_stride,
+    z_stride,
+    HEADS: tl.constexpr,
+    DV: tl.constexpr,
+    LEVELS: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    h0 = tl.program_id(1) * BLOCK_H
+    hs = h0 + tl.arange(0, BLOCK_H)
+    h_mask = hs < HEADS
+    col = tl.arange(0, DV)
+    chan = hs[:, None] * DV + col[None, :]
+    scale = tl.load(weight + chan, mask=h_mask[:, None], other=0.0).to(tl.float32)
+    value = tl.load(x + row * x_stride + chan, mask=h_mask[:, None], other=0.0).to(tl.float32)
+    gate = tl.load(z + row * z_stride + chan, mask=h_mask[:, None], other=0.0).to(tl.float32)
+    gated = value * tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
+    squares = gated * gated
+    for level in tl.static_range(LEVELS):
+        idx = col ^ ((DV // 2) >> level)
+        squares += tl.gather(squares, tl.broadcast_to(idx[None, :], (BLOCK_H, DV)), axis=1)
+    normalized = gated * libdevice.rsqrt(squares * (1.0 / DV) + EPS)
+    tl.store(out + row * (HEADS * DV) + chan, normalized * scale, mask=h_mask[:, None])
+
+
 def gated_rmsnorm(
     x: torch.Tensor,
     z: torch.Tensor,
@@ -290,7 +322,7 @@ def gated_rmsnorm(
     rows, heads, dv = x.shape
     if out is None:
         out = torch.empty((rows, heads * dv), dtype=x.dtype, device=x.device)
-    if rows >= 64 and dv == 64:
+    if rows > 128 and dv == 64:
         from .cute_sm90 import gated_rmsnorm_cute_sm90
 
         if gated_rmsnorm_cute_sm90(x, z, weight, eps, out):
@@ -310,6 +342,22 @@ def gated_rmsnorm(
             LEVELS=dv.bit_length() - 1,
             EPS=float(eps),
             BLOCK_R=br,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    elif rows >= 12 and heads >= 4 and dv > 0 and (dv & (dv - 1)) == 0:
+        _gated_rmsnorm_mh[(rows, triton.cdiv(heads, 4))](
+            x,
+            z,
+            weight,
+            out,
+            x.stride(0),
+            z.stride(0),
+            HEADS=heads,
+            DV=dv,
+            LEVELS=dv.bit_length() - 1,
+            EPS=float(eps),
+            BLOCK_H=4,
             num_warps=4,
             enable_fp_fusion=False,
         )

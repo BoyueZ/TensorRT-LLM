@@ -65,13 +65,28 @@ class DepLamportSm90:
     topk: int
     ag: _Ring
     rs: _Ring
+    ipc_max_rows: int = 0
     ag_nvls: object = None
+    rs_nvls: object = None
 
-    def fits_rows(self, rows: int) -> bool:
-        return 0 < rows <= self.max_rows
+    def fits_rows(self, rows: int, *, require_ipc: bool = False) -> bool:
+        lim = self.ipc_max_rows if (require_ipc or self.ag_nvls is None or self.rs_nvls is None) else self.max_rows
+        if not (0 < rows <= lim):
+            return False
+        if not require_ipc and self.rs_nvls is not None and not self.rs_nvls.fits_total(self.world * rows):
+            return False
+        return True
 
-    def fits_ragged(self, sizes: Sequence[int]) -> bool:
-        return len(sizes) == self.world and 0 < max(sizes) <= self.max_rows
+    def fits_ragged(self, sizes: Sequence[int], *, require_ipc: bool = False) -> bool:
+        if len(sizes) != self.world:
+            return False
+        mx = max(sizes)
+        lim = self.ipc_max_rows if (require_ipc or self.ag_nvls is None or self.rs_nvls is None) else self.max_rows
+        if not (0 < mx <= lim):
+            return False
+        if not require_ipc and self.rs_nvls is not None and not self.rs_nvls.fits_total(sum(sizes)):
+            return False
+        return True
 
 
 @dataclass(frozen=True)
@@ -126,24 +141,32 @@ def build_dep_lamport_sm90(
     world = mapping.tp_size
     if world not in (2, 4, 8) or latent % 2 != 0:
         return None
-    ag_words_per_rank = max_rows * (latent // 2 + 2 * topk)
-    rs_words_per_rank = max_rows * (latent // 2)
+    ag_nvls = None
+    rs_nvls = None
+    try:
+        from .tp_nvls_sm90 import build_dep_nvls_ag_sm90, build_dep_nvls_rs_sm90
+
+        ag_nvls = build_dep_nvls_ag_sm90(mapping, latent, topk, max_rows=max_rows, device=device)
+        rs_nvls = build_dep_nvls_rs_sm90(
+            mapping, latent, max_total_rows=world * max_rows, device=device
+        )
+    except Exception as exc:
+        logger.warning("SM90 DEP NVLS init skipped: %s", exc)
+    # When both NVLS AG and NVLS RS are active, IPC Lamport rings are only used for tiny fallback
+    # shapes (total_m < 17) — shrinking them to 64 rows frees ~558 MiB/GPU for KV cache.
+    ipc_max_rows = min(max_rows, 64) if (ag_nvls is not None and rs_nvls is not None) else max_rows
+    ag_words_per_rank = ipc_max_rows * (latent // 2 + 2 * topk)
+    rs_words_per_rank = ipc_max_rows * (latent // 2)
     ag = _build_ring(mapping, world * ag_words_per_rank, device)
     if ag is None:
         return None
     rs = _build_ring(mapping, world * rs_words_per_rank, device)
     if rs is None:
         return None
-    ag_nvls = None
-    try:
-        from .tp_nvls_sm90 import build_dep_nvls_ag_sm90
-
-        ag_nvls = build_dep_nvls_ag_sm90(mapping, latent, topk, max_rows=max_rows, device=device)
-    except Exception as exc:
-        logger.warning("SM90 DEP NVLS AG init skipped: %s", exc)
     logger.info(
         f"Nemotron Shortcut SM90 DEP{world} Lamport IPC active "
-        f"(rank={mapping.tp_rank}, max_rows={max_rows}, slots={SLOTS}, ag_nvls={ag_nvls is not None})"
+        f"(rank={mapping.tp_rank}, max_rows={max_rows}, ipc_rows={ipc_max_rows}, "
+        f"slots={SLOTS}, ag_nvls={ag_nvls is not None}, rs_nvls={rs_nvls is not None})"
     )
     return DepLamportSm90(
         rank=mapping.tp_rank,
@@ -153,7 +176,9 @@ def build_dep_lamport_sm90(
         topk=topk,
         ag=ag,
         rs=rs,
+        ipc_max_rows=ipc_max_rows,
         ag_nvls=ag_nvls,
+        rs_nvls=rs_nvls,
     )
 
 
@@ -480,7 +505,16 @@ def dep_lamport_allgather_ragged_sm90(
     lam: DepLamportSm90,
     *,
     overlapped: bool = False,
+    use_nvls: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if use_nvls and lam.ag_nvls is not None:
+        from .tp_nvls_sm90 import dep_nvls_allgather_ragged_bf16_sm90
+
+        nvls_out = dep_nvls_allgather_ragged_bf16_sm90(
+            latent, ids, weights, sizes, lam.ag_nvls, overlapped=overlapped
+        )
+        if nvls_out is not None:
+            return nvls_out
     w = lam.world
     dev = latent.device
     sz = [int(x) for x in sizes] + [0] * (8 - w)
@@ -496,6 +530,7 @@ def dep_lamport_allgather_ragged_sm90(
     dst_w = torch.empty((total_m, lam.topk), dtype=weights.dtype, device=dev)
     l_words = lam.latent // 2
     max_m = max(sz[:w])
+    assert max_m <= lam.ipc_max_rows, f"IPC AG ragged max_m={max_m} > ipc_max_rows={lam.ipc_max_rows}"
     max_share = max_m * (l_words + 2 * lam.topk)
     my_m = sz[lam.rank]
     my_o = offs_pad[lam.rank]
@@ -536,8 +571,18 @@ def dep_lamport_allgather_sm90(
     lam: DepLamportSm90,
     *,
     overlapped: bool = False,
+    use_nvls: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if use_nvls and lam.ag_nvls is not None:
+        from .tp_nvls_sm90 import dep_nvls_allgather_bf16_sm90
+
+        nvls_out = dep_nvls_allgather_bf16_sm90(
+            latent, ids, weights, lam.ag_nvls, overlapped=overlapped
+        )
+        if nvls_out is not None:
+            return nvls_out
     m = latent.shape[0]
+    assert m <= lam.ipc_max_rows, f"IPC AG m={m} > ipc_max_rows={lam.ipc_max_rows}"
     w = lam.world
     dev = latent.device
     dst_lat = torch.empty((w * m, lam.latent), dtype=latent.dtype, device=dev)
@@ -949,6 +994,7 @@ def dep_lamport_allgather_fp8_sm90(
         if nvls_out is not None:
             return nvls_out
     m = latent.shape[0]
+    assert m <= lam.ipc_max_rows, f"IPC AG m={m} > ipc_max_rows={lam.ipc_max_rows}"
     w = lam.world
     L = lam.latent
     assert L % 128 == 0 and (L & (L - 1)) == 0
@@ -1027,6 +1073,7 @@ def dep_lamport_allgather_ragged_fp8_sm90(
     meta_words = nb + 2 * lam.topk
     row_words = (L // 4) + meta_words
     max_m = max(sz[:w])
+    assert max_m <= lam.ipc_max_rows, f"IPC AG FP8 ragged max_m={max_m} > ipc_max_rows={lam.ipc_max_rows}"
     max_share = max_m * row_words
     my_m = sz[lam.rank]
     my_o = offs_pad[lam.rank]
@@ -1529,6 +1576,7 @@ def dep_lamport_reducescatter_rmsnorm_ragged_sm90(
         cur += sz[q]
     offs_pad = offs + [0] * (8 - w)
     max_m = max(sz[:w])
+    assert max_m <= lam.ipc_max_rows, f"IPC RS ragged max_m={max_m} > ipc_max_rows={lam.ipc_max_rows}"
     my_rows = sz[lam.rank]
     my_off = offs_pad[lam.rank]
     L = lam.latent
@@ -1597,6 +1645,7 @@ def dep_lamport_reducescatter_rmsnorm_sm90(
     return_fp8: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     rows = mixed.shape[0] // lam.world
+    assert rows <= lam.ipc_max_rows, f"IPC RS rows={rows} > ipc_max_rows={lam.ipc_max_rows}"
     L = lam.latent
     dev = mixed.device
     use_wire_bf16 = bool(wire_bf16 and (L % 2 == 0))
@@ -1727,6 +1776,7 @@ def _dep_lmhead_a2a_transpose_kernel(
     slot_words,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
+    VW_ALIGNED: tl.constexpr,
 ):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -1736,55 +1786,87 @@ def _dep_lmhead_a2a_transpose_kernel(
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
-    share64 = share.to(tl.int64)
-    vw64 = vw.to(tl.int64)
+    cblocks = vw // BLOCK if VW_ALIGNED else (vw + BLOCK - 1) // BLOCK
+    vw64 = cblocks.to(tl.int64) * BLOCK if VW_ALIGNED else vw.to(tl.int64)
+    share64 = m.to(tl.int64) * vw64
     full_vw64 = WORLD * vw64
     own_slot_off = rank.to(tl.int64) * share64
+    total_tiles = m * cblocks
 
-    for q in tl.static_range(WORLD):
-        if q != rank:
-            peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
-            src_q = src_i32 + q * share64
-            dst_p = peer + slot_off + own_slot_off
-            for start in range(pid * BLOCK, share, nprog * BLOCK):
-                w = start + offs
+    # 1. Push each peer's shard in rotated ring order to avoid NVSwitch incast
+    for step in tl.static_range(1, WORLD):
+        q = (rank + step) % WORLD
+        q64 = q.to(tl.int64)
+        peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+        src_q = src_i32 + q64 * share64
+        dst_p = peer + slot_off + own_slot_off
+        for start in range(pid * BLOCK, share, nprog * BLOCK):
+            w = start + offs
+            if VW_ALIGNED:
+                v = tl.load(src_q + w)
+                tl.store(dst_p + w, tl.where(v == _SENTINEL_C, _FALLBACK_BF16_C, v))
+            else:
                 mw = w < share
                 v = tl.load(src_q + w, mask=mw, other=0)
                 tl.store(dst_p + w, tl.where(v == _SENTINEL_C, _FALLBACK_BF16_C, v), mask=mw)
 
+    # 2. Transpose-copy own shard in row-aligned tiles while remote pushes complete
     src_own = src_i32 + rank.to(tl.int64) * share64
     own_col0 = rank.to(tl.int64) * vw64
-    for start in range(pid * BLOCK, share, nprog * BLOCK):
-        w = start + offs
-        mw = w < share
-        row = w // vw
-        col = w - row * vw
-        v = tl.load(src_own + w, mask=mw, other=0)
-        tl.store(dst_i32 + row.to(tl.int64) * full_vw64 + own_col0 + col.to(tl.int64), v, mask=mw)
+    for t_idx in range(pid, total_tiles, nprog):
+        row = t_idx // cblocks
+        cb = t_idx - row * cblocks
+        row64 = row.to(tl.int64)
+        c0_64 = cb.to(tl.int64) * BLOCK
+        s_ptr = src_own + row64 * vw64 + c0_64 + offs
+        d_ptr = dst_i32 + row64 * full_vw64 + own_col0 + c0_64 + offs
+        if VW_ALIGNED:
+            v = tl.load(s_ptr)
+            tl.store(d_ptr, v)
+        else:
+            mc = (cb * BLOCK + offs) < vw
+            v = tl.load(s_ptr, mask=mc, other=0)
+            tl.store(d_ptr, v, mask=mc)
 
-    for q in tl.static_range(WORLD):
-        if q != rank:
-            q_base = local + slot_off + q * share64
-            q_col0 = q * vw64
-            for start in range(pid * BLOCK, share, nprog * BLOCK):
-                w = start + offs
-                mw = w < share
-                v = tl.load(q_base + w, mask=mw, other=0, volatile=True)
-                pending = tl.sum(((v == _SENTINEL_C) & mw).to(tl.int32), axis=0)
+    # 3. Poll peers in rotated ring arrival order and transpose-store into dst
+    for step in tl.static_range(1, WORLD):
+        q = (rank + (WORLD - step)) % WORLD
+        q64 = q.to(tl.int64)
+        q_base = local + slot_off + q64 * share64
+        q_col0 = q64 * vw64
+        for t_idx in range(pid, total_tiles, nprog):
+            row = t_idx // cblocks
+            cb = t_idx - row * cblocks
+            row64 = row.to(tl.int64)
+            c0_64 = cb.to(tl.int64) * BLOCK
+            q_ptr = q_base + row64 * vw64 + c0_64 + offs
+            d_ptr = dst_i32 + row64 * full_vw64 + q_col0 + c0_64 + offs
+            if VW_ALIGNED:
+                v = tl.load(q_ptr, volatile=True)
+                pending = tl.sum((v == _SENTINEL_C).to(tl.int32), axis=0)
                 while pending > 0:
-                    v = tl.load(q_base + w, mask=mw, other=0, volatile=True)
-                    pending = tl.sum(((v == _SENTINEL_C) & mw).to(tl.int32), axis=0)
-                row = w // vw
-                col = w - row * vw
-                tl.store(dst_i32 + row.to(tl.int64) * full_vw64 + q_col0 + col.to(tl.int64), v, mask=mw)
+                    v = tl.load(q_ptr, volatile=True)
+                    pending = tl.sum((v == _SENTINEL_C).to(tl.int32), axis=0)
+                tl.store(d_ptr, v)
+            else:
+                mc = (cb * BLOCK + offs) < vw
+                v = tl.load(q_ptr, mask=mc, other=0, volatile=True)
+                pending = tl.sum(((v == _SENTINEL_C) & mc).to(tl.int32), axis=0)
+                while pending > 0:
+                    v = tl.load(q_ptr, mask=mc, other=0, volatile=True)
+                    pending = tl.sum(((v == _SENTINEL_C) & mc).to(tl.int32), axis=0)
+                tl.store(d_ptr, v, mask=mc)
 
+    # 4. Clear clear_slot = (slot + 2) % 4 across all CTAs using prev_share
     prev_off = clear_slot.to(tl.int64) * slot_words
-    for q in tl.static_range(WORLD):
-        if q != rank:
-            q0 = q * prev_share.to(tl.int64)
-            for start in range(pid * BLOCK, prev_share, nprog * BLOCK):
-                w = start + offs
-                tl.store(local + prev_off + q0 + w, tl.full([BLOCK], _SENTINEL_C, tl.int32), mask=w < prev_share)
+    prev_share64 = prev_share.to(tl.int64)
+    sent_vec = tl.full([BLOCK], _SENTINEL_C, tl.int32)
+    for step in tl.static_range(1, WORLD):
+        q = (rank + step) % WORLD
+        q0 = q.to(tl.int64) * prev_share64
+        for start in range(pid * BLOCK, prev_share, nprog * BLOCK):
+            w = start + offs
+            tl.store(local + prev_off + q0 + w, sent_vec, mask=w < prev_share)
 
     ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
@@ -1843,68 +1925,82 @@ def _dep_argmax_exchange_kernel(
     slot_words,
     WORLD: tl.constexpr,
     SPLITS_V: tl.constexpr,
+    SPLITS_PAD: tl.constexpr,
 ):
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
     slot = tl.load(state)
     clear_slot = (slot + 2) % 4
     prev_m = tl.load(state + 3 + clear_slot)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
 
-    for r in range(0, m):
-        for q in tl.static_range(WORLD):
-            if q != rank:
-                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
-                src_r = (q * m + r) * SPLITS_V
+    # 1. Reduce SPLITS_V and push (val_bits, idx) pairs to peers in rotated ring order
+    for r in range(pid, m, nprog):
+        for step in tl.static_range(1, WORLD):
+            q = (rank + step) % WORLD
+            peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+            src_r = (q * m + r) * SPLITS_V
+            if SPLITS_V == 1:
                 bv = tl.load(val_f32 + src_r)
                 bi = tl.load(idx_i32 + src_r)
-                for s in tl.static_range(1, SPLITS_V):
-                    sv = tl.load(val_f32 + src_r + s)
-                    si = tl.load(idx_i32 + src_r + s)
-                    better = (sv > bv) | ((sv == bv) & (si < bi))
-                    bv = tl.where(better, sv, bv)
-                    bi = tl.where(better, si, bi)
-                vb = bv.to(tl.int32, bitcast=True)
-                vb = tl.where(vb == _SENTINEL_C, _FALLBACK_C, vb)
-                base_p = peer + slot_off + (rank * m + r) * 2
-                tl.store(base_p, vb)
-                tl.store(base_p + 1, bi)
+            else:
+                sp = tl.arange(0, SPLITS_PAD)
+                sp_ok = sp < SPLITS_V
+                sv = tl.load(val_f32 + src_r + sp, mask=sp_ok, other=float("-inf"))
+                si = tl.load(idx_i32 + src_r + sp, mask=sp_ok, other=0x7FFFFFFF)
+                bv = tl.max(sv, axis=0)
+                bi = tl.min(tl.where(sp_ok & (sv == bv), si, 0x7FFFFFFF), axis=0).to(tl.int32)
+            vb = bv.to(tl.int32, bitcast=True)
+            vb = tl.where(vb == _SENTINEL_C, _FALLBACK_C, vb)
+            ib = tl.where(bi == _SENTINEL_C, 0, bi)
+            base_p = peer + slot_off + (rank * m + r) * 2
+            tl.store(base_p, vb)
+            tl.store(base_p + 1, ib)
 
-    for r in range(0, m):
+    # 2. Reduce own shard, poll peers in arrival order, and write global argmax
+    for r in range(pid, m, nprog):
         own_r = (rank * m + r) * SPLITS_V
-        best_v = tl.load(val_f32 + own_r)
-        best_i = tl.load(idx_i32 + own_r)
-        for s in tl.static_range(1, SPLITS_V):
-            sv = tl.load(val_f32 + own_r + s)
-            si = tl.load(idx_i32 + own_r + s)
-            better = (sv > best_v) | ((sv == best_v) & (si < best_i))
-            best_v = tl.where(better, sv, best_v)
-            best_i = tl.where(better, si, best_i)
-        for q in tl.static_range(WORLD):
-            if q != rank:
-                base_q = local + slot_off + (q * m + r) * 2
+        if SPLITS_V == 1:
+            best_v = tl.load(val_f32 + own_r)
+            best_i = tl.load(idx_i32 + own_r)
+        else:
+            sp = tl.arange(0, SPLITS_PAD)
+            sp_ok = sp < SPLITS_V
+            sv = tl.load(val_f32 + own_r + sp, mask=sp_ok, other=float("-inf"))
+            si = tl.load(idx_i32 + own_r + sp, mask=sp_ok, other=0x7FFFFFFF)
+            best_v = tl.max(sv, axis=0)
+            best_i = tl.min(tl.where(sp_ok & (sv == best_v), si, 0x7FFFFFFF), axis=0).to(tl.int32)
+        for step in tl.static_range(1, WORLD):
+            q = (rank + (WORLD - step)) % WORLD
+            base_q = local + slot_off + (q * m + r) * 2
+            vb = tl.load(base_q, volatile=True)
+            while vb == _SENTINEL_C:
                 vb = tl.load(base_q, volatile=True)
-                while vb == _SENTINEL_C:
-                    vb = tl.load(base_q, volatile=True)
+            ib = tl.load(base_q + 1, volatile=True)
+            while ib == _SENTINEL_C:
                 ib = tl.load(base_q + 1, volatile=True)
-                while ib == _SENTINEL_C:
-                    ib = tl.load(base_q + 1, volatile=True)
-                vf = vb.to(tl.float32, bitcast=True)
-                better = (vf > best_v) | ((vf == best_v) & (ib < best_i))
-                best_v = tl.where(better, vf, best_v)
-                best_i = tl.where(better, ib, best_i)
+            vf = vb.to(tl.float32, bitcast=True)
+            better = (vf > best_v) | ((vf == best_v) & (ib < best_i))
+            best_v = tl.where(better, vf, best_v)
+            best_i = tl.where(better, ib, best_i)
         tl.store(out_tok_i32 + r, best_i)
 
+    # 3. Clear clear_slot = (slot + 2) % 4 across all CTAs before advancing slot
     prev_off = clear_slot.to(tl.int64) * slot_words
-    for r in range(0, prev_m):
-        for q in tl.static_range(WORLD):
-            if q != rank:
-                base_c = local + prev_off + (q * prev_m + r) * 2
-                tl.store(base_c, _SENTINEL_C)
-                tl.store(base_c + 1, _SENTINEL_C)
+    for r in range(pid, prev_m, nprog):
+        for step in tl.static_range(1, WORLD):
+            q = (rank + step) % WORLD
+            base_c = local + prev_off + (q * prev_m + r) * 2
+            tl.store(base_c, _SENTINEL_C)
+            tl.store(base_c + 1, _SENTINEL_C)
 
-    tl.store(state + 3 + slot, m)
-    tl.store(state + 3 + clear_slot, 0)
-    tl.store(state, (slot + 1) % 4)
+    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    if ticket == nprog - 1:
+        tl.store(state + 3 + slot, m)
+        tl.store(state + 3 + clear_slot, 0)
+        tl.store(state, (slot + 1) % 4)
+        tl.store(state + 2, 0)
 
 
 def dep_lmhead_allgather_bf16_sm90(x: torch.Tensor, lam: DepLmHeadLamportSm90) -> torch.Tensor:
@@ -1946,8 +2042,9 @@ def dep_lmhead_alltoall_transpose_sm90(
         lam.rank,
         lam.a2a.max_words,
         WORLD=lam.world,
-        BLOCK=_BLOCK,
-        num_warps=4,
+        BLOCK=_AG_BLOCK,
+        VW_ALIGNED=(vw % _AG_BLOCK == 0),
+        num_warps=8,
     )
     return dst
 
@@ -1957,10 +2054,10 @@ def _argmax_splits_v(total_rows: int, v_shard: int) -> int:
         return 1
     if total_rows <= 4:
         return 32 if v_shard >= 16384 else 16
-    if total_rows <= 16:
+    if total_rows <= 96:
         return 16
-    if total_rows <= 64:
-        return 4
+    if total_rows <= 512:
+        return 8
     return 1
 
 
@@ -1986,10 +2083,12 @@ def dep_lmhead_argmax_exchange_sm90(
         chunk_v,
         SPLITS_V=splits_v,
         BLOCK=1024 if splits_v >= 16 else 2048,
-        num_warps=8,
+        num_warps=4,
     )
     out = torch.empty((m,), dtype=torch.int32, device=dev)
-    _dep_argmax_exchange_kernel[(1,)](
+    splits_pad = triton.next_power_of_2(splits_v)
+    nprog = max(1, min(m, _PROGRAMS))
+    _dep_argmax_exchange_kernel[(nprog,)](
         vals,
         idxs,
         out,
@@ -2000,7 +2099,8 @@ def dep_lmhead_argmax_exchange_sm90(
         lam.arg.max_words,
         WORLD=lam.world,
         SPLITS_V=splits_v,
-        num_warps=1,
+        SPLITS_PAD=splits_pad,
+        num_warps=1 if splits_pad <= 32 else 2,
     )
     return out
 
@@ -3092,7 +3192,7 @@ def tp_lamport_argmax_exchange_sm90(
         chunk_v,
         SPLITS_V=splits_v,
         BLOCK=1024 if splits_v >= 16 else 2048,
-        num_warps=8,
+        num_warps=4,
     )
     out = torch.empty((m,), dtype=torch.int32, device=dev)
     _tp_lamport_argmax_kernel[(_PROGRAMS,)](

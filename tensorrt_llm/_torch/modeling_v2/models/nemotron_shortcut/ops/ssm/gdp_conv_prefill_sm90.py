@@ -63,7 +63,6 @@ def _causal_conv1d_w4_silu_sm90_kernel(
             x_ptr + (t0 + p0).to(tl.int64) * x_stride_t + c64,
             mask=c_ok,
             other=0.0,
-            eviction_policy="evict_first",
         ).to(tl.float32)
     elif has_init:
         h0 = tl.load(s_base + (3 + p0) * s_stride_k, mask=c_ok, other=0.0).to(tl.float32)
@@ -76,7 +75,6 @@ def _causal_conv1d_w4_silu_sm90_kernel(
             x_ptr + (t0 + p1).to(tl.int64) * x_stride_t + c64,
             mask=c_ok,
             other=0.0,
-            eviction_policy="evict_first",
         ).to(tl.float32)
     elif has_init:
         h1 = tl.load(s_base + (3 + p1) * s_stride_k, mask=c_ok, other=0.0).to(tl.float32)
@@ -89,27 +87,67 @@ def _causal_conv1d_w4_silu_sm90_kernel(
             x_ptr + (t0 + p2).to(tl.int64) * x_stride_t + c64,
             mask=c_ok,
             other=0.0,
-            eviction_policy="evict_first",
         ).to(tl.float32)
     elif has_init:
         h2 = tl.load(s_base + (3 + p2) * s_stride_k, mask=c_ok, other=0.0).to(tl.float32)
     else:
         h2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
 
-    for k in range(c_start, c_end):
-        t64 = (t0 + k).to(tl.int64)
-        xc = tl.load(
-            x_ptr + t64 * x_stride_t + c64,
+    out_ty = out_ptr.dtype.element_ty
+    k = c_start
+    while k + 3 < c_end:
+        t64_0 = (t0 + k).to(tl.int64)
+        x0 = tl.load(x_ptr + t64_0 * x_stride_t + c64, mask=c_ok, other=0.0).to(tl.float32)
+        x1 = tl.load(x_ptr + (t64_0 + 1) * x_stride_t + c64, mask=c_ok, other=0.0).to(tl.float32)
+        x2 = tl.load(x_ptr + (t64_0 + 2) * x_stride_t + c64, mask=c_ok, other=0.0).to(tl.float32)
+        x3 = tl.load(x_ptr + (t64_0 + 3) * x_stride_t + c64, mask=c_ok, other=0.0).to(tl.float32)
+        a0 = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x0
+        a1 = w0 * h1 + w1 * h2 + w2 * x0 + w3 * x1
+        a2 = w0 * h2 + w1 * x0 + w2 * x1 + w3 * x2
+        a3 = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3
+        tl.store(
+            out_ptr + t64_0 * o_stride_t + c64,
+            (a0 * tl.sigmoid(a0)).to(out_ty),
             mask=c_ok,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
+            cache_modifier=".cs",
+        )
+        tl.store(
+            out_ptr + (t64_0 + 1) * o_stride_t + c64,
+            (a1 * tl.sigmoid(a1)).to(out_ty),
+            mask=c_ok,
+            cache_modifier=".cs",
+        )
+        tl.store(
+            out_ptr + (t64_0 + 2) * o_stride_t + c64,
+            (a2 * tl.sigmoid(a2)).to(out_ty),
+            mask=c_ok,
+            cache_modifier=".cs",
+        )
+        tl.store(
+            out_ptr + (t64_0 + 3) * o_stride_t + c64,
+            (a3 * tl.sigmoid(a3)).to(out_ty),
+            mask=c_ok,
+            cache_modifier=".cs",
+        )
+        h0 = x1
+        h1 = x2
+        h2 = x3
+        k += 4
+
+    while k < c_end:
+        t64 = (t0 + k).to(tl.int64)
+        xc = tl.load(x_ptr + t64 * x_stride_t + c64, mask=c_ok, other=0.0).to(tl.float32)
         acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * xc
-        y = (acc * tl.sigmoid(acc)).to(out_ptr.dtype.element_ty)
-        tl.store(out_ptr + t64 * o_stride_t + c64, y, mask=c_ok, cache_modifier=".cs")
+        tl.store(
+            out_ptr + t64 * o_stride_t + c64,
+            (acc * tl.sigmoid(acc)).to(out_ty),
+            mask=c_ok,
+            cache_modifier=".cs",
+        )
         h0 = h1
         h1 = h2
         h2 = xc
+        k += 1
 
     if FUSE_STATE:
         if slot >= 0:
@@ -204,7 +242,7 @@ def fast_causal_conv1d_fwd_sm90(
     if n == 0 or c == 0 or raw.shape[0] == 0:
         return True
     longest_i = max(1, int(longest))
-    t_chunk = 32 if longest_i <= 2048 else 128
+    t_chunk = 64
     n_chunks = max(1, triton.cdiv(longest_i, t_chunk))
     fuse_state = n_chunks == 1
     block_c = 512

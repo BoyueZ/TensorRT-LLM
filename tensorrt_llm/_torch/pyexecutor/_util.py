@@ -2263,6 +2263,11 @@ class KvCacheCreator:
                 free_mem, _ = torch.cuda.mem_get_info()
                 max_gpu_total_bytes = int(
                     self._kv_cache_config.free_gpu_memory_fraction * free_mem)
+                est_cap_frac = float(
+                    os.environ.get("TLLM_KV_EST_MAX_GPU_FRACTION", "0") or 0)
+                if 0.0 < est_cap_frac < 1.0:
+                    max_gpu_total_bytes = min(max_gpu_total_bytes,
+                                              int(est_cap_frac * free_mem))
                 if (self._max_gpu_total_bytes_in is not None
                         and self._max_gpu_total_bytes_in > 0):
                     max_gpu_total_bytes = min(max_gpu_total_bytes,
