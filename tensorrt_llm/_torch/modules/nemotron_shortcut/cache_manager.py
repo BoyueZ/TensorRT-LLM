@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import math
+import os
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 
-from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2State
+from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2LayerCache, Mamba2State
 from tensorrt_llm._torch.pyexecutor.config_utils import (
     build_mamba_kv_cache_params,
     get_nemotron_shortcut_layer_masks,
@@ -18,11 +20,181 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+    MambaAcceptanceBatch,
+    MambaLayerCache,
+    MambaStateLayout,
     _get_local_mamba_cache_layout,
+    _promote_intermediate_states,
+    _stack_state_views,
 )
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_size_in_bytes
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole, PageIndexMode
+
+_USE_SM90_GDP_REPLAY = os.environ.get("TLLM_SHORTCUT_SM90_GDP_REPLAY", "1") != "0"
+
+
+@dataclass(frozen=True, kw_only=True)
+class GdpReplayLayerCache(Mamba2LayerCache):
+    """Per-layer GDP cache view exposing compact speculative replay buffers."""
+
+    replay_k: torch.Tensor | None = None
+    replay_v: torch.Tensor | None = None
+    replay_g: torch.Tensor | None = None
+    replay_beta: torch.Tensor | None = None
+
+
+class GdpReplayState(Mamba2State):
+    """Zero-intermediate-SSM speculative state using compact per-step GDP replay."""
+
+    uses_replay = False
+
+    def __init__(self, *, num_householder: int) -> None:
+        super().__init__(stochastic_rounding=False)
+        self._num_householder = int(num_householder)
+        self.replay_k: torch.Tensor | None = None
+        self.replay_v: torch.Tensor | None = None
+        self.replay_g: torch.Tensor | None = None
+        self.replay_beta: torch.Tensor | None = None
+
+    def bind(
+        self,
+        context: MambaStateLayout,
+        ssm_states: list[torch.Tensor],
+        conv_states: list[torch.Tensor],
+    ) -> None:
+        from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_cute_sm90 import (
+            is_cute_gdp_replay_ready,
+        )
+
+        self._ssm_states = tuple(ssm_states)
+        self._conv_states = tuple(conv_states)
+        self._stacked_ssm = _stack_state_views(ssm_states)
+        self._stacked_conv = _stack_state_views(conv_states)
+        if not context.mamba_pp_layers:
+            return
+
+        device = ssm_states[0].device
+        if context.spec_config is None:
+            return
+
+        tokens_per_step = int(context.spec_config.tokens_per_gen_step)
+        ssm_shape = tuple(context.ssm_state_shape)
+        can_replay = (
+            _USE_SM90_GDP_REPLAY
+            and is_cute_gdp_replay_ready()
+            and context.ssm_state_dtype == torch.float32
+            and len(ssm_shape) == 3
+            and ssm_shape[2] == 128
+            and (ssm_shape[1] % 8 == 0)
+            and 2 <= tokens_per_step <= 8
+            and device.type == "cuda"
+            and torch.cuda.get_device_capability(device)[0] == 9
+        )
+        if not can_replay:
+            super().bind(context, ssm_states, conv_states)
+            return
+
+        num_layers = len(context.mamba_pp_layers)
+        max_bs = int(context.max_batch_size)
+        heads, dv, dk = ssm_shape
+        m = self._num_householder
+        self.intermediate_ssm = None
+        self.replay_k = torch.empty(
+            (num_layers, max_bs, tokens_per_step, m, heads, dk),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        self.replay_v = torch.empty(
+            (num_layers, max_bs, tokens_per_step, m, heads, dv),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        self.replay_g = torch.empty(
+            (num_layers, max_bs, tokens_per_step, heads),
+            dtype=torch.float32,
+            device=device,
+        )
+        self.replay_beta = torch.empty(
+            (num_layers, max_bs, tokens_per_step, m, heads),
+            dtype=torch.float32,
+            device=device,
+        )
+        self.intermediate_conv = torch.zeros(
+            [num_layers, max_bs, tokens_per_step] + list(context.conv_state_shape),
+            dtype=context.conv_state_dtype,
+            device=device,
+        )
+        self.intermediate_indices = torch.arange(max_bs, dtype=torch.int32, device=device)
+
+    def _layer_cache_fields(self, layer_offset: int) -> dict[str, torch.Tensor | None]:
+        fields = super()._layer_cache_fields(layer_offset)
+        if self.replay_k is not None:
+            fields["replay_k"] = self.replay_k[layer_offset]
+            fields["replay_v"] = self.replay_v[layer_offset]
+            fields["replay_g"] = self.replay_g[layer_offset]
+            fields["replay_beta"] = self.replay_beta[layer_offset]
+        return fields
+
+    def make_layer_cache(
+        self, layer_offset: int, conv: torch.Tensor, temporal: torch.Tensor
+    ) -> MambaLayerCache:
+        return GdpReplayLayerCache(
+            conv=conv, temporal=temporal, **self._layer_cache_fields(layer_offset)
+        )
+
+    def update(self, batch: MambaAcceptanceBatch) -> None:
+        if self.intermediate_indices is None:
+            return
+        if self.replay_k is not None:
+            from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_cute_sm90 import (
+                gdp_replay_promote_cute_sm90,
+            )
+
+            assert (
+                self.replay_v is not None
+                and self.replay_g is not None
+                and self.replay_beta is not None
+            )
+            if self._stacked_ssm is not None:
+                gdp_replay_promote_cute_sm90(
+                    self._stacked_ssm,
+                    self.replay_k,
+                    self.replay_v,
+                    self.replay_g,
+                    self.replay_beta,
+                    batch.source_state_indices,
+                    batch.accepted_positions,
+                    batch.destination_state_indices,
+                    batch.is_dummy_request,
+                )
+            else:
+                for layer_offset, dst in enumerate(self._ssm_states):
+                    gdp_replay_promote_cute_sm90(
+                        dst.unsqueeze(0),
+                        self.replay_k[layer_offset : layer_offset + 1],
+                        self.replay_v[layer_offset : layer_offset + 1],
+                        self.replay_g[layer_offset : layer_offset + 1],
+                        self.replay_beta[layer_offset : layer_offset + 1],
+                        batch.source_state_indices,
+                        batch.accepted_positions,
+                        batch.destination_state_indices,
+                        batch.is_dummy_request,
+                    )
+        else:
+            _promote_intermediate_states(
+                self._ssm_states, self.intermediate_ssm, batch, self._stacked_ssm
+            )
+        _promote_intermediate_states(
+            self._conv_states, self.intermediate_conv, batch, self._stacked_conv
+        )
+
+    def shutdown(self) -> None:
+        super().shutdown()
+        self.replay_k = None
+        self.replay_v = None
+        self.replay_g = None
+        self.replay_beta = None
 
 
 def get_nemotron_shortcut_cache_params(
@@ -69,6 +241,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         if dtype not in (DataType.BF16, DataType.NVFP4):
             raise ValueError("Nemotron Shortcut supports BF16 and NVFP4 attention KV caches")
         self.index_key_dim = config.index_head_dim if config.index_topk is not None else 0
+        self._gdp_num_householder = int(getattr(config, "gdp_num_householder", 1))
         super().__init__(
             pretrained_config=config,
             dtype=dtype,
@@ -77,9 +250,11 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         )
 
     def _initialize_spec_state(self) -> Mamba2State | None:
-        # GDP records a complete convolution window and recurrent state per
-        # candidate. The executor promotes the accepted pair for each request.
-        return Mamba2State() if self.spec_config is not None else None
+        if self.spec_config is None:
+            return None
+        if _USE_SM90_GDP_REPLAY:
+            return GdpReplayState(num_householder=self._gdp_num_householder)
+        return Mamba2State()
 
     @classmethod
     def _estimate_attention_cache_cost(

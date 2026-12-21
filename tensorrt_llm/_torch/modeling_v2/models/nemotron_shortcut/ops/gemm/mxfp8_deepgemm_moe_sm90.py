@@ -683,6 +683,8 @@ def _get_shared_masked_entry(dev, E_loc, max_m, latent, inter, n_pairs, T):
         return b
     if b is None or not b["pinned_by_graph"]:
         default_cap_m = 640 if E_loc <= 64 else (384 if E_loc <= 128 else 256)
+        if max_m > default_cap_m:
+            return _alloc_masked_entry(dev, E_loc, max_m, latent, inter, n_pairs, T)
         cap_m = max(max_m, default_cap_m, b["cap_m"] if b is not None else 0)
         cap_p = max(n_pairs, cap_m * 10, b["cap_p"] if b is not None else 0)
         cap_t = max(T, cap_m, b["cap_t"] if b is not None else 0)
@@ -1593,8 +1595,8 @@ def _deepgemm_moe_contiguous_chunk(
     zero_sync = _supports_contig_neg1(dev) and (
         (in_graph and m_cap <= 220_000)
         or (ep_size <= 2 and T <= 1024 and m_cap <= 220_000)
-        or (E_loc <= 64 and T <= 512 and m_cap <= 65_536)
-        or (tail_zs and E_loc <= 64 and m_cap <= 98_304)
+        or (E_loc <= 64 and T <= 2560 and m_cap <= 40_960)
+        or (tail_zs and E_loc <= 64 and m_cap <= 40_960)
     )
     use_fused_zs = zero_sync and cursor.ndim == 2
     if zero_sync:
@@ -1814,8 +1816,6 @@ def deepgemm_moe_contiguous_sm90(
     # chunk=32768 (EP8) / 16384 (EP4) avoids 8x redundant weight reads (3.46x faster on H200 SXM).
     if in_graph:
         chunk = 4096 if ep_size >= 4 else 16384
-    elif _TAIL_ZERO_SYNC_MOE.get() and E_loc <= 64:
-        chunk = 8192
     elif ep_size >= 8:
         chunk = 65536
     else:

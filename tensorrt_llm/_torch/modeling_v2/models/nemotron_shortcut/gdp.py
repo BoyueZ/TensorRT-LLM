@@ -206,6 +206,8 @@ def gdp_mixer(
     contexts, ctx_tokens, decodes = step.contexts, step.ctx_tokens, step.decodes
     tokens_per_decode, slots = step.width, step.slots
     cache = md.kv_cache_manager.mamba_layer_cache(layer_idx)
+    replay_k = getattr(cache, "replay_k", None)
+    use_replay_verify = tokens_per_decode > 1 and replay_k is not None
     convolved = None
     tail = None
     h, m, dv, dk = core.gdp_heads, core.m, core.gdp_dv, core.gdp_dk
@@ -213,6 +215,7 @@ def gdp_mixer(
     out = None
     if (
         not core.batch_invariant
+        and not use_replay_verify
         and contexts == 0
         and decodes > 0
         and decodes * h <= 64
@@ -412,7 +415,51 @@ def gdp_mixer(
             vd, kd, qd = vd.reshape(-1, m, h, dv), kd.reshape(-1, m, h, dk), qd.reshape(-1, h, dk)
             state = cache.temporal
             intermediate = cache.intermediate_ssm if tokens_per_decode > 1 else None
-            if inline_dec_db and qd.is_cuda:
+            if use_replay_verify:
+                from .ops.ssm.gdp_cute_sm90 import gdp_decode_replay_verify_cute_sm90
+
+                ok = gdp_decode_replay_verify_cute_sm90(
+                    qd,
+                    kd,
+                    vd,
+                    time[ctx_tokens:],
+                    beta[ctx_tokens:],
+                    layer["gdp_a_log"],
+                    layer["gdp_dt_bias"],
+                    core.gdp_g_clamp_value,
+                    state,
+                    slots[contexts:],
+                    out[ctx_tokens:],
+                    replay_k,
+                    cache.replay_v,
+                    cache.replay_g,
+                    cache.replay_beta,
+                    step.intermediate_rows,
+                    tokens_per_decode,
+                )
+                if not ok:
+                    ok = gdp_decode_replay_verify_cute_sm90(
+                        qd.contiguous(),
+                        kd.contiguous(),
+                        vd.contiguous(),
+                        time[ctx_tokens:].contiguous(),
+                        beta[ctx_tokens:].contiguous(),
+                        layer["gdp_a_log"].contiguous(),
+                        layer["gdp_dt_bias"].contiguous(),
+                        core.gdp_g_clamp_value,
+                        state,
+                        slots[contexts:].contiguous(),
+                        out[ctx_tokens:],
+                        replay_k,
+                        cache.replay_v,
+                        cache.replay_g,
+                        cache.replay_beta,
+                        step.intermediate_rows.contiguous(),
+                        tokens_per_decode,
+                    )
+                if not ok:
+                    raise RuntimeError("SM90 CuTe GDP replay verify kernel rejected tensor layout")
+            elif inline_dec_db and qd.is_cuda:
                 gdp_decode_strided_inline_db_sm90(
                     qd,
                     kd,

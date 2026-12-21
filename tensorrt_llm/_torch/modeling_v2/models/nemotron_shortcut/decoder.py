@@ -1589,7 +1589,7 @@ class ShortcutDecoder(DecoderModel):
             p.get("placement") is None
             and not self.batch_invariant
             and bool(getattr(p["expert_op"], "_accepts_precount", False))
-            and (1024 if self.local_experts <= 64 else 512) < total_m <= 65536
+            and (2560 if self.local_experts <= 64 else 512) < total_m <= 65536
         ):
             precount = precount_contig_sm90(ids, self.local_experts, self.moe_ep_rank)
         return (use_ag_fp8, x_in, ids, weights, my_rows, my_off, total_m, precount)
@@ -1701,7 +1701,7 @@ class ShortcutDecoder(DecoderModel):
             and bool(getattr(p["expert_op"], "_accepts_precount", False))
             and not torch.cuda.is_current_stream_capturing()
         )
-        masked_max_t = 1024 if self.local_experts <= 64 else 512
+        masked_max_t = 2560 if self.local_experts <= 64 else 512
         if (
             _USE_SM90_NCCL_FP8_AG
             and not self.batch_invariant
@@ -2320,12 +2320,8 @@ class _DecoderTarget:
             if prepared.dp_sizes is not None
             else (n_rows * (core._dep_lam.world if core._dep_lam is not None else 1))
         )
-        if tail_zs_cfg <= 0:
+        if tail_zs_cfg <= 0 or step_total_m > 3200:
             tail_zs_layers = 0
-        elif step_total_m > 20480:
-            tail_zs_layers = min(tail_zs_cfg, 2)
-        elif step_total_m > 8960:
-            tail_zs_layers = min(tail_zs_cfg, 3)
         else:
             tail_zs_layers = tail_zs_cfg
         for li, p in enumerate(core._layers):
@@ -2597,11 +2593,11 @@ class _DecoderTarget:
                         lam_zs_guaranteed = (
                             is_fp8_expert
                             and core.local_experts <= 64
-                            and (total_m_lam <= 512 or is_tail_zs)
+                            and (total_m_lam <= 2560 or is_tail_zs)
                         )
                         lam_split = (
                             not torch.cuda.is_current_stream_capturing()
-                            and total_m_lam > (1024 if core.local_experts <= 64 else 512)
+                            and total_m_lam > (2560 if core.local_experts <= 64 else 512)
                             and not lam_zs_guaranteed
                         )
                         with torch.cuda.stream(moe_stream):
@@ -2664,12 +2660,12 @@ class _DecoderTarget:
                         and (
                             (
                                 ag_state[0] in ("fp8_packed", "raw")
-                                and nccl_total_m <= (1024 if core.local_experts <= 64 else 512)
+                                and nccl_total_m <= (2560 if core.local_experts <= 64 else 512)
                             )
                             or (
                                 is_fp8_expert
                                 and core.local_experts <= 64
-                                and (nccl_total_m <= 512 or is_tail_zs)
+                                and (nccl_total_m <= 2560 or is_tail_zs)
                             )
                         )
                     )
