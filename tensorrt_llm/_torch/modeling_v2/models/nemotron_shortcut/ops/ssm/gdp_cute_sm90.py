@@ -1940,6 +1940,10 @@ def gdp_decode_replay_verify_cute_sm90(
     batch = slots.numel()
     if batch <= 2:
         warps, rows_per_warp = 2, 2
+    elif dv >= 128 and batch <= 8:
+        warps, rows_per_warp = 2, 8
+    elif dv >= 128:
+        warps, rows_per_warp = 1, 8
     else:
         warps, rows_per_warp = 1, 4
     launcher = _compile_gdp_decode_replay_verify(
@@ -2009,8 +2013,8 @@ def gdp_replay_promote_cute_sm90(
             dummy_buf = dummy_buf.contiguous()
         dummy_ptr = dummy_buf.data_ptr()
 
-    if dv >= 128 and num_gens >= 12:
-        warps, rows_per_warp = 4, 4
+    if dv >= 128 and num_gens >= 8:
+        warps, rows_per_warp = 4, 8
     else:
         warps, rows_per_warp = 1, 8
     launcher = _compile_gdp_replay_promote(tokens, m, h, dv, warps, rows_per_warp)
@@ -2061,9 +2065,12 @@ def warmup_cute_gdp_sm90(
                 _compile_verify_conv(w, 64, _USE_SM90_PDL)
             _compile_gdp_decode_replay_verify(w, m, h, dv, _USE_SM90_PDL, 2, 2)
             _compile_gdp_decode_replay_verify(w, m, h, dv, _USE_SM90_PDL, 1, 4)
+            if dv >= 128:
+                _compile_gdp_decode_replay_verify(w, m, h, dv, _USE_SM90_PDL, 2, 8)
+                _compile_gdp_decode_replay_verify(w, m, h, dv, _USE_SM90_PDL, 1, 8)
             _compile_gdp_replay_promote(w, m, h, dv, 1, 8)
             if dv >= 128:
-                _compile_gdp_replay_promote(w, m, h, dv, 4, 4)
+                _compile_gdp_replay_promote(w, m, h, dv, 4, 8)
         pdl = _USE_SM90_PDL if w > 1 else False
         _compile_gdp_decode(w, m, h, dv, pdl, 2, 2)
         _compile_gdp_decode(w, m, h, dv, pdl, 1, 4)

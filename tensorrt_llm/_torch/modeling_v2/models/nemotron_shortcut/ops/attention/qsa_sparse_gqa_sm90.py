@@ -327,8 +327,21 @@ def _qsa_sm90_launch_config(
     sp = 1
     num_stages = 4 if use_bn64 else 2
     if _USE_QSA_SPLITK and sp_tiles >= 2 and 0 < base_ctas < 256:
-        if use_bn64 and num_kv_heads == 2 and selected_width >= 1024 and 32 < rows <= 96:
-            sp = 3 if rows <= 64 else 6
+        if use_bn64 and num_kv_heads == 2 and selected_width >= 1024 and 16 < rows <= 96:
+            if rows <= 28:
+                block_n = 32
+                sp = 8
+            elif rows <= 32:
+                sp = 4
+            elif rows <= 44:
+                sp = 3
+            elif rows <= 52:
+                block_n = 32
+                sp = 4
+            elif rows <= 64:
+                sp = 2
+            else:
+                sp = 3
         elif use_bn64 and num_kv_heads == 1 and selected_width >= 1024 and 64 < rows <= 96:
             sp = 3
             num_stages = 2

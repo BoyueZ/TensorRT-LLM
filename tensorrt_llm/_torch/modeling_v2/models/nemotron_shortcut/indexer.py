@@ -92,7 +92,12 @@ class _Layout:
         for layer in layers:
             if layer not in manager.layer_offsets:
                 continue
-            view = manager.get_index_k_buffer(layer, head_dim=index_dim)
+            if getattr(manager, "compact_fp8_index_key", False):
+                view = manager.get_index_k_buffer(
+                    layer, head_dim=index_dim + 4, dtype=torch.uint8
+                )
+            else:
+                view = manager.get_index_k_buffer(layer, head_dim=index_dim)
             if view is None:
                 raise ValueError(f"Attention layer {layer} has no registered index-key buffer")
             self.views[layer] = view

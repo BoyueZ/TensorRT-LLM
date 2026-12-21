@@ -566,7 +566,20 @@ def _index_scores_fp8_balanced_decode_sm90_kernel(
 
 def _check_fp8_page_cache(cache: torch.Tensor, head_dim: int) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     tpb = cache.shape[1]
-    if (
+    if cache.dtype == torch.uint8:
+        if (
+            cache.dim() != 4
+            or cache.shape[3] != head_dim + 4
+            or cache.stride(3) != 1
+            or cache.stride(1) != head_dim + 4
+            or head_dim < 16
+            or head_dim % 4 != 0
+            or cache.stride(0) % 4 != 0
+        ):
+            raise ValueError(
+                "index_fp8_sm90 compact cache requires [slots, tpb, 1, D+4] uint8 index-key cache"
+            )
+    elif (
         cache.dtype != torch.bfloat16
         or cache.dim() != 4
         or cache.stride(3) != 1
@@ -575,7 +588,9 @@ def _check_fp8_page_cache(cache: torch.Tensor, head_dim: int) -> tuple[torch.Ten
         or head_dim % 4 != 0
         or cache.stride(0) % 2 != 0
     ):
-        raise ValueError("index_fp8_sm90 requires [slots, tpb, 1, D] bf16 index-key cache")
+        raise ValueError(
+            "index_fp8_sm90 requires [slots, tpb, 1, D] bf16 or [slots, tpb, 1, D+4] uint8 index-key cache"
+        )
     cache_fp8 = cache.view(torch.float8_e4m3fn)
     cache_f32 = cache.view(torch.float32)
     scale_off_f32 = (tpb * head_dim) // 4

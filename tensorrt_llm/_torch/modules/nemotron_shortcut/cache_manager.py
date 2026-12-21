@@ -32,6 +32,36 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole, PageIndexMode
 
 _USE_SM90_GDP_REPLAY = os.environ.get("TLLM_SHORTCUT_SM90_GDP_REPLAY", "1") != "0"
+_USE_SM90_FP8_INDEX_KEY = os.environ.get("TLLM_SHORTCUT_SM90_FP8_INDEX_KEY", "1") != "0"
+_USE_SM90_COMPACT_FP8_INDEX_KEY = (
+    os.environ.get("TLLM_SHORTCUT_SM90_COMPACT_FP8_INDEX_KEY", "1") != "0"
+)
+
+
+def _use_compact_fp8_index_key(index_dim: int, model_config: Any = None) -> bool:
+    if (
+        not _USE_SM90_FP8_INDEX_KEY
+        or not _USE_SM90_COMPACT_FP8_INDEX_KEY
+        or index_dim < 16
+        or (index_dim % 4) != 0
+    ):
+        return False
+    if os.environ.get("FORCE_DETERMINISTIC", "0") == "1":
+        return False
+    if model_config is not None and bool(getattr(model_config, "batch_invariant", False)):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return torch.cuda.get_device_capability()[0] == 9
+    except Exception:
+        return False
+
+
+def _index_key_bytes_per_token(index_dim: int, compact_fp8: bool) -> int:
+    if index_dim <= 0:
+        return 0
+    return (index_dim + 4) if compact_fp8 else (index_dim * torch.bfloat16.itemsize)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -241,6 +271,10 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         if dtype not in (DataType.BF16, DataType.NVFP4):
             raise ValueError("Nemotron Shortcut supports BF16 and NVFP4 attention KV caches")
         self.index_key_dim = config.index_head_dim if config.index_topk is not None else 0
+        self.compact_fp8_index_key = _use_compact_fp8_index_key(self.index_key_dim, model_config)
+        self._index_key_bytes = _index_key_bytes_per_token(
+            self.index_key_dim, self.compact_fp8_index_key
+        )
         self._gdp_num_householder = int(getattr(config, "gdp_num_householder", 1))
         super().__init__(
             pretrained_config=config,
@@ -279,7 +313,10 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             kv_bytes += cls.calculate_scaling_factor_size_bytes(kv_elements, 16, DataType.FP8)
         else:
             kv_bytes = get_size_in_bytes(kv_elements, DataType.BF16)
-        return layer_count * (kv_bytes + index_dim * torch.bfloat16.itemsize), 0, 0
+        index_bytes = _index_key_bytes_per_token(
+            index_dim, _use_compact_fp8_index_key(index_dim, model_config)
+        )
+        return layer_count * (kv_bytes + index_bytes), 0, 0
 
     def _get_view_by_role_and_layer(
         self,
@@ -359,7 +396,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
     def _extra_buffers_per_layer(self, *, tokens_per_block: int) -> dict[int, list[BufferConfig]]:
         if not self.index_key_dim:
             return {}
-        size = self.index_key_dim * torch.bfloat16.itemsize * tokens_per_block
+        size = self._index_key_bytes * tokens_per_block
         return {
             local: [BufferConfig(role=Role.INDEX_KEY, size=size, coalescing_group=3)]
             for local in range(self.num_local_layers)
@@ -368,9 +405,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
 
     def get_layer_bytes_per_token(self, local_layer_idx: int, data_role: Role) -> int:
         index_bytes = (
-            0
-            if self._is_local_mamba_layer(local_layer_idx)
-            else self.index_key_dim * torch.bfloat16.itemsize
+            0 if self._is_local_mamba_layer(local_layer_idx) else self._index_key_bytes
         )
         if data_role == Role.INDEX_KEY:
             return index_bytes
