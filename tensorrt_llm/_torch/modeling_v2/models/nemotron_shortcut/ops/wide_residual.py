@@ -49,8 +49,9 @@ from .rms_norm import accumulate_squares, combine_lanes, normalize_into
 from .rubin_tcgen05 import device_sm_count, is_sm107
 
 _SM107_FAST_WR = os.environ.get("TLLM_SHORTCUT_SM107_FAST_WR", "1") == "1"
-_SM107_WR_REG = os.environ.get("TLLM_SHORTCUT_SM107_WR_REG", "0") == "1"
+_SM107_WR_REG = os.environ.get("TLLM_SHORTCUT_SM107_WR_REG", "1") == "1"
 _SM107_WR_REG_MIN_M = int(os.environ.get("TLLM_SHORTCUT_SM107_WR_REG_MIN_M", "48"))
+_SM107_WR_REG_MAX_M = int(os.environ.get("TLLM_SHORTCUT_SM107_WR_REG_MAX_M", "512"))
 _SM107_WR_REG_LARGE_BLOCK = int(os.environ.get("TLLM_SHORTCUT_SM107_WR_REG_LARGE_BLOCK", "512"))
 
 _SMEM_LIMIT = 40 * 1024
@@ -961,7 +962,11 @@ def wide_residual_reads(streams, pending, reads, eps, keep=True, plans=(None, No
         and is_sm107(streams.device)
     ):
         if tokens > 256:
-            cand_block = _SM107_WR_REG_LARGE_BLOCK if _SM107_WR_REG else 128
+            cand_block = (
+                _SM107_WR_REG_LARGE_BLOCK
+                if (_SM107_WR_REG and tokens <= _SM107_WR_REG_MAX_M)
+                else 128
+            )
         elif tokens >= 48:
             cand_block = 512
         else:
@@ -1041,7 +1046,7 @@ def wide_residual_reads(streams, pending, reads, eps, keep=True, plans=(None, No
     use_reg = (
         _SM107_WR_REG
         and is_sm107(device)
-        and tokens >= _SM107_WR_REG_MIN_M
+        and _SM107_WR_REG_MIN_M <= tokens <= _SM107_WR_REG_MAX_M
         and _lanes == _threads
         and _iters <= 4
         and _vectors % 32 == 0

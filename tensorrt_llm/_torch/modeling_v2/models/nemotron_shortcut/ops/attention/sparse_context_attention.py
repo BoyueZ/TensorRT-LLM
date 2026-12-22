@@ -1165,7 +1165,7 @@ DEFAULT_CONFIG = dict(
     kv_stages=10,
     load_warps=3,
     depth=2,
-    use_pdl=False,
+    use_pdl=os.environ.get("TLLM_SHORTCUT_SCTX_PDL", "1") != "0",
     rolled=0,
     chunked=True,
     lag_bound=True,

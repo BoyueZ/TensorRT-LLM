@@ -60,8 +60,12 @@ _DIE_COUNTERS_UP: dict[int, torch.Tensor] = {}
 _SM107_FGE_DIE_CLAIM = os.environ.get("TLLM_SHORTCUT_SM107_FGE_DIE_CLAIM", "1") != "0"
 _SM107_FGE_L2_PF = int(os.environ.get("TLLM_SHORTCUT_SM107_FGE_L2_PF", "4"))
 _SM107_RUBIN_FC1 = os.environ.get("TLLM_SHORTCUT_SM107_RUBIN_FC1", "1") != "0"
+_SM107_FC1_N256_MIN_TOKENS = int(
+    os.environ.get("TLLM_SHORTCUT_SM107_FC1_N256_MIN_TOKENS", "1280")
+)
+_SM107_FC1_RASTER_M = os.environ.get("TLLM_SHORTCUT_SM107_FC1_RASTER_M", "1") != "0"
 _SM107_FC2_N256_MIN_TOKENS = int(
-    os.environ.get("TLLM_SHORTCUT_SM107_FC2_N256_MIN_TOKENS", "513")
+    os.environ.get("TLLM_SHORTCUT_SM107_FC2_N256_MIN_TOKENS", "2048")
 )
 _RUBIN_UP_KERNELS: dict = {}
 
@@ -560,7 +564,11 @@ def fused_grouped_experts(
                 up.weight.shape[1] % 256 == 0
                 and (
                     (not sm107 and ntokens >= 1024)
-                    or (sm107 and _SM107_RUBIN_FC1 and ntokens >= 256)
+                    or (
+                        sm107
+                        and _SM107_RUBIN_FC1
+                        and ntokens >= _SM107_FC1_N256_MIN_TOKENS
+                    )
                     or (sm107 and not _SM107_RUBIN_FC1 and ntokens >= 4096)
                 )
             )
@@ -582,6 +590,7 @@ def fused_grouped_experts(
     )
     use_dc_up = sm107 and not use_2cta and _SM107_FGE_DIE_CLAIM
     up_pf = _SM107_FGE_L2_PF if use_dc_up else 0
+    up_rm = sm107 and _SM107_RUBIN_FC1 and _SM107_FC1_RASTER_M and fc1_mma_n == 256 and not use_2cta
     act, act_sf = run_up(
         x_q,
         x_sf,
@@ -597,6 +606,7 @@ def fused_grouped_experts(
         tile=tile,
         cluster=cluster,
         table=table,
+        raster_along_m=up_rm,
         l2_prefetch=up_pf,
         die_claim=use_dc_up,
     )

@@ -86,21 +86,50 @@ class AdpPrefillSyncController:
         cadence = self._cadence
         bal_mode = self._balance_mode
         is_release_step = cadence is None or ((self._cadence_step + 1) % cadence) == 0
-        can_balance_this_pass = (
-            bal_mode is not None
-            and real_gen_count >= self._balance_min_gen_requests
-            and (is_release_step or self._cadence_min_gen_requests > self._balance_min_gen_requests)
-        )
-        should_probe = can_balance_this_pass and bool(ctx_requests)
-        pending_prefill = 0
-        for req in ctx_requests:
-            remaining = int(req.context_remaining_length)
-            if should_probe and remaining > 0:
-                pending_prefill += max(1, self.scheduler.probe_uncached_prefill_tokens(req))
-            else:
-                pending_prefill += remaining
 
-        dp_stats = self.executor.dist.tp_allgather_int64([pending_prefill, real_gen_count]).tolist()
+        max_num_tokens = self.scheduler.max_num_tokens
+        if bal_mode is None or max_num_tokens is None:
+            probe_limit = None
+        elif bal_mode == "median":
+            probe_limit = 2 * max_num_tokens
+        else:
+            dp_size = getattr(self.executor.dist, "tp_size", None)
+            probe_limit = (
+                dp_size * max_num_tokens if isinstance(dp_size, int) and dp_size > 0 else None
+            )
+
+        def _probe_pending() -> int:
+            total = 0
+            for req in ctx_requests:
+                remaining = int(req.context_remaining_length)
+                if remaining <= 0:
+                    continue
+                total += max(1, self.scheduler.probe_uncached_prefill_tokens(req))
+                if probe_limit is not None and total >= probe_limit:
+                    break
+            return total
+
+        if is_release_step:
+            should_probe = (
+                bal_mode is not None
+                and real_gen_count >= self._balance_min_gen_requests
+                and bool(ctx_requests)
+            )
+            if should_probe:
+                pending_prefill = _probe_pending()
+            else:
+                pending_prefill = sum(int(req.context_remaining_length) for req in ctx_requests)
+            dp_stats = self.executor.dist.tp_allgather_int64(
+                [pending_prefill, real_gen_count]
+            ).tolist()
+        else:
+            # Skip radix-tree prefix probing on non-release steps unless cadence does not hold.
+            has_pending = int(any(int(req.context_remaining_length) > 0 for req in ctx_requests))
+            pending_prefill = has_pending
+            dp_stats = self.executor.dist.tp_allgather_int64(
+                [has_pending, real_gen_count]
+            ).tolist()
+
         all_pending = [int(row[0]) for row in dp_stats]
         min_gen = min(int(row[1]) for row in dp_stats)
         any_pending = any(p > 0 for p in all_pending)
@@ -118,6 +147,19 @@ class AdpPrefillSyncController:
                 cadence_held = True
 
         if (
+            not is_release_step
+            and not cadence_held
+            and bal_mode is not None
+            and any_pending
+            and min_gen >= self._balance_min_gen_requests
+        ):
+            pending_prefill = _probe_pending() if ctx_requests else 0
+            all_pending = [
+                int(row[0])
+                for row in self.executor.dist.tp_allgather_int64([pending_prefill]).tolist()
+            ]
+
+        if (
             not cadence_held
             and bal_mode is not None
             and pending_prefill > 0
@@ -131,7 +173,6 @@ class AdpPrefillSyncController:
                 target = sum(all_pending) // len(all_pending)
             unit = max(self.scheduler.chunk_unit_size, self.scheduler.tokens_per_block, 32)
             prefill_cap = pad_up(max(self._balance_min_tokens, target), unit)
-            max_num_tokens = self.scheduler.max_num_tokens
             if max_num_tokens is not None and prefill_cap < max_num_tokens:
                 self.scheduler.set_adp_prefill_cap(prefill_cap)
                 self._capped = True

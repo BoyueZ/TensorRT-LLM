@@ -66,7 +66,20 @@ def _logits_stride(width: int, align: int, sm107: bool) -> int:
     if sm107 and width >= 4096 and (w // align) % 2 == 0:
         w += align
     return w
-_PREFILL_SCORE_BYTES = 1 << 30
+_PREFILL_SCORE_BYTES_ENV = os.environ.get("TLLM_SHORTCUT_PREFILL_SCORE_BYTES")
+_PREFILL_SCORE_BYTES_CACHE: dict[int, int] = {}
+
+
+def _prefill_score_bytes(device: torch.device) -> int:
+    if _PREFILL_SCORE_BYTES_ENV is not None:
+        return int(_PREFILL_SCORE_BYTES_ENV)
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    val = _PREFILL_SCORE_BYTES_CACHE.get(idx)
+    if val is None:
+        total = torch.cuda.get_device_properties(idx).total_memory
+        val = (6 << 30) if total >= 200 * (1 << 30) else (1 << 30)
+        _PREFILL_SCORE_BYTES_CACHE[idx] = val
+    return val
 _DECODE_SCORE_BYTES = 1400 << 20
 # TLLM_SHORTCUT_UNION_ATTENTION=0 keeps the torch row sort and the per-row split-K sparse GQA
 # for NVFP4 K/V everywhere. Batch-invariant runs always keep them.
@@ -108,7 +121,7 @@ _SELFSAMPLING_TOPK_VARLEN = None
 _SELFSAMPLING_TOPK_VARLEN_READY = None
 _SELFSAMPLING_TOPK_HOST = None
 _SM107_TOPK_VARLEN = os.environ.get("TLLM_SHORTCUT_SM107_TOPK_VARLEN", "1") == "1"
-_SM107_TOPK_SLAB512K = os.environ.get("TLLM_SHORTCUT_SM107_TOPK_SLAB512K", "1") == "1"
+_SM107_TOPK_SLAB512K = os.environ.get("TLLM_SHORTCUT_SM107_TOPK_SLAB512K", "0") == "1"
 
 
 def _topk_prefill_fn():
@@ -183,9 +196,9 @@ def _run_sm107_topk(
             run_varlen, varlen_ready, gvr_host = _topk_varlen_fns()
             if logits.dtype is torch.float16 and n > 1:
                 tier = -1
-                if 300 <= n <= 1024 and width >= 196608:
+                if 128 <= n <= 1024 and width >= 196608:
                     tier = 0
-                elif n >= 300 and width >= 98304:
+                elif n >= 128 and width >= 98304:
                     tier = 1
                 if tier >= 0:
                     k = indices.shape[1]
@@ -1497,12 +1510,16 @@ class IndexState:
                         gvr_host._device_profile_key(d_idx)
                     )
                     n_env = min(max(width, 1), logits_stride)
-                    nb = gvr_host._prefill_bucket(n_env)
-                    for tier in (0, 1):
-                        v16 = gvr_host._prefill_v16(tier, torch.float16, logits_stride)
-                        gvr_host._prefill_launcher(
-                            tier, self.topk, nb, torch.float16, False, v16, num_sms, sm_ver
-                        )
+                    warm_nbs = {
+                        gvr_host._prefill_bucket(min(b, n_env))
+                        for b in (65536, 131072, 262144, 524288, 1048576, n_env)
+                    }
+                    for nb in sorted(warm_nbs):
+                        for tier in (0, 1):
+                            v16 = gvr_host._prefill_v16(tier, torch.float16, logits_stride)
+                            gvr_host._prefill_launcher(
+                                tier, self.topk, nb, torch.float16, False, v16, num_sms, sm_ver
+                            )
                     if d_idx not in gvr_host._ws_hot:
                         gvr_host.default_workspace(
                             torch.empty(1, dtype=torch.float16, device=device)
@@ -1740,7 +1757,7 @@ class IndexState:
             and (self._mapping.enable_attention_dp or self._mapping.tp_size == 1)
         )
         prefill_elem = 2 if use_fp16_prefill else 4
-        budget = max(tile_m, _PREFILL_SCORE_BYTES // (prefill_elem * width))
+        budget = max(tile_m, _prefill_score_bytes(device) // (prefill_elem * width))
         passes = []
         first = 0
         while first < len(tiles):
