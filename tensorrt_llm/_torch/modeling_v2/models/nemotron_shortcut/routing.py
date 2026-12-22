@@ -56,6 +56,9 @@ _ONLINE_EPLB_LAYOUTS: dict[
     ((10, 3), QuantAlgo.MIXED_PRECISION): frozenset(
         {(4, False, 1, 4), (4, True, 1, 4), (2, False, 1, 2), (2, True, 1, 2)}
     ),
+    ((10, 7), QuantAlgo.MIXED_PRECISION): frozenset(
+        {(4, False, 1, 4), (4, True, 1, 4), (2, False, 1, 2), (2, True, 1, 2)}
+    ),
     ((10, 0), QuantAlgo.MXFP8): frozenset({(4, False, 1, 4)}),
     ((10, 3), QuantAlgo.MXFP8): frozenset({(4, False, 1, 4), (2, False, 1, 2)}),
 }
@@ -169,11 +172,12 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             "kv_cache_config.enable_kv_pool_rebalance=False."
         )
     if (
-        effective_mamba_ssm_cache_dtype(model_config, cache.mamba_ssm_cache_dtype) != torch.float32
+        effective_mamba_ssm_cache_dtype(model_config, cache.mamba_ssm_cache_dtype)
+        not in (torch.float32, torch.float16)
         or cache.mamba_ssm_stochastic_rounding
     ):
         raise NoTarget(
-            "The text decoder requires FP32 recurrent state without stochastic rounding."
+            "The text decoder requires FP32 or FP16 recurrent state without stochastic rounding."
         )
     # MV2-EXCEPTION(routing): 2x4 BF16 TP8 uses NCCL (1x8 SM103 stays AUTO).
     is_8gpu_bf16 = (
@@ -387,6 +391,26 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     if quant == QuantAlgo.MIXED_PRECISION:
         if layout not in _QUANTIZED_LAYOUTS:
             raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")
+        use_sm107_target = (
+            compute_capability == archs.SM_107
+            and os.environ.get("TLLM_SHORTCUT_SM107_TARGET", "1") == "1"
+        )
+        if use_sm107_target:
+            from .nvfp4__sm_107__default.weights import plan_weights
+
+            try:
+                plan_weights(model_config)
+            except ValueError as error:
+                raise NoTarget(str(error)) from error
+            if media:
+                from .nvfp4__sm_107__default.multimodal import (
+                    ShortcutNvfp4Sm107ForConditionalGenerationV2,
+                )
+
+                return ShortcutNvfp4Sm107ForConditionalGenerationV2
+            from .nvfp4__sm_107__default.modeling import ShortcutNvfp4Sm107ForCausalLM
+
+            return ShortcutNvfp4Sm107ForCausalLM
         from .nvfp4__sm_10x__default.weights import plan_weights
 
         try:

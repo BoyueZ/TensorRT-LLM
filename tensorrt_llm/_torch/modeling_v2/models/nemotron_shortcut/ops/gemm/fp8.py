@@ -7,6 +7,8 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
 
+from ..rubin_tcgen05 import cublas_scaled_mm_sm107
+
 
 class Fp8Projection(OpWrapper):
     """Project BF16 rows using E4M3 weights and explicit scalar calibration."""
@@ -29,16 +31,7 @@ class Fp8Projection(OpWrapper):
         packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
             x.contiguous(), input_scale
         )
-        return torch.ops.trtllm.cublas_scaled_mm(
-            packed,
-            weight.t(),
-            scale_a=input_scale,
-            scale_b=weight_scale,
-            bias=None,
-            out_dtype=x.dtype,
-            output_buffer_kind=0,
-            group=None,
-        )
+        return cublas_scaled_mm_sm107(packed, weight, input_scale, weight_scale, x.dtype)
 
     def reference(
         self,

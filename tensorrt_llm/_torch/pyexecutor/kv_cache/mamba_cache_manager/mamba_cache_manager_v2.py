@@ -2142,25 +2142,32 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         request: LlmRequest,
         context_current_position: Optional[int] = None,
     ) -> None:
-        points = set(request.expect_snapshot_points)
+        existing = request.expect_snapshot_points
+        point = self._branch_snapshot_points.get(request.py_request_id)
+        if existing and point is None:
+            return
         # Keep the flag usable without any configured snapshot placement. If a
         # placement is configured, preserve it: adding prompt_len can replace a
         # nearby recurrent checkpoint in the same radix-tree block because a
         # block stores one recurrent page per life cycle.
-        if not points:
-            points.add(request.prompt_len)
-        point = self._branch_snapshot_points.get(request.py_request_id)
-        current_position = (
-            request.context_current_position
-            if context_current_position is None
-            else context_current_position
-        )
         if point is not None:
+            current_position = (
+                request.context_current_position
+                if context_current_position is None
+                else context_current_position
+            )
             block = self._snapshot_alignment_block()
             if block is not None:
                 point = point // block * block
+            if existing and point <= current_position:
+                return
+            points = set(existing)
+            if not points:
+                points.add(request.prompt_len)
             if point > current_position:
                 points.add(point)
+        else:
+            points = {request.prompt_len}
         request.expect_snapshot_points = sorted(points)
         self._align_snapshot_points(request)
 

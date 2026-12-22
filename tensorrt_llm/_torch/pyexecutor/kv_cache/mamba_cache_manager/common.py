@@ -435,19 +435,40 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
 
         state_config = self.kv_cache_config.mamba_state_config
         interval = state_config.periodic_snapshot_interval
+        extra_start = (
+            tuple(state_config.additional_snapshot_offsets_from_start)
+            if self._supports_additional_snapshot_offsets
+            else ()
+        )
+        extra_end = (
+            tuple(state_config.additional_snapshot_offsets_from_end)
+            if self._supports_additional_snapshot_offsets
+            else ()
+        )
+        cache = getattr(self, "_base_snapshot_cache", None)
+        if cache is None:
+            cache = {}
+            self._base_snapshot_cache = cache
         for request in requests:
-            snapshot_points = set()
-            if interval is not None and interval > 0:
-                snapshot_points.update(range(interval, request.prompt_len + 1, interval))
-            if self._supports_additional_snapshot_offsets:
-                for offset in state_config.additional_snapshot_offsets_from_start:
-                    if offset <= request.prompt_len:
+            prompt_len = request.prompt_len
+            key = (interval, prompt_len, extra_start, extra_end)
+            pts = cache.get(key)
+            if pts is None:
+                snapshot_points = set()
+                if interval is not None and interval > 0:
+                    snapshot_points.update(range(interval, prompt_len + 1, interval))
+                for offset in extra_start:
+                    if offset <= prompt_len:
                         snapshot_points.add(offset)
-                for offset in state_config.additional_snapshot_offsets_from_end:
-                    point = request.prompt_len - offset
+                for offset in extra_end:
+                    point = prompt_len - offset
                     if point > 0:
                         snapshot_points.add(point)
-            request.expect_snapshot_points = sorted(snapshot_points)
+                pts = sorted(snapshot_points)
+                if len(cache) >= 4096:
+                    cache.clear()
+                cache[key] = pts
+            request.expect_snapshot_points = list(pts)
 
     @override
     def on_speculative_acceptance(

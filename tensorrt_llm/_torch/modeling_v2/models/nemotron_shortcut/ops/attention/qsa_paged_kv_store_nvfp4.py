@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -176,8 +176,15 @@ def _qsa_paged_kv_store_nvfp4_kernel(
     vs_stride_head,
     bt_stride_request,
     bt_stride_page,
+    idx_keys,
+    idx_cache,
+    idx_k_stride_row,
+    idx_c_stride_page,
+    idx_c_stride_token,
     HEAD_DIM: tl.constexpr,
     TOKENS_PER_BLOCK: tl.constexpr,
+    STORE_IDX_K: tl.constexpr,
+    IDX_DIM: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1).to(tl.int64)
@@ -191,6 +198,16 @@ def _qsa_paged_kv_store_nvfp4_kernel(
     ).to(tl.int64)
     valid = (page >= 0) & (page < num_pages)
     page = tl.maximum(page, 0)
+
+    if STORE_IDX_K:
+        if head == 0:
+            idx_d = tl.arange(0, IDX_DIM)
+            ik_val = tl.load(idx_keys + row * idx_k_stride_row + idx_d)
+            tl.store(
+                idx_cache + page * idx_c_stride_page + token * idx_c_stride_token + idx_d,
+                ik_val,
+                mask=valid,
+            )
 
     k_data, k_sf = _quantize_row(
         k + row * k_stride_row + head * k_stride_head,
@@ -251,6 +268,8 @@ def _store_nvfp4(
     block_table: torch.Tensor,
     tokens_per_block: int,
     kv_scale_orig_quant: torch.Tensor,
+    index_keys: Optional[torch.Tensor] = None,
+    index_cache: Optional[torch.Tensor] = None,
 ) -> None:
     """Quantize rows of K and V to NVFP4 and store them into their pages (see the entry)."""
     if k.ndim != 3 or v.shape != k.shape:
@@ -298,6 +317,24 @@ def _store_nvfp4(
         raise ValueError("NVFP4 K/V store: kv_scale_orig_quant must be a contiguous fp32 [3]")
     operands = (k, v, k_cache, v_cache, k_scale_cache, v_scale_cache, request_indices)
     operands += (logical_positions, block_table, kv_scale_orig_quant)
+    store_idx_k = index_keys is not None and index_cache is not None
+    if store_idx_k:
+        if index_keys.ndim != 2 or index_keys.shape[0] != rows or index_keys.stride(1) != 1:
+            raise ValueError("NVFP4 K/V store: index_keys must be [rows, idx_dim] with unit last stride")
+        idx_dim = int(index_keys.shape[1])
+        if idx_dim < 16 or idx_dim & (idx_dim - 1):
+            raise ValueError("NVFP4 K/V store: index_keys dim must be a power of two >= 16")
+        if (
+            index_cache.ndim != 4
+            or index_cache.shape[0] != k_cache.shape[0]
+            or index_cache.shape[1] != tokens_per_block
+            or index_cache.shape[3] != idx_dim
+            or index_cache.stride(3) != 1
+        ):
+            raise ValueError("NVFP4 K/V store: index_cache shape/stride mismatch")
+        operands += (index_keys, index_cache)
+    else:
+        idx_dim = 128
     if not all(t.is_cuda and t.device == k.device for t in operands):
         raise ValueError("NVFP4 K/V store: every operand must be on k's CUDA device")
     if rows == 0:
@@ -334,8 +371,15 @@ def _store_nvfp4(
         v_scale_cache.stride(1),
         block_table.stride(0),
         block_table.stride(1),
+        index_keys if store_idx_k else k,
+        index_cache if store_idx_k else k,
+        index_keys.stride(0) if store_idx_k else 0,
+        index_cache.stride(0) if store_idx_k else 0,
+        index_cache.stride(1) if store_idx_k else 0,
         HEAD_DIM=head_dim,
         TOKENS_PER_BLOCK=tokens_per_block,
+        STORE_IDX_K=store_idx_k,
+        IDX_DIM=idx_dim,
         num_warps=4,
     )
 
@@ -516,6 +560,9 @@ class QsaPagedKvStoreNvfp4(OpWrapper):
         block_table: torch.Tensor,
         tokens_per_block: int,
         kv_scale_orig_quant: torch.Tensor,
+        *,
+        index_keys: Optional[torch.Tensor] = None,
+        index_cache: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         _store_nvfp4(
             k=k,
@@ -529,6 +576,8 @@ class QsaPagedKvStoreNvfp4(OpWrapper):
             block_table=block_table,
             tokens_per_block=tokens_per_block,
             kv_scale_orig_quant=kv_scale_orig_quant,
+            index_keys=index_keys,
+            index_cache=index_cache,
         )
         return k_cache, v_cache, k_scale_cache, v_scale_cache
 
