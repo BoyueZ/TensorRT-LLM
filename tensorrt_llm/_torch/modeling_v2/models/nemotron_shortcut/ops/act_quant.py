@@ -316,7 +316,7 @@ def _copy_nvfp4_tail_kernel(
     BLOCK_DATA: tl.constexpr,
 ):
     r = tl.program_id(0).to(tl.int64)
-    dst_r = r + row_offset.to(tl.int64)
+    dst_r = r + row_offset
     if r < rows:
         for off in tl.static_range(0, DATA_I32_COLS, BLOCK_DATA):
             c = off + tl.arange(0, BLOCK_DATA)
@@ -340,7 +340,7 @@ def _copy_nvfp4_tail_kernel(
         )
         s = tl.load(src_sf + src_off, mask=bm)
         tl.store(dst_sf + dst_off, s, mask=bm)
-    elif dst_r >= pad_row.to(tl.int64):
+    elif dst_r >= pad_row:
         sf_words = PADDED_COLS // 4
         b = tl.arange(0, BLOCK_DATA)
         bm = b < sf_words

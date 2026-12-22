@@ -107,7 +107,7 @@ N_MAX = (16, 32, 64, 128)  # MMA N (rows per segment) the engine compiles for
 #: split an expert's rows into segments of n_max = 32.
 MAX_TOKENS = 256
 MASK_WORDS = (2, 4, 8, 16, 32)
-LOCAL_CAP = {2: 512, 4: 256, 8: 256, 16: 128, 32: 128}
+LOCAL_CAP = {2: 512, 4: 256, 8: 256, 16: 160, 32: 160}
 MAX_TOPK = 32
 # Call-state bytes of the CTAs' "output zeroed" counts, one int32 per parity (free words of
 # main's state layout: gen, done and the ticket pools take bytes 0-15, the counters start at 64).
