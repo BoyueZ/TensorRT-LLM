@@ -569,7 +569,7 @@ def _try_cake_call(
     cake_fn = _cake_gdp_fn()
     if cake_fn is None:
         return None
-    if not _state["cake_warm"]:
+    if not _state["cake_warm"] and not torch.cuda.is_current_stream_capturing():
         _cake_warm_up(q, k, v, log_decay, beta, pool)
         if _state["cake_disabled"]:
             return None
@@ -660,7 +660,7 @@ def try_cake_prefill_native(
         or pool.dtype not in (torch.float32, torch.float16, torch.bfloat16)
     ):
         return None
-    if not _state["cake_warm"]:
+    if not _state["cake_warm"] and not torch.cuda.is_current_stream_capturing():
         _cake_warm_up(q, k, v, log_decay, beta, pool)
         if _state["cake_disabled"]:
             return None
@@ -788,7 +788,10 @@ def chunked_prefill(
     if cake_out is not None:
         return cake_out
     try:
-        if (pool.dtype, use_qk_l2norm) not in _state["warm_dtypes"]:
+        if (
+            (pool.dtype, use_qk_l2norm) not in _state["warm_dtypes"]
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             _warm_up(q, k, v, log_decay, beta, pool, use_qk_l2norm=use_qk_l2norm)
         return _call_maybe_skew_split(
             q,

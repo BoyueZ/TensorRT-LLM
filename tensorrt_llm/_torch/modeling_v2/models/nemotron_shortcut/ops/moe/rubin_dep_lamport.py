@@ -1503,7 +1503,7 @@ def build_rubin_dep_ragged_sc_rs(
     if world not in (2, 4) or latent % 64 != 0 or max_rank_rows <= 0 or not is_sm107(device):
         return None
     try:
-        cap = min(max_rank_rows, 8192)
+        cap = min(max_rank_rows, 16384)
         buf_bytes = world * cap * latent * 4
         return _build_sc_ring(mapping, cap, buf_bytes, NEG0_F32, device)
     except Exception as error:  # noqa: BLE001

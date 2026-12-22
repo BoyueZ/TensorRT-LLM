@@ -1835,7 +1835,7 @@ def build_dep_lamport_ragged(
             rubin_rs_bf16 = build_rubin_dep_ragged_sc_rs_bf16(
                 mapping, latent, min(max_rank_rows, 16384), device
             )
-        max_rs_rank = min(max_rank_rows, 8192)
+        max_rs_rank = min(max_rank_rows, 16384)
         if rubin_rs_bf16 is None or os.environ.get("TLLM_SHORTCUT_DEP_RS_NORM", "1") == "0":
             max_rs_words = world * max_rs_rank * latent
             rs = _build_ring(mapping, max_rs_words, device)

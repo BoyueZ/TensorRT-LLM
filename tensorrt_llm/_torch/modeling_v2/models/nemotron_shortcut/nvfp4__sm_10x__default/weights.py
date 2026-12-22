@@ -444,21 +444,26 @@ def _all_logical_input_scales_uniform(
 
 def _share_experts(core: Any, weights: Mapping[str, Any]) -> None:
     """Share this rank's host copies of routed experts in slot layout for online EPLB."""
+    warmup_prefixes = getattr(core, "warmup_placements", ())
     for prefix, eplb in core.expert_placements.items():
-        if not eplb.online:
+        is_warmup = prefix in warmup_prefixes
+        if not eplb.online and not is_warmup:
             continue
-        slot_weights = core.slot_weights(prefix)
-        parts = {plane: core.projections[f"{prefix}experts_{plane}"][0] for plane in ("up", "down")}
-        eplb.share_experts(
-            slot_weights,
-            partial(
-                _read_host_expert_plane,
-                parts=parts,
-                slot_weights=slot_weights,
-                weights=weights,
-            ),
-        )
-        core.eplb_host_copies.add(prefix)
+        if eplb.online:
+            slot_weights = core.slot_weights(prefix)
+            parts = {
+                plane: core.projections[f"{prefix}experts_{plane}"][0] for plane in ("up", "down")
+            }
+            eplb.share_experts(
+                slot_weights,
+                partial(
+                    _read_host_expert_plane,
+                    parts=parts,
+                    slot_weights=slot_weights,
+                    weights=weights,
+                ),
+            )
+            core.eplb_host_copies.add(prefix)
         for plane in ("up", "down"):
             name = f"{prefix}experts_{plane}"
             part = core.projections[name][0]
