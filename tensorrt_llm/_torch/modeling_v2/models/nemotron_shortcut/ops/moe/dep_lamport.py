@@ -2298,9 +2298,8 @@ def dep_lmhead_alltoall_transpose(
 
 
 @triton.jit(do_not_specialize=["m", "v_shard", "rank", "slot_words"])
-def _dep_lmhead_argmax_exchange_kernel(
+def _dep_lmhead_argmax_publish_kernel(
     shard_ptr,
-    out_i32,
     args,
     state,
     m,
@@ -2312,15 +2311,13 @@ def _dep_lmhead_argmax_exchange_kernel(
     BLOCK: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
-    """Split-V local shard argmax + tiny NVLink P2P exchange + global 4-rank greedy argmax."""
+    """Phase-1 publisher for split-V local shard argmax candidates over NVLink P2P."""
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
     slot = tl.atomic_add(state, 0, sem="acquire", scope="gpu")
-    prev_tot = tl.load(state + 1, cache_modifier=".cg")
     offs = tl.arange(0, BLOCK)
-    local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
     share = m * 2
     share64 = share.to(tl.int64)
@@ -2330,7 +2327,6 @@ def _dep_lmhead_argmax_exchange_kernel(
     total_tasks = total_rows * SPLITS
     chunk_v = (v_shard + SPLITS - 1) // SPLITS
 
-    # 1. Each task computes (order-preserving key, global_idx) over 1/SPLITS of V_shard and pushes to owner.
     for task in range(pid, total_tasks, nprog):
         row_idx = task // SPLITS
         s_idx = task - row_idx * SPLITS
@@ -2368,7 +2364,35 @@ def _dep_lmhead_argmax_exchange_kernel(
         tl.atomic_xchg(dst, key_s, sem="release", scope="sys")
         tl.atomic_xchg(dst + 1, best_gidx, sem="release", scope="sys")
 
-    # 2. Clear previous slot back to SENTINEL and advance slot state.
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit(do_not_specialize=["m", "rank", "slot_words"])
+def _dep_lmhead_argmax_consume_kernel(
+    out_i32,
+    args,
+    state,
+    m,
+    rank,
+    slot_words,
+    WORLD: tl.constexpr,
+    SPLITS: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """Phase-2 consumer that clears the prior argmax slot, advances state, and reduces partials."""
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
+    slot = tl.atomic_add(state, 0, sem="acquire", scope="gpu")
+    prev_tot = tl.load(state + 1, cache_modifier=".cg")
+    local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
+    slot_off = slot.to(tl.int64) * slot_words
+    share = m * 2
+    share64 = share.to(tl.int64)
+
+    # 1. Clear previous slot back to SENTINEL and advance slot state once.
     prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
     for w in range(pid, prev_tot, nprog):
         tl.atomic_xchg(local + prev_off + w, _SENTINEL_C, sem="relaxed", scope="sys")
@@ -2379,7 +2403,7 @@ def _dep_lmhead_argmax_exchange_kernel(
         tl.store(state + 2, 0, cache_modifier=".cg")
         tl.atomic_xchg(state, (slot + 1) % 3, sem="release", scope="gpu")
 
-    # 3. For each own row r in [0..m), poll all WORLD*SPLITS partials and write global argmax.
+    # 2. For each own row r in [0..m), poll all WORLD*SPLITS partials and write global argmax.
     for r in range(pid, m, nprog):
         r2 = r.to(tl.int64) * 2
         best_pack = tl.full([], 0, tl.uint64)
@@ -2419,11 +2443,12 @@ def dep_lmhead_argmax_exchange(
         splits = 2
     else:
         splits = 1
-    nprog = min(_dep_programs(shard_out.device), total_rows * splits)
+    max_ctas = _dep_programs(shard_out.device)
+    pub_ctas = min(max_ctas, total_rows * splits)
+    con_ctas = min(max_ctas, max(m, 32))
     pdl = get_env_enable_pdl()
-    _dep_lmhead_argmax_exchange_kernel[(nprog,)](
+    _dep_lmhead_argmax_publish_kernel[(pub_ctas,)](
         shard_out,
-        out,
         lam.arg.args,
         lam.arg.state,
         m,
@@ -2435,6 +2460,19 @@ def dep_lmhead_argmax_exchange(
         BLOCK=2048,
         USE_PDL=pdl,
         num_warps=8,
+        launch_pdl=pdl,
+    )
+    _dep_lmhead_argmax_consume_kernel[(con_ctas,)](
+        out,
+        lam.arg.args,
+        lam.arg.state,
+        m,
+        lam.rank,
+        lam.arg.max_words,
+        WORLD=lam.world,
+        SPLITS=splits,
+        USE_PDL=pdl,
+        num_warps=1,
         launch_pdl=pdl,
     )
     return out

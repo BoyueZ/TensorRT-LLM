@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
 MAX_BATCH = 256
 MAX_DRAFT_LEN = 8
@@ -41,6 +42,8 @@ def _fused_accept_kernel(
     mask_b = offs_b < B
     row_mask = mask_b[:, None] & (offs_k[None, :] < K + 1)
     flat = offs_b[:, None] * (K + 1) + offs_k[None, :]
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
     target = tl.load(target_ptr + flat, mask=row_mask, other=0)
     target32 = target.to(tl.int32)
     tl.store(accepted_ptr + flat, target32, mask=row_mask)

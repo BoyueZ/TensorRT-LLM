@@ -58,12 +58,17 @@ def _fma_rn(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32
 
 @cute.jit
 def silu_gate(z):
-    """The gate factor silu(z) = z / (1 + exp(-z)) as z rcp.approx.ftz(1 + exp(-z)) with the fast exp (every
-    placement). Over all 65,536 BF16 z the FP32 factor equals div.full's (the earlier form) except at z = -88.5, -88.0,
-    -87.5, where 1 + exp(-z) >= 2^126 and the reciprocal flushes to 0: the factor is -0 instead of about -5e-37 (the
-    normalized output is below 1e-33 in magnitude either way). Below about -88.7 both forms give -0 (the fast exp
-    overflows)."""
-    return z * rcp_approx(Float32(1.0) + cute.math.exp(-z, fastmath=True))
+    """The gate factor silu(z) = z / (1 + exp(-z)) as (0.25 * z) * rcp.approx.ftz(fma(exp(-z), 0.25, 0.25)) with the
+    fast exp (every placement). Scaling by 0.25 keeps the denominator below 2^126 for every finite exp(-z), avoiding
+    reciprocal FTZ underflow at z = -88.5, -88.0, -87.5 while matching unscaled rcp.approx bit-for-bit on all other
+    BF16 z."""
+    return (z * Float32(0.25)) * rcp_approx(
+        _fma_rn(
+            cute.math.exp(-z, fastmath=True),
+            Float32(0.25),
+            Float32(0.25),
+        )
+    )
 
 
 @cute.jit

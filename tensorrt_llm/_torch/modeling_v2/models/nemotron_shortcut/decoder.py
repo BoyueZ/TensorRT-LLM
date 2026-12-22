@@ -788,6 +788,11 @@ class ShortcutDecoder(DecoderModel):
         for p in layers:
             self._add_quant_plans(p)
         self._layers = layers
+        self._bcg_eplb_body_layers = (
+            sum(1 for p in layers if p.get("placement") is not None)
+            if self.eplb._online
+            else 0
+        )
         self._readout = torch.sigmoid(w["readout"])
         if self.mtp_enabled:
             self.mtp = {
@@ -2754,8 +2759,11 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         core = self.model
         if getattr(core, "_bcg_prepped", False):
             core._bcg_prepped = False
-            return
-        self._prepare_bcg_step(kwargs["attn_metadata"])
+        else:
+            self._prepare_bcg_step(kwargs["attn_metadata"])
+        body_eplb = getattr(core, "_bcg_eplb_body_layers", 0)
+        if body_eplb:
+            core.eplb.mark_replayed(body_eplb)
 
     def forward(
         self,

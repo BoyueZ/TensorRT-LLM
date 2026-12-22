@@ -32,6 +32,7 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from .. import act_quant
 from .qsa_paged_sparse_gqa_nvfp4 import (
     _dequantize_tokens,
@@ -447,6 +448,8 @@ def _union_sparse_attention_v3_kernel(
     USE_PDL: tl.constexpr,
 ):
     """SM107 V3 HALF64 quarter-split paged NVFP4 union sparse GQA (+ inline FP8 + PDL)."""
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
     t = tl.program_id(0).to(tl.int64)
     kv_head = tl.program_id(1)
     split = tl.program_id(2)

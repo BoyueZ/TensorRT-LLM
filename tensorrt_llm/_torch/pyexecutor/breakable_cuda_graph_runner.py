@@ -463,6 +463,12 @@ class BreakableCUDAGraphRunner:
                 args, kwargs = (), static_inputs
             with self.capture_context():
                 captured_output = self.capture_output(original_body_forward(*args, **kwargs))
+            # Online EPLB wraps the outer forward in MoeLoadBalancerIterContext:
+            # capturing body layers does not execute their GPU handshakes, so
+            # replay the captured body once before the outer forward runs eager
+            # post-body layers (e.g. MTP) that wait on later EPLB layers.
+            if getattr(getattr(self.layer_model, "eplb", None), "_online", False):
+                self._active_graph.replay()
             return captured_output
 
         self.layer_model.forward = capture_forward

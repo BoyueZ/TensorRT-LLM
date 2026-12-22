@@ -409,6 +409,11 @@ class EplbLayers:
     def _handed_back(self, index: int) -> None:
         self._next = max(self._next, index + 1)
 
+    def mark_replayed(self, count: int) -> None:
+        """Record that a replayed CUDA graph already executed the first `count` layers on GPU."""
+        if self._online and count > 0:
+            self._next = max(self._next, min(count, len(self._layers)))
+
     def _end_forward(self) -> None:
         """Hand back every layer still open, join the balancer's stream, and forget the
         forward. When a hand-back fails, the layers already handed back are still joined
