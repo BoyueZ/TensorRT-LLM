@@ -14,6 +14,7 @@ from .rubin_tcgen05 import is_sm107
 
 _FAST_CONV_PREFILL = os.environ.get("SHORTCUT_RUBIN_FAST_CONV_PREFILL", "1") == "1"
 _FUSED_CONV_QK_L2NORM_ENV = "TLLM_SHORTCUT_SM107_FUSED_CONV_QK_L2NORM"
+_SM107_CUTE_CONV_PREFILL = os.environ.get("TLLM_SHORTCUT_SM107_CUTE_CONV_PREFILL", "1") == "1"
 
 
 @triton.jit
@@ -650,6 +651,30 @@ def fast_causal_conv1d_fwd(
     if n == 0 or c == 0 or raw.shape[0] == 0:
         return True
     if _FAST_CONV_PREFILL and is_sm107(raw.device):
+        if _SM107_CUTE_CONV_PREFILL:
+            from .rubin_gdp_conv_prefill import rubin_gdp_conv1d_prefill
+
+            fuse_l2_cute = (
+                qk_start >= 0
+                and dk > 0
+                and os.environ.get(_FUSED_CONV_QK_L2NORM_ENV, "1") != "0"
+            )
+            if rubin_gdp_conv1d_prefill(
+                raw,
+                weight,
+                conv_state,
+                offsets,
+                slots,
+                resumed,
+                out,
+                longest,
+                conv_ring=conv_ring,
+                compact_chunks=compact_chunks,
+                qk_start=qk_start if fuse_l2_cute else -1,
+                dk=dk if fuse_l2_cute else 128,
+                l2_eps=l2_eps,
+            ):
+                return True
         longest_i = max(1, int(longest))
         if longest_i <= 4096:
             t_chunk, block_c, nw = 32, 512, 4

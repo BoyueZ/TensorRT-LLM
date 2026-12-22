@@ -184,6 +184,7 @@ def _qsa_paged_kv_store_nvfp4_kernel(
     HEAD_DIM: tl.constexpr,
     TOKENS_PER_BLOCK: tl.constexpr,
     STORE_IDX_K: tl.constexpr,
+    STORE_IDX_K_NVFP4: tl.constexpr,
     IDX_DIM: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -201,13 +202,47 @@ def _qsa_paged_kv_store_nvfp4_kernel(
 
     if STORE_IDX_K:
         if head == 0:
-            idx_d = tl.arange(0, IDX_DIM)
-            ik_val = tl.load(idx_keys + row * idx_k_stride_row + idx_d)
-            tl.store(
-                idx_cache + page * idx_c_stride_page + token * idx_c_stride_token + idx_d,
-                ik_val,
-                mask=valid,
-            )
+            if STORE_IDX_K_NVFP4:
+                idx_half: tl.constexpr = IDX_DIM // 2
+                idx_groups: tl.constexpr = IDX_DIM // 16
+                idx_pairs = tl.arange(0, idx_half)
+                idx_base = idx_keys + row * idx_k_stride_row
+                ik_lo = tl.load(idx_base + 2 * idx_pairs).to(tl.float32)
+                ik_hi = tl.load(idx_base + 2 * idx_pairs + 1).to(tl.float32)
+                ik_pmax = tl.maximum(tl.abs(ik_lo), tl.abs(ik_hi))
+                ik_bmax = tl.max(tl.reshape(ik_pmax, [idx_groups, 8]), axis=1)
+                ik_sf_val = tl.minimum(
+                    ik_bmax * _rcp_approx(tl.full([idx_groups], 6.0, tl.float32)), 448.0
+                )
+                ik_sf_code = ik_sf_val.to(tl.float8e4nv)
+                ik_sf_rnd = ik_sf_code.to(tl.float32)
+                ik_out_scale = tl.where(ik_sf_rnd > 0.0, _rcp_approx(ik_sf_rnd), 0.0)
+                ik_lo_s = tl.reshape(
+                    tl.reshape(ik_lo, [idx_groups, 8]) * ik_out_scale[:, None], [idx_half]
+                )
+                ik_hi_s = tl.reshape(
+                    tl.reshape(ik_hi, [idx_groups, 8]) * ik_out_scale[:, None], [idx_half]
+                )
+                ik_packed = (_e2m1x2(ik_lo_s, ik_hi_s) & 0xFF).to(tl.uint8)
+                ik_sf_u8 = ik_sf_code.to(tl.uint8, bitcast=True)
+                ik_page_base = idx_cache + page * idx_c_stride_page
+                tl.store(ik_page_base + token * idx_half + idx_pairs, ik_packed, mask=valid)
+                tl.store(
+                    ik_page_base
+                    + TOKENS_PER_BLOCK * idx_half
+                    + token * idx_groups
+                    + tl.arange(0, idx_groups),
+                    ik_sf_u8,
+                    mask=valid,
+                )
+            else:
+                idx_d = tl.arange(0, IDX_DIM)
+                ik_val = tl.load(idx_keys + row * idx_k_stride_row + idx_d)
+                tl.store(
+                    idx_cache + page * idx_c_stride_page + token * idx_c_stride_token + idx_d,
+                    ik_val,
+                    mask=valid,
+                )
 
     k_data, k_sf = _quantize_row(
         k + row * k_stride_row + head * k_stride_head,
@@ -270,6 +305,7 @@ def _store_nvfp4(
     kv_scale_orig_quant: torch.Tensor,
     index_keys: Optional[torch.Tensor] = None,
     index_cache: Optional[torch.Tensor] = None,
+    nvfp4_index_keys: bool = False,
 ) -> None:
     """Quantize rows of K and V to NVFP4 and store them into their pages (see the entry)."""
     if k.ndim != 3 or v.shape != k.shape:
@@ -318,18 +354,21 @@ def _store_nvfp4(
     operands = (k, v, k_cache, v_cache, k_scale_cache, v_scale_cache, request_indices)
     operands += (logical_positions, block_table, kv_scale_orig_quant)
     store_idx_k = index_keys is not None and index_cache is not None
+    store_idx_k_nvfp4 = store_idx_k and nvfp4_index_keys
     if store_idx_k:
         if index_keys.ndim != 2 or index_keys.shape[0] != rows or index_keys.stride(1) != 1:
             raise ValueError("NVFP4 K/V store: index_keys must be [rows, idx_dim] with unit last stride")
         idx_dim = int(index_keys.shape[1])
         if idx_dim < 16 or idx_dim & (idx_dim - 1):
             raise ValueError("NVFP4 K/V store: index_keys dim must be a power of two >= 16")
+        expected_c_dim = (idx_dim // 2 + idx_dim // 16) if store_idx_k_nvfp4 else idx_dim
         if (
             index_cache.ndim != 4
             or index_cache.shape[0] != k_cache.shape[0]
             or index_cache.shape[1] != tokens_per_block
-            or index_cache.shape[3] != idx_dim
+            or index_cache.shape[3] != expected_c_dim
             or index_cache.stride(3) != 1
+            or (store_idx_k_nvfp4 and (index_cache.dtype != torch.uint8 or index_cache.stride(1) != expected_c_dim))
         ):
             raise ValueError("NVFP4 K/V store: index_cache shape/stride mismatch")
         operands += (index_keys, index_cache)
@@ -379,6 +418,7 @@ def _store_nvfp4(
         HEAD_DIM=head_dim,
         TOKENS_PER_BLOCK=tokens_per_block,
         STORE_IDX_K=store_idx_k,
+        STORE_IDX_K_NVFP4=store_idx_k_nvfp4,
         IDX_DIM=idx_dim,
         num_warps=4,
     )
@@ -563,6 +603,7 @@ class QsaPagedKvStoreNvfp4(OpWrapper):
         *,
         index_keys: Optional[torch.Tensor] = None,
         index_cache: Optional[torch.Tensor] = None,
+        nvfp4_index_keys: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         _store_nvfp4(
             k=k,
@@ -578,6 +619,7 @@ class QsaPagedKvStoreNvfp4(OpWrapper):
             kv_scale_orig_quant=kv_scale_orig_quant,
             index_keys=index_keys,
             index_cache=index_cache,
+            nvfp4_index_keys=nvfp4_index_keys,
         )
         return k_cache, v_cache, k_scale_cache, v_scale_cache
 

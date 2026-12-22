@@ -996,10 +996,16 @@ class Nvfp4IndexTcgen05Kernel:
         tCtAcc_fake = tiled_mma.make_fragment_C(acc_shape)
         tCcL = thr_mma.partition_C(cute.make_identity_tensor((TILE_M, self.tile_n)))
 
-        r_lens = []
-        for j in cutlass.range_constexpr(self.tile_n):
-            r_idx = cutlass.select_(j < nrows, row0 + j, row0)
-            r_lens.append(Int32(row_len[r_idx]))
+        if cutlass.const_expr(self.tile_n >= 32):
+            min_len = Int32(0x7FFFFFFF)
+            for j in cutlass.range(nrows, unroll=1):
+                rj = Int32(row_len[row0 + j])
+                min_len = cutlass.select_(rj < min_len, rj, min_len)
+        else:
+            r_lens = []
+            for j in cutlass.range_constexpr(self.tile_n):
+                r_idx = cutlass.select_(j < nrows, row0 + j, row0)
+                r_lens.append(Int32(row_len[r_idx]))
 
         cute.arch.mbarrier_arrive(tmem_bar)
         cute.arch.mbarrier_wait(tmem_bar, 0)
@@ -1048,30 +1054,96 @@ class Nvfp4IndexTcgen05Kernel:
                 else (split + step * num_splits)
             )
             pos = kt_e * TILE_M + tok_in_tile
-            for j in cutlass.range_constexpr(self.tile_n):
-                if (j < nrows) & (pos < r_lens[j]):
-                    if cutlass.const_expr(self.out_fp16):
-                        if cutlass.const_expr(self.keep_logits_l2):
-                            _st_global_wb_f16(
-                                logits_addr + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
-                                rAcc[j],
-                            )
+            if cutlass.const_expr(self.tile_n >= 32):
+                if pos < min_len:
+                    for j in cutlass.range_constexpr(self.tile_n):
+                        if j < nrows:
+                            if cutlass.const_expr(self.out_fp16):
+                                if cutlass.const_expr(self.keep_logits_l2):
+                                    _st_global_wb_f16(
+                                        logits_addr
+                                        + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                        rAcc[j],
+                                    )
+                                else:
+                                    _st_global_cs_f16(
+                                        logits_addr
+                                        + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                        rAcc[j],
+                                    )
+                            else:
+                                if cutlass.const_expr(self.keep_logits_l2):
+                                    _st_global_wb_f32(
+                                        logits_addr
+                                        + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                        rAcc[j],
+                                    )
+                                else:
+                                    _st_global_cs_f32(
+                                        logits_addr
+                                        + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                        rAcc[j],
+                                    )
+                else:
+                    for j in cutlass.range_constexpr(self.tile_n):
+                        if j < nrows:
+                            rj = Int32(row_len[row0 + j])
+                            if pos < rj:
+                                if cutlass.const_expr(self.out_fp16):
+                                    if cutlass.const_expr(self.keep_logits_l2):
+                                        _st_global_wb_f16(
+                                            logits_addr
+                                            + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                            rAcc[j],
+                                        )
+                                    else:
+                                        _st_global_cs_f16(
+                                            logits_addr
+                                            + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                            rAcc[j],
+                                        )
+                                else:
+                                    if cutlass.const_expr(self.keep_logits_l2):
+                                        _st_global_wb_f32(
+                                            logits_addr
+                                            + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                            rAcc[j],
+                                        )
+                                    else:
+                                        _st_global_cs_f32(
+                                            logits_addr
+                                            + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                            rAcc[j],
+                                        )
+            else:
+                for j in cutlass.range_constexpr(self.tile_n):
+                    if (j < nrows) & (pos < r_lens[j]):
+                        if cutlass.const_expr(self.out_fp16):
+                            if cutlass.const_expr(self.keep_logits_l2):
+                                _st_global_wb_f16(
+                                    logits_addr
+                                    + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                    rAcc[j],
+                                )
+                            else:
+                                _st_global_cs_f16(
+                                    logits_addr
+                                    + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
+                                    rAcc[j],
+                                )
                         else:
-                            _st_global_cs_f16(
-                                logits_addr + (Int64(row0 + j) * logits_stride + Int64(pos)) * 2,
-                                rAcc[j],
-                            )
-                    else:
-                        if cutlass.const_expr(self.keep_logits_l2):
-                            _st_global_wb_f32(
-                                logits_addr + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
-                                rAcc[j],
-                            )
-                        else:
-                            _st_global_cs_f32(
-                                logits_addr + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
-                                rAcc[j],
-                            )
+                            if cutlass.const_expr(self.keep_logits_l2):
+                                _st_global_wb_f32(
+                                    logits_addr
+                                    + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                    rAcc[j],
+                                )
+                            else:
+                                _st_global_cs_f32(
+                                    logits_addr
+                                    + (Int64(row0 + j) * logits_stride + Int64(pos)) * 4,
+                                    rAcc[j],
+                                )
 
 
 Nvfp4IndexTcgen05Kernel.kernel.set_name_prefix(
@@ -1159,7 +1231,9 @@ def index_scores_nvfp4_tcgen05(
     elif d <= 128:
         if sm107_dev:
             if tile_n == 64:
-                target_ctas = 2 * sms
+                target_ctas = (6 * sms) if num_tiles >= 32 else (4 * sms)
+            elif tile_n == 32:
+                target_ctas = (8 * sms) if num_tiles >= 32 else (6 * sms)
             elif tile_n == 8:
                 target_ctas = 8 * sms
             elif tile_n == 16:
@@ -1185,12 +1259,12 @@ def index_scores_nvfp4_tcgen05(
         use_cs = (env_cs == "1") if env_cs is not None else (sm107_dev and tile_n in (8, 16))
     if contig_splits is None:
         env_cg = os.environ.get("TLLM_SHORTCUT_SM107_NVFP4_INDEX_CONTIG")
-        contig_splits = (env_cg == "1") if env_cg is not None else (sm107_dev and tile_n != 64)
+        contig_splits = (env_cg == "1") if env_cg is not None else sm107_dev
     if async_copy is None:
         env_ac = os.environ.get("TLLM_SHORTCUT_SM107_NVFP4_INDEX_ASYNC")
         if env_ac is not None:
             async_copy = int(env_ac)
-        elif sm107_async_fast and tile_n == 16:
+        elif sm107_async_fast and tile_n in (16, 32, 64):
             async_copy = 2
         elif sm107_async_fast and tile_n == 8:
             async_copy = 1

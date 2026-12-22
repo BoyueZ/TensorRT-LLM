@@ -108,6 +108,7 @@ _SELFSAMPLING_TOPK_VARLEN = None
 _SELFSAMPLING_TOPK_VARLEN_READY = None
 _SELFSAMPLING_TOPK_HOST = None
 _SM107_TOPK_VARLEN = os.environ.get("TLLM_SHORTCUT_SM107_TOPK_VARLEN", "1") == "1"
+_SM107_TOPK_SLAB512K = os.environ.get("TLLM_SHORTCUT_SM107_TOPK_SLAB512K", "1") == "1"
 
 
 def _topk_prefill_fn():
@@ -161,6 +162,24 @@ def _run_sm107_topk(
         elems16 = 16 // logits.element_size()
         npad = logits.stride(0) if n > 1 else width
         if (npad % elems16) == 0:
+            if (
+                _SM107_TOPK_SLAB512K
+                and logits.dtype is torch.float16
+                and width >= 524288
+                and n > 212
+            ):
+                prefill_fn = _topk_prefill_fn()
+                for r0 in range(0, n, 212):
+                    r1 = min(r0 + 212, n)
+                    prefill_fn(
+                        logits[r0:r1],
+                        row_starts[r0:r1],
+                        lengths[r0:r1],
+                        indices[r0:r1],
+                        deterministic=False,
+                        sorting=None,
+                    )
+                return
             run_varlen, varlen_ready, gvr_host = _topk_varlen_fns()
             if logits.dtype is torch.float16 and n > 1:
                 tier = -1
@@ -618,9 +637,7 @@ class IndexPlan:
         head_dim = packed_dim * 2
         heads = qkv.view(qkv.shape[0], -1, head_dim)
         q, k, v = heads.split((heads.shape[1] - 2 * kv_heads, kv_heads, kv_heads), dim=1)
-        fuse_idx_k = index_k is not None and not self.layout.nvfp4_index
-        if index_k is not None and not fuse_idx_k:
-            self.store(layer, index_k)
+        fuse_idx_k = index_k is not None
         qsa_paged_kv_store_nvfp4(
             k,
             v,
@@ -635,6 +652,7 @@ class IndexPlan:
             inv_kv_scales,
             index_keys=index_k if fuse_idx_k else None,
             index_cache=self.layout.views[layer] if fuse_idx_k else None,
+            nvfp4_index_keys=self.layout.nvfp4_index,
         )
         planes = (k_data, v_data, k_scales, v_scales, kv_scales, self.block_table)
         if self.union and self._union_ready(q, planes, page_size):
@@ -1831,7 +1849,21 @@ class IndexState:
             and num_ctx > 0
             and max(seq_lens[:num_ctx]) >= 64
         )
-        prefill_tile_m = 128 if use_sm107_128 else _PREFILL_ROWS
+        nvfp4_prefill_tile = int(os.environ.get("TLLM_SHORTCUT_SM107_NVFP4_PREFILL_TILE_M", "32"))
+        use_sm107_nvfp4_wide = (
+            layout.nvfp4_index
+            and nvfp4_prefill_tile in (32, 64)
+            and not self.batch_invariant
+            and is_sm107(seq.device)
+            and width >= 4096
+            and num_ctx > 0
+            and max(seq_lens[:num_ctx]) >= nvfp4_prefill_tile
+        )
+        prefill_tile_m = (
+            128
+            if use_sm107_128
+            else (nvfp4_prefill_tile if use_sm107_nvfp4_wide else _PREFILL_ROWS)
+        )
         if sparse_step:
             if all_dense or num_ctx == len(seq_lens):
                 passes = self._prefill_passes(
