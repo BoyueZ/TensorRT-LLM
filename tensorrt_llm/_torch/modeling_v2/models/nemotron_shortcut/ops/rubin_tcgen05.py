@@ -29,9 +29,7 @@ except ImportError:
     _flashinfer = None
 
 try:
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.moe import (
-        rubin_die_locality as _die_loc,
-    )
+    from . import rubin_die_locality as _die_loc
 except ImportError:
     _die_loc = None
 
