@@ -66,9 +66,12 @@ class RubinNvfp4Decoder(ShortcutDecoder):
         for part in parts:
             if isinstance(part, Fp8Projection):
                 part.low_m = self.low_m
-            elif isinstance(part, Nvfp4Projection) and part.weight.dim() == 2:
-                part.low_m = self.nvfp4_low_m
-                part.high_m_preq = self.nvfp4_low_m and ("shared" not in name)
+            elif isinstance(part, Nvfp4Projection):
+                if part.weight.dim() == 2:
+                    part.low_m = self.nvfp4_low_m
+                    part.high_m_preq = self.nvfp4_low_m and ("shared" not in name)
+                elif name in self.uniform_expert_scales:
+                    part.uniform_input_scale = self.uniform_expert_scales[name]
         return parts[0] if len(parts) == 1 else parts
 
     def _declare_attention(

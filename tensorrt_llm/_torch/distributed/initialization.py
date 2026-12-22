@@ -18,7 +18,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed.constants import default_pg_timeout
 
-from tensorrt_llm.bindings import set_nccl_env_defaults
+try:
+    from tensorrt_llm.bindings import set_nccl_env_defaults
+except ImportError:
+
+    def set_nccl_env_defaults() -> None:
+        pass
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
