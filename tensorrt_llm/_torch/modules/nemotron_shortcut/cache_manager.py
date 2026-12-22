@@ -84,21 +84,43 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         self.nvfp4_index_key = (
             nvfp4_index_key_enabled() and self.index_key_dim > 0 and self.index_key_dim % 16 == 0
         )
+        state_layout = kwargs.get("state_layout")
         mamba_params = kwargs.get("mamba_params")
-        ssm_dtype = (
-            (mamba_params.mamba_ssm_cache_dtype or mamba_params.dtype)
-            if mamba_params is not None
-            else torch.float32
-        )
-        if (
-            mamba_params is not None
-            and ssm_dtype == torch.float32
-            and os.environ.get("TLLM_SHORTCUT_GDP_STATE_FP16", "0") == "1"
-            and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
-        ):
-            ssm_dtype = torch.float16
-            mamba_params = replace(mamba_params, mamba_ssm_cache_dtype=torch.float16)
-            kwargs["mamba_params"] = mamba_params
+        if state_layout is not None:
+            conv_dtype = state_layout.conv_state_dtype
+            ssm_dtype = state_layout.ssm_state_dtype
+            conv_kernel = state_layout.conv_state_shape[-1] + 1
+            head_dim = state_layout.ssm_state_shape[1]
+            state_size = state_layout.ssm_state_shape[2]
+            if (
+                ssm_dtype == torch.float32
+                and os.environ.get("TLLM_SHORTCUT_GDP_STATE_FP16", "0") == "1"
+                and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
+            ):
+                ssm_dtype = torch.float16
+                state_layout = replace(state_layout, ssm_state_dtype=torch.float16)
+                kwargs["state_layout"] = state_layout
+            has_recurrent_layout = True
+        elif mamba_params is not None:
+            conv_dtype = mamba_params.dtype
+            ssm_dtype = mamba_params.mamba_ssm_cache_dtype or mamba_params.dtype
+            conv_kernel = mamba_params.conv_kernel
+            head_dim = mamba_params.head_dim
+            state_size = mamba_params.state_size
+            if (
+                ssm_dtype == torch.float32
+                and os.environ.get("TLLM_SHORTCUT_GDP_STATE_FP16", "0") == "1"
+                and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
+            ):
+                ssm_dtype = torch.float16
+                mamba_params = replace(mamba_params, mamba_ssm_cache_dtype=torch.float16)
+                kwargs["mamba_params"] = mamba_params
+            has_recurrent_layout = True
+        else:
+            conv_dtype = None
+            ssm_dtype = torch.float32
+            conv_kernel = head_dim = state_size = 0
+            has_recurrent_layout = False
         is_draft = kwargs.get("is_draft", False)
         is_disagg = kwargs.get("is_disagg", False)
         self._gdp_replay_spec = (
@@ -107,15 +129,15 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
                 mapping=kwargs["mapping"],
                 spec_config=kwargs.get("spec_config"),
                 kv_cache_config=kwargs["kv_cache_config"],
-                conv_dtype=mamba_params.dtype,
+                conv_dtype=conv_dtype,
                 ssm_dtype=ssm_dtype,
-                conv_kernel=mamba_params.conv_kernel,
-                head_dim=mamba_params.head_dim,
-                state_size=mamba_params.state_size,
+                conv_kernel=conv_kernel,
+                head_dim=head_dim,
+                state_size=state_size,
                 is_draft=is_draft,
                 is_disagg=is_disagg,
             )
-            if mamba_params is not None
+            if has_recurrent_layout
             else None
         )
         if (
@@ -269,6 +291,13 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         )
         if not layers:
             return 0
+        from tensorrt_llm._torch.recurrent_state_spec import (
+            RecurrentStateSpec,
+            mamba_params_from_recurrent_state_spec,
+        )
+
+        if isinstance(params, RecurrentStateSpec):
+            params = mamba_params_from_recurrent_state_spec(params)
         config = model_config.pretrained_config
         ssm_dtype = params.mamba_ssm_cache_dtype or params.dtype
         if (
