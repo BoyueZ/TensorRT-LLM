@@ -862,7 +862,7 @@ class ShortcutDecoder(DecoderModel):
                         device=dev,
                     )
                 if _USE_SM90_MOE_OVERLAP and self._moe_stream is None and len(self._layers) > 0:
-                    self._moe_stream = torch.cuda.Stream(device=dev)
+                    self._moe_stream = torch.cuda.Stream(device=dev, priority=-1)
                     from .ops.gemm.bf16_dense_gemm_sm90 import register_bf16_fsk_side_stream
                     from .ops.gemm.mxfp8_sm90 import register_dense128_side_stream
 
@@ -1014,6 +1014,16 @@ class ShortcutDecoder(DecoderModel):
                     pool.dtype,
                     pool.device,
                 )
+                if pool.dtype == torch.float16:
+                    from .ops.ssm.gdp_cute_sm90 import warmup_cute_gdp_sm90
+
+                    warmup_cute_gdp_sm90(
+                        m=self.m,
+                        h=self.gdp_heads,
+                        dv=self.gdp_dv,
+                        dk=self.gdp_dk,
+                        state_fp16=True,
+                    )
         self._cache_bound = True
 
     @staticmethod

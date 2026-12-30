@@ -643,6 +643,7 @@ def make_scheduler(
     context_scheduling_policy: ContextSchedulingPolicy = ContextSchedulingPolicy.FCFS,
     context_starvation_iterations: int | None = None,
     recover_lost_kv_per_rank: bool = True,
+    scheduler_policy: CapacitySchedulerPolicy = CapacitySchedulerPolicy.MAX_UTILIZATION,
     **scheduler_kwargs,
 ) -> object:
     """Create KVCacheV2Scheduler, patching isinstance check for mock mgr."""
@@ -665,7 +666,7 @@ def make_scheduler(
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,
             kv_cache_manager=kv_cache_manager,
-            scheduler_policy=CapacitySchedulerPolicy.MAX_UTILIZATION,
+            scheduler_policy=scheduler_policy,
             ctx_chunk_config=ctx_chunk_config,
             peft_cache_manager=peft_cache_manager,
             scheduler_capacity=scheduler_capacity,

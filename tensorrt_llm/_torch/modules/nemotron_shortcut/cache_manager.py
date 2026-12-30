@@ -113,7 +113,7 @@ class GdpReplayState(Mamba2State):
         can_replay = (
             _USE_SM90_GDP_REPLAY
             and is_cute_gdp_replay_ready()
-            and context.ssm_state_dtype == torch.float32
+            and context.ssm_state_dtype in (torch.float32, torch.float16)
             and len(ssm_shape) == 3
             and ssm_shape[2] == 128
             and (ssm_shape[1] % 8 == 0)

@@ -196,6 +196,8 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     _ctx_decoder_held = False
     _adp_prefill_hold = False
+    _adp_prefill_cap: Optional[int] = None
+    _adp_cap_held_tokens = 0
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
     _num_gen_init_transfer_budget_holds = 0
@@ -448,9 +450,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Decoder window whose final-window chunks this pass holds (ctx_decoder_batch.py); 0: none.
         self._ctx_decoder_hold_window = 0
         self._ctx_decoder_held = False
-        # Single-pass attention-DP prefill cadence hold: skip Phase 2 context admission while
-        # keeping all active requests visible to Phase 1 preemption and starvation tracking.
+        # Single-pass attention-DP prefill controls (adp_prefill_sync.py).
         self._adp_prefill_hold = False
+        self._adp_prefill_cap: Optional[int] = None
+        self._adp_cap_held_tokens = 0
 
     def set_disagg_transfer_admission_controller(self, controller) -> None:
         """Register the executor's KV-transfer window (DisaggTransferAdmissionController).
@@ -488,8 +491,61 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_decoder_held = False
 
     def set_adp_prefill_hold(self, hold: bool) -> None:
-        """Hold all context admission for this pass (True) without hiding requests from Phase 1."""
+        """Hold Phase 2 context admission for this pass while keeping requests visible to Phase 1.
+
+        A hold pass is not a context admission pass.
+        All context aging clocks and Phase 2 tracking state stay frozen while held.
+        """
         self._adp_prefill_hold = bool(hold)
+
+    def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
+        """Cap Phase 2 context tokens for this pass, or pass None to leave uncapped.
+
+        Applies after Phase 1 commits generation requests against the real token budget.
+        Passes with an indivisible context unit skip the cap.
+        """
+        self._adp_prefill_cap = None if max_tokens is None else int(max_tokens)
+
+    def _has_indivisible_context_unit(self, req: LlmRequest) -> bool:
+        """Return whether *req* requires an atomic context unit that a pass cap can stall."""
+        if req.state_value == self._encoder_init_state_value:
+            return True
+        if req.state_value != self._context_init_state_value:
+            return False
+        if (
+            getattr(req, "py_csa2_remote_tail_mode", None) == "destination"
+            or self._pregrown_context_tokens(req) > 0
+        ):
+            return True
+        mm_data = getattr(req, "py_multimodal_data", None)
+        if isinstance(mm_data, dict) and bool(mm_data.get("mm_bidirectional_blocks", False)):
+            return True
+        replay_rows = self.kv_cache_manager.context_replay_tokens(req)
+        return (
+            isinstance(replay_rows, int) and not isinstance(replay_rows, bool) and replay_rows > 0
+        )
+
+    def _release_adp_cap_if_held(self, budget: BudgetTracker) -> int:
+        """Release any Phase 2 ADP cap held for this pass and return released tokens."""
+        held = self._adp_cap_held_tokens
+        if held > 0:
+            budget.release(held, 0)
+            self._adp_cap_held_tokens = 0
+        return held
+
+    def probe_uncached_prefill_tokens(self, req: LlmRequest) -> int:
+        """Return prompt tokens *req* still computes, using a fresh local reuse probe.
+
+        Does not read or write ``_reuse_probes`` and does not mutate *req*.
+        """
+        remaining = int(req.context_remaining_length)
+        if not req.is_first_context_chunk:
+            return remaining
+        reusable = self._probe_claimable_reuse(req)
+        if reusable is None:
+            return remaining
+        claimed = min(max(reusable - req.context_current_position, 0), remaining)
+        return remaining - claimed
 
     def _ctx_decoder_hold_chunk(self, req: LlmRequest, chunk_size: int) -> int:
         """The chunk of a hold pass: unchanged, cut back to the final window, or 0 (held whole)."""
@@ -625,7 +681,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self, active_requests: RequestList, inflight_request_ids: set[int]
     ) -> SchedulerOutput:
         held_requests, self._transfer_held_requests = self._transfer_held_requests, []
-        self._sched_iter += 1
+        if not self._adp_prefill_hold:
+            self._sched_iter += 1
         self._reuse_probes.clear()
         # A level that failed since the last pass (e.g. in an eviction WRITE during prepare_resources) has already
         # dropped pages from this rank's reuse tree only.
@@ -975,11 +1032,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Long-prefill demotion (see __init__). Reorder here rather than on
         # requests_list: phase 1 walks that list by index, pending_ctx is this
         # loop's own.
-        # Under an attention-DP prefill cadence hold, drop CONTEXT_INIT from Phase 2
-        # before running demotion, prefix-wait planning, or contributor probes so hold
-        # passes neither burn PrefixWaitPlanner wait budgets nor clobber contributor
-        # state, while keeping ENCODER_INIT eligible.
+        all_pending_ctx = pending_ctx
         if self._adp_prefill_hold:
+            # Drop CONTEXT_INIT from Phase 2 while keeping ENCODER_INIT eligible.
+            # Retain all_pending_ctx for deadlock recovery victim selection.
             pending_ctx = [
                 req for req in pending_ctx if req.state_value == self._encoder_init_state_value
             ]
@@ -1094,6 +1150,26 @@ class KVCacheV2Scheduler(RequestScheduler):
                 for req in pending_ctx + starved_ctx:
                     if req.py_request_id in prefix_waits:
                         req.py_uncached_prefill_probed = False
+            # Apply optional per-pass ADP prefill budget cap before sizing starved shares.
+            self._adp_cap_held_tokens = 0
+            if (
+                self._adp_prefill_cap is not None
+                and budget.remaining_tokens is not None
+                and (pending_ctx or starved_ctx)
+            ):
+                effective_cap = (
+                    max(self._adp_prefill_cap, self.chunk_unit_size)
+                    if self.chunking_enabled
+                    else self._adp_prefill_cap
+                )
+                if budget.remaining_tokens > effective_cap and not any(
+                    self._has_indivisible_context_unit(req)
+                    for reqs in (pending_ctx, starved_ctx)
+                    for req in reqs
+                ):
+                    held_cap = budget.remaining_tokens - effective_cap
+                    budget.hold(held_cap, 0)
+                    self._adp_cap_held_tokens = held_cap
             # Starved requests are scheduled after the others, but their first shares
             # and request slots are held back while the others fill the budget.
             starved_shares = self._starved_ctx_shares(starved_ctx, budget)
@@ -1253,6 +1329,7 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         if not self._adp_prefill_hold:
             self._prev_first_chunk_contributors = first_chunk_contributors
+        self._adp_cap_held_tokens = 0
 
         made_progress = bool(
             scheduled_gen
@@ -1297,35 +1374,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._ctx_demote_released.intersection_update(active_ids)
 
         # Phase and frozen-membership deferrals are not KV capacity stalls.
-        # Under an ADP prefill cadence hold with no progress:
-        # - if active generation candidates exist, still run deadlock detection on them
-        #   (with pending_ctx=[]) so a real decode KV deadlock increments _stalled_schedules;
-        # - if no active generation candidates exist, skip detection on this hold pass so
-        #   intentionally held context requests neither reset nor increment _stalled_schedules.
-        if self._adp_prefill_hold and not made_progress:
-            has_gen_candidates = any(
-                r.is_generation_in_progress_state
-                and not r.is_generation_to_complete_state
-                and r.request_id not in inflight_request_ids
-                and not self._has_pending_connector_load(r)
-                for r in requests_list
-            )
-            if has_gen_candidates:
-                self._detect_deadlock(
-                    requests_list,
-                    inflight_request_ids,
-                    [],
-                    preempted_ids,
-                    made_progress=False,
-                )
-        else:
-            self._detect_deadlock(
-                requests_list,
-                inflight_request_ids,
-                pending_ctx + starved_ctx,
-                preempted_ids,
-                made_progress=made_progress,
-            )
+        self._detect_deadlock(
+            requests_list,
+            inflight_request_ids,
+            all_pending_ctx if self._adp_prefill_hold else pending_ctx + starved_ctx,
+            preempted_ids,
+            made_progress=made_progress,
+            hold_ctx_admission=self._adp_prefill_hold,
+        )
         if disagg_gate is not None and disagg_gate.num_skipped:
             logger.debug(
                 f"Disagg transfer budget exhausted: skipped KV allocation for "
@@ -1860,6 +1916,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         context_tokens = req.context_remaining_length
         recovery_rows = self.kv_cache_manager.context_replay_tokens(req)
         replay_tokens = recovery_rows or 0
+        if replay_tokens > 0 and self._adp_cap_held_tokens > 0:
+            self._release_adp_cap_if_held(budget)
         if self.enable_prefix_aware_scheduling or recovery_rows is not None:
             req_tokens = context_tokens + replay_tokens + draft_len
 
@@ -2004,6 +2062,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         recovery_rows = self.kv_cache_manager.context_replay_tokens(req)
         has_recovery = recovery_rows is not None
         replay_tokens = recovery_rows or 0
+        if replay_tokens > 0 and self._adp_cap_held_tokens > 0:
+            released = self._release_adp_cap_if_held(budget)
+            if token_cap is not None:
+                token_cap += released
         remaining_budget = budget.remaining_tokens
         if token_cap is not None:
             # The chunk is sized as if only token_cap tokens were left.
@@ -2897,6 +2959,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         pending_ctx: RequestList,
         preempted_ids: set[int],
         made_progress: bool,
+        *,
+        hold_ctx_admission: bool = False,
     ) -> None:
         """Record a stalled request in `_failed_requests` for request-scoped executor cleanup.
 
@@ -2978,6 +3042,17 @@ class KVCacheV2Scheduler(RequestScheduler):
                     "transfers in flight will release pages; stall cleared."
                 )
             self._stalled_schedules = 0
+            return
+
+        if hold_ctx_admission and num_gen_candidates == 0:
+            # Keep any prior stall count unchanged when only held context waits.
+            return
+        if (
+            hold_ctx_admission
+            and num_ctx_candidates > 0
+            and self._stalled_schedules >= self._DEADLOCK_STALL_ITERS - 1
+        ):
+            # Defer terminal failure until a non-held pass tests Phase 2 admission.
             return
 
         self._stalled_schedules += 1

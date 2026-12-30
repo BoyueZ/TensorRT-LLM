@@ -82,7 +82,8 @@ def supports_ordered_prefill(q, k, v, log_decay, beta, pool) -> bool:
     steps, value_dim = v.shape[1], v.shape[-1]
     return (
         q.dtype == k.dtype == v.dtype == beta.dtype == torch.bfloat16
-        and log_decay.dtype == pool.dtype == torch.float32
+        and log_decay.dtype == torch.float32
+        and pool.dtype in (torch.float32, torch.float16)
         and key_dim == _KEY_DIM
         and value_dim % _VALUE_TILE == 0
         and k.shape == (tokens, steps, heads, key_dim)
@@ -105,7 +106,7 @@ def ordered_prefill(q, k, v, log_decay, beta, pool, slots, resumed, bounds):
     """``gdp._prefill`` for inputs that pass ``supports_ordered_prefill``."""
     tokens, heads, key_dim = q.shape
     steps, value_dim = v.shape[1], v.shape[-1]
-    initial = torch.where(resumed[:, None, None, None].bool(), pool[slots], 0.0)
+    initial = torch.where(resumed[:, None, None, None].bool(), pool[slots].float(), 0.0)
     out = q.new_empty((tokens, heads, value_dim))
     _ordered_recurrence[(value_dim // _VALUE_TILE, slots.numel() * heads)](
         q,
@@ -130,5 +131,5 @@ def ordered_prefill(q, k, v, log_decay, beta, pool, slots, resumed, bounds):
         num_warps=1,
         num_stages=3,
     )
-    pool[slots] = initial
+    pool[slots] = initial.to(pool.dtype)
     return out

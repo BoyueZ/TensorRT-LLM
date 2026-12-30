@@ -325,12 +325,12 @@ def _decode_update_strided_kernel(
         if TOKENS > 1:
             tl.store(
                 scratch + t * INTER_TOKEN_STRIDE,
-                state,
+                state.to(INTERMEDIATE.dtype.element_ty),
                 mask=live[:, None],
                 eviction_policy="evict_first",
             )
         else:
-            tl.store(address, state, mask=live[:, None])
+            tl.store(address, state.to(POOL.dtype.element_ty), mask=live[:, None])
         query = tl.load(Q + tok_idx * Q_ROW_STRIDE + head * DK + k_col).to(tl.float32)
         query *= tl.rsqrt(tl.sum(query * query, axis=0) + 1e-6) * (DK**-0.5)
         value = tl.sum(state * query[None, :], axis=1)
@@ -458,14 +458,18 @@ def _decode_update_strided_inline_db_kernel(
             if EVICT_FIRST:
                 tl.store(
                     scratch + t * INTER_TOKEN_STRIDE,
-                    state,
+                    state.to(INTERMEDIATE.dtype.element_ty),
                     mask=live[:, None],
                     eviction_policy="evict_first",
                 )
             else:
-                tl.store(scratch + t * INTER_TOKEN_STRIDE, state, mask=live[:, None])
+                tl.store(
+                    scratch + t * INTER_TOKEN_STRIDE,
+                    state.to(INTERMEDIATE.dtype.element_ty),
+                    mask=live[:, None],
+                )
         else:
-            tl.store(address, state, mask=live[:, None])
+            tl.store(address, state.to(POOL.dtype.element_ty), mask=live[:, None])
         query = tl.load(Q + tok_idx * Q_ROW_STRIDE + head * DK + k_col).to(tl.float32)
         query *= tl.rsqrt(tl.sum(query * query, axis=0) + 1e-6) * (DK**-0.5)
         value = tl.sum(state * query[None, :], axis=1)
@@ -1500,7 +1504,7 @@ def _zero_fresh_states_kernel(
     if slot < 0:
         return
     base = pool_ptr + slot * pool_stride0 + h * pool_stride1
-    zero = tl.zeros((BLOCK,), dtype=tl.float32)
+    zero = tl.zeros((BLOCK,), dtype=pool_ptr.dtype.element_ty)
     for off in tl.static_range(0, ELEMS, BLOCK):
         tl.store(base + off + tl.arange(0, BLOCK), zero)
 
@@ -2088,9 +2092,13 @@ def _gdp_conv_decode_sm90_kernel(
             state += delta1[:, None] * key1[None, :]
 
         if TOKENS > 1:
-            tl.store(scratch + t * INTER_TOKEN_STRIDE, state, mask=live[:, None])
+            tl.store(
+                scratch + t * INTER_TOKEN_STRIDE,
+                state.to(INTERMEDIATE.dtype.element_ty),
+                mask=live[:, None],
+            )
         else:
-            tl.store(address, state, mask=live[:, None])
+            tl.store(address, state.to(POOL.dtype.element_ty), mask=live[:, None])
 
         # Query conv + readout
         xq = tl.load(raw_row + cq)

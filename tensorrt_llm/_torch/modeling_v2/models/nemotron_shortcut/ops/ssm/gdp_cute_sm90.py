@@ -167,6 +167,77 @@ if _CUTE_READY:
         )
 
     @dsl_user_op
+    def _ld_f16x4_to_f32x4_cs(addr: Int64, *, loc=None, ip=None):
+        st = llvm.inline_asm(
+            res=llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+            operands_=[addr.ir_value(loc=loc, ip=ip)],
+            asm_string=(
+                "{\n\t"
+                ".reg .b32 w0, w1;\n\t"
+                ".reg .b16 h0, h1, h2, h3;\n\t"
+                "ld.global.cs.v2.u32 {w0, w1}, [$4];\n\t"
+                "mov.b32 {h0, h1}, w0;\n\t"
+                "mov.b32 {h2, h3}, w1;\n\t"
+                "cvt.f32.f16 $0, h0;\n\t"
+                "cvt.f32.f16 $1, h1;\n\t"
+                "cvt.f32.f16 $2, h2;\n\t"
+                "cvt.f32.f16 $3, h3;\n\t"
+                "}"
+            ),
+            constraints="=f,=f,=f,=f,l",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return (
+            Float32(llvm.extractvalue(T.f32(), st, [0], loc=loc, ip=ip)),
+            Float32(llvm.extractvalue(T.f32(), st, [1], loc=loc, ip=ip)),
+            Float32(llvm.extractvalue(T.f32(), st, [2], loc=loc, ip=ip)),
+            Float32(llvm.extractvalue(T.f32(), st, [3], loc=loc, ip=ip)),
+        )
+
+    @dsl_user_op
+    def _st_f16x4_from_f32x4_cs(
+        addr: Int64,
+        v0: Float32,
+        v1: Float32,
+        v2: Float32,
+        v3: Float32,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        llvm.inline_asm(
+            res=None,
+            operands_=[
+                addr.ir_value(loc=loc, ip=ip),
+                v0.ir_value(loc=loc, ip=ip),
+                v1.ir_value(loc=loc, ip=ip),
+                v2.ir_value(loc=loc, ip=ip),
+                v3.ir_value(loc=loc, ip=ip),
+            ],
+            asm_string=(
+                "{\n\t"
+                ".reg .b16 h0, h1, h2, h3;\n\t"
+                ".reg .b32 w0, w1;\n\t"
+                "cvt.rn.f16.f32 h0, $1;\n\t"
+                "cvt.rn.f16.f32 h1, $2;\n\t"
+                "cvt.rn.f16.f32 h2, $3;\n\t"
+                "cvt.rn.f16.f32 h3, $4;\n\t"
+                "mov.b32 w0, {h0, h1};\n\t"
+                "mov.b32 w1, {h2, h3};\n\t"
+                "st.global.cs.v2.u32 [$0], {w0, w1};\n\t"
+                "}"
+            ),
+            constraints="l,f,f,f,f",
+            has_side_effects=True,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
     def _ld_bf16x4_to_f32x4(addr: Int64, *, loc=None, ip=None):
         st = llvm.inline_asm(
             res=llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
@@ -802,6 +873,7 @@ if _CUTE_READY:
             warps: int = 2,
             rows_per_warp: int = 4,
             use_pdl: bool = True,
+            state_fp16: bool = False,
         ):
             self.tokens = tokens
             self.m = m
@@ -811,6 +883,7 @@ if _CUTE_READY:
             self.r = rows_per_warp
             self.block_v = warps * rows_per_warp
             self.use_pdl = use_pdl
+            self.state_fp16 = state_fp16
 
         @cute.jit
         def __call__(
@@ -905,7 +978,8 @@ if _CUTE_READY:
             # Prefetch initial recurrent state before PDL wait (independent of conv1d output)
             slot = Int64(_ld_i32_nc(slots_ptr + Int64(seq) * Int64(4)))
             v0_base = Int64(tile * self.block_v + warp * self.r)
-            k_byte_f32 = Int64(lane) * Int64(16)
+            k_byte_state = Int64(lane) * Int64(8 if self.state_fp16 else 16)
+            state_row_b = Int64(256 if self.state_fp16 else 512)
             k_byte_bf16 = Int64(lane) * Int64(8)
 
             s0 = [Float32(0.0)] * self.r
@@ -915,16 +989,20 @@ if _CUTE_READY:
             pool_head = pool_ptr + slot * slot_stride_b + Int64(head) * head_stride_b
             if slot >= Int64(0):
                 for r in cutlass.range_constexpr(self.r):
-                    s0[r], s1[r], s2[r], s3[r] = _ld_f32x4_cs(
-                        pool_head + (v0_base + Int64(r)) * Int64(512) + k_byte_f32
-                    )
+                    addr_r = pool_head + (v0_base + Int64(r)) * state_row_b + k_byte_state
+                    if cutlass.const_expr(self.state_fp16):
+                        s0[r], s1[r], s2[r], s3[r] = _ld_f16x4_to_f32x4_cs(addr_r)
+                    else:
+                        s0[r], s1[r], s2[r], s3[r] = _ld_f32x4_cs(addr_r)
 
             neg_exp_a = Float32(0.0) - _exp_f32(_ld_f32_nc(a_log_ptr + Int64(head) * Int64(4)))
             dt_b = _ld_f32_nc(dt_bias_ptr + Int64(head) * Int64(4))
             if cutlass.const_expr(self.tokens > 1):
                 irow = Int64(_ld_i32_nc(rows_ptr + Int64(seq) * Int64(4)))
                 inter_head = (
-                    inter_ptr + irow * inter_row_b + Int64(head) * Int64(self.dv * 512)
+                    inter_ptr
+                    + irow * inter_row_b
+                    + Int64(head) * Int64(self.dv * (256 if self.state_fp16 else 512))
                 )
             else:
                 inter_head = pool_head
@@ -977,13 +1055,11 @@ if _CUTE_READY:
                         else pool_head
                     )
                     for r in cutlass.range_constexpr(self.r):
-                        _st_f32x4_cs(
-                            dst_base + (v0_base + Int64(r)) * Int64(512) + k_byte_f32,
-                            s0[r],
-                            s1[r],
-                            s2[r],
-                            s3[r],
-                        )
+                        dst_r = dst_base + (v0_base + Int64(r)) * state_row_b + k_byte_state
+                        if cutlass.const_expr(self.state_fp16):
+                            _st_f16x4_from_f32x4_cs(dst_r, s0[r], s1[r], s2[r], s3[r])
+                        else:
+                            _st_f32x4_cs(dst_r, s0[r], s1[r], s2[r], s3[r])
 
                 q0, q1, q2, q3 = _ld_bf16x4_to_f32x4(
                     q_ptr + tok * q_row_b + Int64(head) * Int64(256) + k_byte_bf16
@@ -1014,6 +1090,7 @@ if _CUTE_READY:
             warps: int = 1,
             rows_per_warp: int = 4,
             use_pdl: bool = False,
+            state_fp16: bool = False,
         ):
             self.tokens = tokens
             self.m = m
@@ -1023,6 +1100,7 @@ if _CUTE_READY:
             self.r = rows_per_warp
             self.block_v = warps * rows_per_warp
             self.use_pdl = use_pdl
+            self.state_fp16 = state_fp16
 
         @cute.jit
         def __call__(
@@ -1120,7 +1198,8 @@ if _CUTE_READY:
             slot = Int64(_ld_i32_nc(slots_ptr + Int64(seq) * Int64(4)))
             irow = Int64(_ld_i32_nc(rows_ptr + Int64(seq) * Int64(4)))
             v0_base = Int64(tile * self.block_v + warp * self.r)
-            k_byte_f32 = Int64(lane) * Int64(16)
+            k_byte_state = Int64(lane) * Int64(8 if self.state_fp16 else 16)
+            state_row_b = Int64(256 if self.state_fp16 else 512)
             k_byte_bf16 = Int64(lane) * Int64(8)
 
             s0 = [Float32(0.0)] * self.r
@@ -1130,9 +1209,11 @@ if _CUTE_READY:
             pool_head = pool_ptr + slot * slot_stride_b + Int64(head) * head_stride_b
             if slot >= Int64(0):
                 for r in cutlass.range_constexpr(self.r):
-                    s0[r], s1[r], s2[r], s3[r] = _ld_f32x4_cs(
-                        pool_head + (v0_base + Int64(r)) * Int64(512) + k_byte_f32
-                    )
+                    addr_r = pool_head + (v0_base + Int64(r)) * state_row_b + k_byte_state
+                    if cutlass.const_expr(self.state_fp16):
+                        s0[r], s1[r], s2[r], s3[r] = _ld_f16x4_to_f32x4_cs(addr_r)
+                    else:
+                        s0[r], s1[r], s2[r], s3[r] = _ld_f32x4_cs(addr_r)
 
             neg_exp_a = Float32(0.0) - _exp_f32(_ld_f32_nc(a_log_ptr + Int64(head) * Int64(4)))
             dt_b = _ld_f32_nc(dt_bias_ptr + Int64(head) * Int64(4))
@@ -1253,6 +1334,7 @@ if _CUTE_READY:
             dv: int,
             warps: int = 1,
             rows_per_warp: int = 8,
+            state_fp16: bool = False,
         ):
             self.tokens = tokens
             self.m = m
@@ -1261,6 +1343,7 @@ if _CUTE_READY:
             self.warps = warps
             self.r = rows_per_warp
             self.block_v = warps * rows_per_warp
+            self.state_fp16 = state_fp16
 
         @cute.jit
         def __call__(
@@ -1349,7 +1432,8 @@ if _CUTE_READY:
 
             if is_dum == Int32(0) and dst_slot >= Int64(0) and irow >= Int64(0) and acc >= Int32(0):
                 v0_base = Int64(tile * self.block_v + warp * self.r)
-                k_byte_f32 = Int64(lane) * Int64(16)
+                k_byte_state = Int64(lane) * Int64(8 if self.state_fp16 else 16)
+                state_row_b = Int64(256 if self.state_fp16 else 512)
                 k_byte_bf16 = Int64(lane) * Int64(8)
                 eps = Float32(1e-6)
 
@@ -1364,9 +1448,11 @@ if _CUTE_READY:
                 s2 = [Float32(0.0)] * self.r
                 s3 = [Float32(0.0)] * self.r
                 for r in cutlass.range_constexpr(self.r):
-                    s0[r], s1[r], s2[r], s3[r] = _ld_f32x4_cs(
-                        pool_head + (v0_base + Int64(r)) * Int64(512) + k_byte_f32
-                    )
+                    addr_r = pool_head + (v0_base + Int64(r)) * state_row_b + k_byte_state
+                    if cutlass.const_expr(self.state_fp16):
+                        s0[r], s1[r], s2[r], s3[r] = _ld_f16x4_to_f32x4_cs(addr_r)
+                    else:
+                        s0[r], s1[r], s2[r], s3[r] = _ld_f32x4_cs(addr_r)
 
                 rk_l = rk_ptr + layer * rk_layer_b
                 rv_l = rv_ptr + layer * rv_layer_b
@@ -1417,13 +1503,11 @@ if _CUTE_READY:
                                 s3[r] = s3[r] + delta_r * k3
 
                 for r in cutlass.range_constexpr(self.r):
-                    _st_f32x4_cs(
-                        pool_head + (v0_base + Int64(r)) * Int64(512) + k_byte_f32,
-                        s0[r],
-                        s1[r],
-                        s2[r],
-                        s3[r],
-                    )
+                    addr_r = pool_head + (v0_base + Int64(r)) * state_row_b + k_byte_state
+                    if cutlass.const_expr(self.state_fp16):
+                        _st_f16x4_from_f32x4_cs(addr_r, s0[r], s1[r], s2[r], s3[r])
+                    else:
+                        _st_f32x4_cs(addr_r, s0[r], s1[r], s2[r], s3[r])
 
     @functools.cache
     def _compile_verify_conv(width: int, block_c: int, use_pdl: bool):
@@ -1465,6 +1549,7 @@ if _CUTE_READY:
         use_pdl: bool,
         warps: int = 1,
         rows_per_warp: int = 4,
+        state_fp16: bool = False,
     ):
         from ..moe.tp_nvls_sm90 import _FastCuteLauncher
 
@@ -1476,6 +1561,7 @@ if _CUTE_READY:
             warps=warps,
             rows_per_warp=rows_per_warp,
             use_pdl=use_pdl,
+            state_fp16=state_fp16,
         )
         if hasattr(kobj.kernel, "set_name_prefix"):
             kobj.kernel.set_name_prefix(
@@ -1521,6 +1607,7 @@ if _CUTE_READY:
         use_pdl: bool,
         warps: int = 1,
         rows_per_warp: int = 4,
+        state_fp16: bool = False,
     ):
         from ..moe.tp_nvls_sm90 import _FastCuteLauncher
 
@@ -1532,6 +1619,7 @@ if _CUTE_READY:
             warps=warps,
             rows_per_warp=rows_per_warp,
             use_pdl=use_pdl,
+            state_fp16=state_fp16,
         )
         if hasattr(kobj.kernel, "set_name_prefix"):
             kobj.kernel.set_name_prefix(
@@ -1556,6 +1644,7 @@ if _CUTE_READY:
         dv: int,
         warps: int = 1,
         rows_per_warp: int = 8,
+        state_fp16: bool = False,
     ):
         from ..moe.tp_nvls_sm90 import _FastCuteLauncher
 
@@ -1566,6 +1655,7 @@ if _CUTE_READY:
             dv=dv,
             warps=warps,
             rows_per_warp=rows_per_warp,
+            state_fp16=state_fp16,
         )
         if hasattr(kobj.kernel, "set_name_prefix"):
             kobj.kernel.set_name_prefix(
@@ -1713,7 +1803,7 @@ def gdp_decode_cute_sm90(
         or raw_beta.dtype != torch.bfloat16
         or a_log.dtype != torch.float32
         or dt_bias.dtype != torch.float32
-        or state.dtype != torch.float32
+        or state.dtype not in (torch.float32, torch.float16)
         or out.dtype != torch.bfloat16
         or slots.dtype != torch.int32
         or slots.stride(0) != 1
@@ -1747,21 +1837,24 @@ def gdp_decode_cute_sm90(
     else:
         return False
 
+    state_fp16 = state.dtype == torch.float16
+    state_elem_b = 2 if state_fp16 else 4
+    state_align = 7 if state_fp16 else 15
     q_row_b = q.stride(0) * 2
     k_row_b = k.stride(0) * 2
     v_row_b = v.stride(0) * 2
     time_row_b = raw_time.stride(0) * 2
     beta_row_b = raw_beta.stride(0) * 2
-    slot_stride_b = state.stride(0) * 4
-    head_stride_b = state.stride(1) * 4
+    slot_stride_b = state.stride(0) * state_elem_b
+    head_stride_b = state.stride(1) * state_elem_b
     if (
         (q.data_ptr() & 7) != 0
         or (q_row_b & 7) != 0
         or (k.data_ptr() & 7) != 0
         or (k_row_b & 7) != 0
-        or (state.data_ptr() & 15) != 0
-        or (slot_stride_b & 15) != 0
-        or (head_stride_b & 15) != 0
+        or (state.data_ptr() & state_align) != 0
+        or (slot_stride_b & state_align) != 0
+        or (head_stride_b & state_align) != 0
     ):
         return False
 
@@ -1769,7 +1862,7 @@ def gdp_decode_cute_sm90(
         if (
             intermediate is None
             or intermediate_rows is None
-            or intermediate.dtype != torch.float32
+            or intermediate.dtype != state.dtype
             or intermediate_rows.dtype != torch.int32
             or intermediate_rows.stride(0) != 1
             or intermediate.stride(2) != dv * 128
@@ -1779,9 +1872,13 @@ def gdp_decode_cute_sm90(
             return False
         inter_ptr = intermediate.data_ptr()
         rows_ptr = intermediate_rows.data_ptr()
-        inter_row_b = intermediate.stride(0) * 4
-        inter_tok_b = intermediate.stride(1) * 4
-        if (inter_ptr & 15) != 0 or (inter_row_b & 15) != 0 or (inter_tok_b & 15) != 0:
+        inter_row_b = intermediate.stride(0) * state_elem_b
+        inter_tok_b = intermediate.stride(1) * state_elem_b
+        if (
+            (inter_ptr & state_align) != 0
+            or (inter_row_b & state_align) != 0
+            or (inter_tok_b & state_align) != 0
+        ):
             return False
         use_pdl = _USE_SM90_PDL
     else:
@@ -1797,7 +1894,7 @@ def gdp_decode_cute_sm90(
     else:
         warps, rows_per_warp = 1, 4
     launcher = _compile_gdp_decode(
-        tokens_per_decode, m, h, dv, use_pdl, warps, rows_per_warp
+        tokens_per_decode, m, h, dv, use_pdl, warps, rows_per_warp, state_fp16
     )
     launcher.launch(
         (
@@ -1874,7 +1971,7 @@ def gdp_decode_replay_verify_cute_sm90(
         or raw_beta.dtype != torch.bfloat16
         or a_log.dtype != torch.float32
         or dt_bias.dtype != torch.float32
-        or state.dtype != torch.float32
+        or state.dtype not in (torch.float32, torch.float16)
         or out.dtype != torch.bfloat16
         or slots.dtype != torch.int32
         or slots.stride(0) != 1
@@ -1918,22 +2015,25 @@ def gdp_decode_replay_verify_cute_sm90(
     else:
         return False
 
+    state_fp16 = state.dtype == torch.float16
+    state_elem_b = 2 if state_fp16 else 4
+    state_align = 7 if state_fp16 else 15
     q_row_b = q.stride(0) * 2
     k_row_b = k.stride(0) * 2
     v_row_b = v.stride(0) * 2
     time_row_b = raw_time.stride(0) * 2
     beta_row_b = raw_beta.stride(0) * 2
-    slot_stride_b = state.stride(0) * 4
-    head_stride_b = state.stride(1) * 4
+    slot_stride_b = state.stride(0) * state_elem_b
+    head_stride_b = state.stride(1) * state_elem_b
     if (
         (q.data_ptr() & 7) != 0
         or (q_row_b & 7) != 0
         or (k.data_ptr() & 7) != 0
         or (k_row_b & 7) != 0
         or (replay_k.data_ptr() & 7) != 0
-        or (state.data_ptr() & 15) != 0
-        or (slot_stride_b & 15) != 0
-        or (head_stride_b & 15) != 0
+        or (state.data_ptr() & state_align) != 0
+        or (slot_stride_b & state_align) != 0
+        or (head_stride_b & state_align) != 0
     ):
         return False
 
@@ -1947,7 +2047,7 @@ def gdp_decode_replay_verify_cute_sm90(
     else:
         warps, rows_per_warp = 1, 4
     launcher = _compile_gdp_decode_replay_verify(
-        tokens_per_decode, m, h, dv, _USE_SM90_PDL, warps, rows_per_warp
+        tokens_per_decode, m, h, dv, _USE_SM90_PDL, warps, rows_per_warp, state_fp16
     )
     launcher.launch(
         (
@@ -1999,6 +2099,9 @@ def gdp_replay_promote_cute_sm90(
     num_layers, _, tokens, m, h, dk = replay_k.shape
     dv = replay_v.shape[-1]
     assert dk == 128 and dv % 8 == 0
+    assert stacked_ssm.dtype in (torch.float32, torch.float16)
+    state_fp16 = stacked_ssm.dtype == torch.float16
+    state_elem_b = 2 if state_fp16 else 4
     src_rows = source_state_indices.to(torch.int32).contiguous()
     acc_pos = accepted_positions.to(torch.int32).contiguous()
     dst_slots = destination_state_indices.to(torch.int32).contiguous()
@@ -2017,7 +2120,9 @@ def gdp_replay_promote_cute_sm90(
         warps, rows_per_warp = 4, 8
     else:
         warps, rows_per_warp = 1, 8
-    launcher = _compile_gdp_replay_promote(tokens, m, h, dv, warps, rows_per_warp)
+    launcher = _compile_gdp_replay_promote(
+        tokens, m, h, dv, warps, rows_per_warp, state_fp16
+    )
     launcher.launch(
         (
             stacked_ssm.data_ptr(),
@@ -2029,9 +2134,9 @@ def gdp_replay_promote_cute_sm90(
             acc_pos.data_ptr(),
             dst_slots.data_ptr(),
             dummy_ptr,
-            stacked_ssm.stride(0) * 4,
-            stacked_ssm.stride(1) * 4,
-            stacked_ssm.stride(2) * 4,
+            stacked_ssm.stride(0) * state_elem_b,
+            stacked_ssm.stride(1) * state_elem_b,
+            stacked_ssm.stride(2) * state_elem_b,
             replay_k.stride(0) * 2,
             replay_v.stride(0) * 2,
             replay_g.stride(0) * 4,
@@ -2050,6 +2155,7 @@ def warmup_cute_gdp_sm90(
     dv: int,
     dk: int,
     widths: tuple[int, ...] = (1, 3, 4),
+    state_fp16: bool = False,
 ) -> None:
     """Pre-compile CuTe DSL GDP verify conv, decode, and replay promote kernels before CG capture."""
     if not (_CUTE_READY and _USE_CUTE_GDP):
@@ -2063,14 +2169,22 @@ def warmup_cute_gdp_sm90(
                 _compile_verify_conv(w, 256, _USE_SM90_PDL)
             if conv_c % 64 == 0:
                 _compile_verify_conv(w, 64, _USE_SM90_PDL)
-            _compile_gdp_decode_replay_verify(w, m, h, dv, _USE_SM90_PDL, 2, 2)
-            _compile_gdp_decode_replay_verify(w, m, h, dv, _USE_SM90_PDL, 1, 4)
+            _compile_gdp_decode_replay_verify(
+                w, m, h, dv, _USE_SM90_PDL, 2, 2, state_fp16
+            )
+            _compile_gdp_decode_replay_verify(
+                w, m, h, dv, _USE_SM90_PDL, 1, 4, state_fp16
+            )
             if dv >= 128:
-                _compile_gdp_decode_replay_verify(w, m, h, dv, _USE_SM90_PDL, 2, 8)
-                _compile_gdp_decode_replay_verify(w, m, h, dv, _USE_SM90_PDL, 1, 8)
-            _compile_gdp_replay_promote(w, m, h, dv, 1, 8)
+                _compile_gdp_decode_replay_verify(
+                    w, m, h, dv, _USE_SM90_PDL, 2, 8, state_fp16
+                )
+                _compile_gdp_decode_replay_verify(
+                    w, m, h, dv, _USE_SM90_PDL, 1, 8, state_fp16
+                )
+            _compile_gdp_replay_promote(w, m, h, dv, 1, 8, state_fp16)
             if dv >= 128:
-                _compile_gdp_replay_promote(w, m, h, dv, 4, 8)
+                _compile_gdp_replay_promote(w, m, h, dv, 4, 8, state_fp16)
         pdl = _USE_SM90_PDL if w > 1 else False
-        _compile_gdp_decode(w, m, h, dv, pdl, 2, 2)
-        _compile_gdp_decode(w, m, h, dv, pdl, 1, 4)
+        _compile_gdp_decode(w, m, h, dv, pdl, 2, 2, state_fp16)
+        _compile_gdp_decode(w, m, h, dv, pdl, 1, 4, state_fp16)
