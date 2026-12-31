@@ -61,18 +61,22 @@ from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from tensorrt_llm.logger import logger
 
 from ..dense.aten_reduce import VECTOR as _RUBIN_VEC
-from ..rubin_tcgen05 import is_sm107
 from .rubin_dep_lamport import (
     _ag_v2_split_and_block,
     _compile_dep_ragged_sc_ag_nvfp4,
     _compile_dep_sc_rs_rmsnorm,
+    _device_cap,
     _nvls_poll_block,
     build_rubin_dep_ragged_sc_ag,
     build_rubin_dep_ragged_sc_rs_bf16,
     build_rubin_dep_sc_rings,
+    ragged_ag_max_ctas,
+    ragged_rs_v1_max_ctas_buckets,
     rubin_dep_allgather_ragged_nvfp4,
     rubin_dep_reducescatter_ragged_bf16_rmsnorm,
     rubin_dep_reducescatter_rmsnorm,
+    supports_dep_sc,
+    uniform_rs_max_ctas_buckets,
 )
 
 if TYPE_CHECKING:
@@ -2051,7 +2055,8 @@ def _launch_reducescatter_ragged_rmsnorm(
         and lam.rubin_rs_bf16 is not None
         and max(sizes) <= lam.rubin_rs_bf16.max_rows
     ):
-        rs_ctas = 848 if max(sizes) >= 4096 else 424
+        v1_small, v1_large = ragged_rs_v1_max_ctas_buckets(mixed.device)
+        rs_ctas = v1_large if max(sizes) >= 4096 else v1_small
         return rubin_dep_reducescatter_ragged_bf16_rmsnorm(
             mixed,
             sizes,
@@ -2547,16 +2552,17 @@ def build_dep_lamport_ragged(
         rubin_ag = None
         rubin_rs_bf16 = None
         rubin_cap = min(max_rank_rows, max_total_rows, 16384)
-        sm107_local = is_sm107(device) and torch.cuda.get_device_capability(0) == (10, 7)
+        sc_cap = _device_cap(device)
+        dep_sc_local = supports_dep_sc(device) and _device_cap(0) == sc_cap
         want_ag_local = bool(
-            sm107_local
+            dep_sc_local
             and _RUBIN_RAGGED_SC_AG
             and latent % 256 == 0
             and topk <= 32
             and rubin_cap > 0
         )
         want_rs_local = bool(
-            sm107_local
+            dep_sc_local
             and rs is not None
             and _RUBIN_RAGGED_SC_RS_BF16
             and latent % 64 == 0
@@ -2571,16 +2577,21 @@ def build_dep_lamport_ragged(
         if agree_ag:
             ag_compile_ok = False
             try:
+                ag_ctas = ragged_ag_max_ctas(device)
                 seen_sb = {
-                    _ag_v2_split_and_block(latent, topk, pr, max_ctas=424)
+                    _ag_v2_split_and_block(latent, topk, pr, max_ctas=ag_ctas)
                     for pr in range(1, rubin_cap + 1)
                 }
                 for rs_v, blk_v in sorted(seen_sb):
-                    _compile_dep_ragged_sc_ag_nvfp4(latent, topk, world, rs_v, blk_v, 424, phase=1)
-                    _compile_dep_ragged_sc_ag_nvfp4(latent, topk, world, rs_v, blk_v, 424, phase=2)
+                    _compile_dep_ragged_sc_ag_nvfp4(
+                        latent, topk, world, rs_v, blk_v, ag_ctas, phase=1
+                    )
+                    _compile_dep_ragged_sc_ag_nvfp4(
+                        latent, topk, world, rs_v, blk_v, ag_ctas, phase=2
+                    )
                 ag_compile_ok = True
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Rubin ragged self-clean AG compile disabled: {exc}")
+                logger.warning(f"CuTe DSL ragged self-clean AG compile disabled: {exc}")
             if all(dist.tp_allgather(ag_compile_ok)):
                 rubin_ag = build_rubin_dep_ragged_sc_ag(mapping, latent, topk, rubin_cap, device)
                 if not all(dist.tp_allgather(rubin_ag is not None)):
@@ -2715,7 +2726,7 @@ def build_dep_lamport(
             return None
         rubin_sc = (
             build_rubin_dep_sc_rings(mapping, latent, topk, max_rows, device)
-            if is_sm107(device)
+            if supports_dep_sc(device)
             else None
         )
         sc_ok = rubin_sc is not None and rubin_sc.rs is not None
@@ -2727,12 +2738,12 @@ def build_dep_lamport(
             sc_compile_ok = False
             try:
                 rs_blk = _nvls_poll_block(latent, _RUBIN_VEC)
-                for cap in (128, 192, 212):
+                for cap in uniform_rs_max_ctas_buckets(device):
                     for qk in (0, 1, 2):
                         _compile_dep_sc_rs_rmsnorm(latent, world, rs_blk, cap, qk, False)
                 sc_compile_ok = True
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Rubin uniform self-clean RS compile disabled: {exc}")
+                logger.warning(f"CuTe DSL uniform self-clean RS compile disabled: {exc}")
             if not all(dist.tp_allgather(sc_compile_ok)):
                 _close_rings((rubin_sc.ag, rubin_sc.rs), mapping=mapping)
                 rubin_sc = None

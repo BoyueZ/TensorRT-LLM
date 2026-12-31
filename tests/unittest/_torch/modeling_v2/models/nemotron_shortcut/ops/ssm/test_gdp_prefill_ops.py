@@ -1624,3 +1624,121 @@ def test_sm107_chunked_prefill_declines_stream_capture_without_pool_mutation(mon
     with pytest.raises(RuntimeError, match="CUDA graph capture"):
         gc.chunked_prefill(q, k, v, ld, beta, pool, slots, resumed, cu)
     assert float(pool.min().item()) == 1.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_sm103_chunked_prefill_crossover_preserves_other_caps(monkeypatch) -> None:
+    """Verify SM103 chunked GDP thresholds while keeping SM100 and SM107 rules unchanged."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.ssm import (
+        gdp_chunked as gc,
+    )
+
+    if gc._CUDNN_GDP_FWD is None:
+        pytest.skip("cuDNN GDP op unavailable in this environment")
+    dev = torch.device("cuda")
+
+    def _make_inputs(tokens: int, heads: int):
+        q = torch.zeros((tokens, heads, 128), dtype=torch.bfloat16, device=dev)
+        k = torch.zeros((tokens, 3, heads, 128), dtype=torch.bfloat16, device=dev)
+        v = torch.zeros((tokens, 3, heads, 64), dtype=torch.bfloat16, device=dev)
+        ld = -torch.ones((tokens, heads), dtype=torch.float32, device=dev)
+        beta = torch.full((tokens, 3, heads), 0.5, dtype=torch.bfloat16, device=dev)
+        pool = torch.zeros((1, heads, 64, 128), dtype=torch.float32, device=dev)
+        return q, k, v, ld, beta, pool
+
+    dep_128 = _make_inputs(128, 32)
+    dep_160 = _make_inputs(160, 32)
+    dep_256 = _make_inputs(256, 32)
+    dep_320 = _make_inputs(320, 32)
+    tp_128 = _make_inputs(128, 8)
+    tp_256 = _make_inputs(256, 8)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 3))
+    assert not gc.supports_chunked_prefill(*dep_128, 128)
+    assert not gc.supports_chunked_prefill(*dep_256, 64)
+    assert not gc.supports_chunked_prefill(*dep_320, 0)
+    assert gc.supports_chunked_prefill(*dep_160, 160)
+    assert gc.supports_chunked_prefill(*dep_320, 64)
+    assert not gc.supports_chunked_prefill(*tp_128, 128)
+    assert gc.supports_chunked_prefill(*tp_256, 256)
+
+    for other_cap in ((10, 0), (10, 7)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, c=other_cap, **_kw: c)
+        assert not gc.supports_chunked_prefill(*dep_160, 160)
+        assert not gc.supports_chunked_prefill(*dep_320, 64)
+        assert gc.supports_chunked_prefill(*dep_256, 256)
+        assert not gc.supports_chunked_prefill(*tp_256, 256)
+        assert gc.supports_chunked_prefill(*tp_256, 1536)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="Requires sm_103 or sm_107 GPU",
+)
+def test_sm103_fast_causal_conv1d_dispatch_and_cuda_graph(monkeypatch) -> None:
+    """Verify SM103/SM107 fast causal conv1d dispatches to CuTe DSL across eager and CUDA graph."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.ssm import (
+        gdp_conv_prefill as conv_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.ssm import (
+        rubin_gdp_conv_prefill as rubin_conv,
+    )
+
+    dev = torch.device("cuda")
+    torch.manual_seed(17)
+    lengths = [16, 48]
+    c = 512
+    total = sum(lengths)
+    raw = torch.randn((total, c), dtype=torch.bfloat16, device=dev) * 0.25
+    weight = torch.randn((c, 4), dtype=torch.bfloat16, device=dev) * 0.25
+    init_state = torch.randn((2, c, 3), dtype=torch.bfloat16, device=dev) * 0.25
+    offsets = torch.tensor([0, lengths[0], total], dtype=torch.int32, device=dev)
+    slots = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    resumed = torch.tensor([True, False], dtype=torch.bool, device=dev)
+
+    calls: list[int] = []
+    orig_rubin = rubin_conv.rubin_gdp_conv1d_prefill
+
+    def _spy_rubin(*args, **kwargs):
+        calls.append(1)
+        return orig_rubin(*args, **kwargs)
+
+    monkeypatch.setattr(rubin_conv, "rubin_gdp_conv1d_prefill", _spy_rubin)
+
+    st_got = init_state.clone()
+    ring_got = torch.zeros((2, 6, c), dtype=torch.bfloat16, device=dev)
+    out_got = torch.empty_like(raw)
+    assert conv_mod.fast_causal_conv1d_fwd(
+        raw, weight, st_got, offsets, slots, resumed, out_got, max(lengths), conv_ring=ring_got
+    )
+    assert len(calls) == 1
+
+    st_ref = init_state.clone()
+    ring_ref = torch.zeros((2, 6, c), dtype=torch.bfloat16, device=dev)
+    out_ref = torch.empty_like(raw)
+    gdp_conv_prefill.reference(
+        raw, weight, st_ref, offsets, slots, resumed, out_ref, max(lengths), conv_ring=ring_ref
+    )
+    torch.testing.assert_close(out_got, out_ref, atol=2e-2, rtol=2e-2)
+    assert torch.equal(st_got, st_ref)
+    assert torch.equal(ring_got, ring_ref)
+
+    # Capture and replay after eager compilation warmup.
+    g_raw = raw.clone()
+    g_st = init_state.clone()
+    g_ring = torch.zeros((2, 6, c), dtype=torch.bfloat16, device=dev)
+    g_out = torch.empty_like(raw)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ok = conv_mod.fast_causal_conv1d_fwd(
+            g_raw, weight, g_st, offsets, slots, resumed, g_out, max(lengths), conv_ring=g_ring
+        )
+    assert ok and len(calls) == 2
+    g_st.copy_(init_state)
+    g_ring.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(g_out, out_ref, atol=2e-2, rtol=2e-2)
+    assert torch.equal(g_st, st_ref)
+    assert torch.equal(g_ring, ring_ref)

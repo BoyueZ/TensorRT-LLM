@@ -54,7 +54,7 @@ from .kernels.dense.rms_norm import supports_row_rms_norm
 from .kernels.dense.wide_residual import supports_wide_residual_reads
 from .kernels.moe.router import supports_fused_router
 from .lora import ShortcutLoraOwner
-from .moe import clamped_relu2_q, grouped_experts, routing_weights
+from .moe import clamped_relu2_q, grouped_experts, make_fi_bf16_expert_op, routing_weights
 from .ops.attention.qsa_paged_kv_store_nvfp4 import (
     qsa_paged_kv_store_nvfp4,
     qsa_paged_kv_store_nvfp4_sm90,
@@ -934,12 +934,40 @@ class ShortcutDecoder(DecoderModel):
         for name in ("router_bias", "fc2_norm"):
             views[name] = w[f"{prefix}{name}"]
         up = views["experts_up"]
-        # Some checkpoints keep the repeated prediction layer's experts in BF16.
-        views["expert_op"] = (
-            grouped_experts if isinstance(up, torch.Tensor) else self._grouped_experts
-        )
         is_nvfp4_experts = not isinstance(up, torch.Tensor) and hasattr(up, "uniform_input_scale")
         online_eplb = placement is not None and placement.online
+        # Some checkpoints keep the repeated prediction layer's experts in BF16.
+        if isinstance(up, torch.Tensor):
+            fi_bf16 = (
+                make_fi_bf16_expert_op(
+                    up,
+                    views["experts_down"],
+                    self.moe_ep_size * up.shape[0],
+                    self.moe_ep_rank,
+                    self.topk,
+                    self.clamp,
+                    enable_pdl=getattr(self, "enable_pdl", True),
+                )
+                if not isinstance(self, Sm90ShortcutDecoder)
+                and not self.batch_invariant
+                and not online_eplb
+                else None
+            )
+            if fi_bf16 is not None:
+                fi_op, g1_w, g2_w = fi_bf16
+                w[f"{prefix}experts_up"].data = g1_w
+                w[f"{prefix}experts_down"].data = g2_w
+                views["experts_up"] = g1_w
+                views["experts_down"] = g2_w
+                views["expert_op"] = fi_op
+                logger.info(
+                    f"Nemotron Shortcut FlashInfer trtllm_bf16_routed_moe active for {prefix} "
+                    f"(local_experts={g1_w.shape[0]})"
+                )
+            else:
+                views["expert_op"] = grouped_experts
+        else:
+            views["expert_op"] = self._grouped_experts
         use_nvfp4_ag = (
             is_nvfp4_experts
             and not isinstance(self, Sm90ShortcutDecoder)

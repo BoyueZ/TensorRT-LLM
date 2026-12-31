@@ -772,6 +772,22 @@ def _run_mpi_worker() -> None:
     wide_rlam = k_lam.build_dep_lamport_ragged(mapping, wide_lat, topk, 2, 2 * world, device)
     assert all(comm.allgather(wide_rlam is not None))
     assert wide_rlam is not None
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.comm import (
+        rubin_dep_lamport as k_rubin,
+    )
+
+    dev_cap = torch.cuda.get_device_capability(device)
+    if k_rubin.supports_dep_sc(device) and torch.cuda.get_device_capability(0) == dev_cap:
+        if k_rubin.USE_RUBIN_DEP_SC_RS:
+            assert lam.rubin_sc is not None and lam.rubin_sc.rs is not None
+        if k_lam._RUBIN_RAGGED_SC_AG:
+            assert wide_rlam.rubin_ag is not None
+        if k_lam._RUBIN_RAGGED_SC_RS_BF16:
+            assert wide_rlam.rubin_rs_bf16 is not None
+            if world == 4:
+                assert bool(getattr(wide_rlam.rubin_rs_bf16, "_use_v2", False)) == (
+                    k_rubin._SM107_RAGGED_RS_V2
+                )
     w_sizes = [2] + [1] * (world - 1)
     w_own = w_sizes[rank]
     wx_wide = torch.randn((w_own, wide_lat), dtype=torch.bfloat16, device=device)
@@ -794,6 +810,70 @@ def _run_mpi_worker() -> None:
     _assert_nvfp4_unswizzled_close(wq_wide, wsf_wide, rwq, rwsf, float(inv_s.item()))
     assert torch.equal(wi_wide.cpu(), rwi.cpu())
     torch.testing.assert_close(wwt_wide.cpu(), rww.cpu(), atol=0.0, rtol=0.0)
+
+    # CUDA Graph replay across the 4-slot self-clean rings (5 replays) for uniform RS+RMSNorm+FP8,
+    # ragged NVFP4 AG, and ragged BF16-wire RS+RMSNorm+FP8 with an idle rank.
+    wg_sizes = [2, 0] + [1] * (world - 2)
+    wg_own = wg_sizes[rank]
+    wg_x = torch.zeros((wg_own, wide_lat), dtype=torch.bfloat16, device=device)
+    wg_ids = torch.zeros((wg_own, topk), dtype=torch.int32, device=device)
+    wg_w = torch.zeros((wg_own, topk), dtype=torch.float32, device=device)
+    wg_mix = torch.zeros((sum(wg_sizes), wide_lat), dtype=torch.float32, device=device)
+    wide_ones_nw = torch.ones((wide_lat,), dtype=torch.bfloat16, device=device)
+    ug_mix = torch.zeros((world * 2, lat), dtype=torch.float32, device=device)
+    _ = dep_lamport_reducescatter_rmsnorm_fp8(ug_mix, ones_nw, 1e-6, fp8_s, lam)
+    _ = dep_lamport_allgather_ragged_nvfp4(wg_x, inv_s, wg_ids, wg_w, wg_sizes, wide_rlam)
+    _ = dep_lamport_reducescatter_ragged_rmsnorm_fp8(
+        wg_mix, wg_sizes, wide_ones_nw, 1e-6, fp8_s, wide_rlam, wire_bf16=True
+    )
+    torch.cuda.synchronize()
+    comm.Barrier()
+    sc_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(sc_graph):
+        ug_b8, ug_q8 = dep_lamport_reducescatter_rmsnorm_fp8(ug_mix, ones_nw, 1e-6, fp8_s, lam)
+        wg_q, wg_sf, wg_oi, wg_ow = dep_lamport_allgather_ragged_nvfp4(
+            wg_x, inv_s, wg_ids, wg_w, wg_sizes, wide_rlam
+        )
+        wg_rb8, wg_rq8 = dep_lamport_reducescatter_ragged_rmsnorm_fp8(
+            wg_mix, wg_sizes, wide_ones_nw, 1e-6, fp8_s, wide_rlam, wire_bf16=True
+        )
+    for step in range(5):
+        sign = 1.0 if step % 2 == 0 else -1.0
+        ug_mix.fill_(sign * float(step + 1 + rank))
+        wg_x.fill_(sign * float(step + 1) * 0.5)
+        wg_ids.fill_(step + 40 + rank)
+        wg_w.fill_(float(step + 1) * 0.25 + 0.1 * rank)
+        wg_mix.fill_(sign * float(step + 1 + rank) * 0.5)
+        all_ug_mix = comm.allgather(ug_mix.cpu())
+        all_wg_x = comm.allgather(wg_x.cpu())
+        all_wg_ids = comm.allgather(wg_ids.cpu())
+        all_wg_w = comm.allgather(wg_w.cpu())
+        all_wg_mix = comm.allgather(wg_mix.cpu())
+        sc_graph.replay()
+        torch.cuda.synchronize()
+        comm.Barrier()
+        ref_ub8, ref_uq8 = dep_lamport_reducescatter_rmsnorm_fp8.reference(
+            all_ug_mix, ones_nw.cpu(), 1e-6, fp8_s.cpu(), rank
+        )
+        torch.testing.assert_close(ug_b8.cpu().float(), ref_ub8.float(), atol=2e-2, rtol=2e-2)
+        _assert_fp8_equal(ug_q8, ref_uq8)
+        ref_wgq, ref_wgsf, ref_wgi, ref_wgw = dep_lamport_allgather_ragged_nvfp4.reference(
+            [t.to(device) for t in all_wg_x],
+            inv_s,
+            [t.to(device) for t in all_wg_ids],
+            [t.to(device) for t in all_wg_w],
+        )
+        _assert_nvfp4_unswizzled_close(wg_q, wg_sf, ref_wgq, ref_wgsf, float(inv_s.item()))
+        assert torch.equal(wg_oi.cpu(), ref_wgi.cpu())
+        torch.testing.assert_close(wg_ow.cpu(), ref_wgw.cpu(), atol=0.0, rtol=0.0)
+        ref_wrb8, ref_wrq8 = dep_lamport_reducescatter_ragged_rmsnorm_fp8.reference(
+            all_wg_mix, wg_sizes, wide_ones_nw.cpu(), 1e-6, fp8_s.cpu(), rank, wire_bf16=True
+        )
+        assert wg_rb8.shape == (wg_own, wide_lat) and wg_rq8.shape == (wg_own, wide_lat)
+        if wg_own > 0:
+            torch.testing.assert_close(wg_rb8.cpu().float(), ref_wrb8.float(), atol=2e-2, rtol=2e-2)
+            _assert_fp8_equal(wg_rq8, ref_wrq8)
+    del sc_graph
     wide_rlam.close(mapping)
     small_rlam = k_lam.build_dep_lamport_ragged(mapping, lat, topk, 1, world, device)
     assert all(comm.allgather(small_rlam is not None))
@@ -1199,6 +1279,39 @@ def _run_multi_gpu_ipc_test(world: int) -> None:
     assert proc.returncode == 0, (
         f"{world}-rank mpirun exited {proc.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}"
     )
+
+
+@pytest.mark.cpu_only
+def test_dep_sc_capability_and_cta_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify SM103 and SM107 self-clean DEP capability gates and wave-aligned CTA caps."""
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.comm import (
+        rubin_dep_lamport as k_rubin,
+    )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 3))
+    assert k_rubin.supports_dep_sc()
+    assert k_rubin.uniform_rs_max_ctas_buckets() == (304,)
+    assert k_rubin._balanced_rs_max_ctas(1) == 304
+    assert k_rubin._balanced_rs_max_ctas(256) == 304
+    assert k_rubin._balanced_rs_max_ctas(512) == 304
+    assert k_rubin.ragged_ag_max_ctas() == 760
+    assert k_rubin.ragged_rs_v1_max_ctas_buckets() == (456, 760)
+    assert k_rubin.ragged_rs_v2_max_ctas() == 760
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 7))
+    assert k_rubin.supports_dep_sc()
+    assert k_rubin.uniform_rs_max_ctas_buckets() == (128, 192, 212)
+    assert k_rubin._balanced_rs_max_ctas(64) == 192
+    assert k_rubin._balanced_rs_max_ctas(256) == 128
+    assert k_rubin._balanced_rs_max_ctas(512) == 212
+    assert k_rubin.ragged_ag_max_ctas() == 424
+    assert k_rubin.ragged_rs_v1_max_ctas_buckets() == (424, 848)
+    assert k_rubin.ragged_rs_v2_max_ctas() == 848
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
+    assert not k_rubin.supports_dep_sc()
 
 
 @pytest.mark.gpu2

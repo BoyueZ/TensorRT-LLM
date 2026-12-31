@@ -51,6 +51,46 @@ _SM107_RAGGED_RS_V2 = os.environ.get("TLLM_SHORTCUT_SM107_RAGGED_RS_V2", "1") !=
 MAX_AG_CTAS = 128
 ENABLE_PDL = get_env_enable_pdl()
 USE_RUBIN_DEP_SC_RS = os.environ.get("TLLM_SHORTCUT_RUBIN_DEP_SC_RS", "1") == "1"
+_DEP_SC_SUPPORTED_CAPS = ((10, 3), (10, 7))
+
+
+def _device_cap(device: torch.device | int | None = None) -> tuple[int, int] | None:
+    """Return the CUDA compute capability pair for device, or None when CUDA is unavailable."""
+    if not torch.cuda.is_available():
+        return None
+    cap = (
+        torch.cuda.get_device_capability()
+        if device is None
+        else torch.cuda.get_device_capability(device)
+    )
+    return (int(cap[0]), int(cap[1]))
+
+
+def supports_dep_sc(device: torch.device | int | None = None) -> bool:
+    """Return True when device supports CuTe DSL self-clean DEP Lamport collectives."""
+    return _device_cap(device) in _DEP_SC_SUPPORTED_CAPS
+
+
+def uniform_rs_max_ctas_buckets(device: torch.device | int | None = None) -> tuple[int, ...]:
+    """Return the precompiled CTA caps for uniform self-clean DEP ReduceScatter."""
+    if _device_cap(device) == (10, 3):
+        return (304,)
+    return (128, 192, 212)
+
+
+def ragged_ag_max_ctas(device: torch.device | int | None = None) -> int:
+    """Return the CTA cap for ragged self-clean DEP inline NVFP4 AllGather."""
+    return 760 if _device_cap(device) == (10, 3) else 424
+
+
+def ragged_rs_v1_max_ctas_buckets(device: torch.device | int | None = None) -> tuple[int, int]:
+    """Return the small and large CTA caps for ragged self-clean BF16 DEP ReduceScatter V1."""
+    return (456, 760) if _device_cap(device) == (10, 3) else (424, 848)
+
+
+def ragged_rs_v2_max_ctas(device: torch.device | int | None = None) -> int:
+    """Return the CTA cap for ragged self-clean BF16 DEP ReduceScatter V2."""
+    return 760 if _device_cap(device) == (10, 3) else 848
 
 
 def _asm(result_types, args, text, constraints, loc, ip):
@@ -893,8 +933,10 @@ def _compile_dep_sc_rs_rmsnorm(
     )
 
 
-def _balanced_rs_max_ctas(rows: int) -> int:
-    """Wave-balanced 212-SM CTA bucket for SC_RS (only 3 cached compilations: 128, 192, 212)."""
+def _balanced_rs_max_ctas(rows: int, device: torch.device | int | None = None) -> int:
+    """Return the wave-aligned CTA cap for uniform self-clean DEP ReduceScatter."""
+    if _device_cap(device) == (10, 3):
+        return 304
     if 212 < rows <= 256:
         return 128
     if rows <= 192 or 256 < rows <= 384:
@@ -924,7 +966,7 @@ def rubin_dep_reducescatter_rmsnorm(
         quant_kind, scale, rows, width, out, unused_f32
     )
     block = _nvls_poll_block(width, VECTOR)
-    ctas_cap = _balanced_rs_max_ctas(rows) if max_ctas is None else int(max_ctas)
+    ctas_cap = _balanced_rs_max_ctas(rows, mixed.device) if max_ctas is None else int(max_ctas)
     with torch.cuda.device(mixed.device):
         fn = _compile_dep_sc_rs_rmsnorm(width, ring.world, block, ctas_cap, qkind, early_pdl)
     p0, p1, p2, p3 = ring.peer_ptrs
@@ -1024,10 +1066,8 @@ def _build_sc_ring(
 def build_rubin_dep_sc_rings(
     mapping, latent: int, topk: int, max_rows: int, device: torch.device
 ) -> RubinDepScRings | None:
-    """Build 4-slot self-clean IPC rings for Rubin SM107 DEP2/DEP4 RS+RMSNorm (and optional AG)."""
-    from ..rubin_tcgen05 import is_sm107
-
-    if not USE_RUBIN_DEP_SC_RS or not is_sm107(device):
+    """Build 4-slot self-clean IPC rings for SM103/SM107 DEP2/DEP4 RS+RMSNorm."""
+    if not USE_RUBIN_DEP_SC_RS or not supports_dep_sc(device):
         return None
     rank, world = mapping.tp_rank, mapping.tp_size
     if world not in (2, 4) or latent % 64 != 0 or max_rows <= 0 or topk <= 0 or topk > 32:
@@ -1041,14 +1081,13 @@ def build_rubin_dep_sc_rings(
         if rs is None:
             return None
         logger.info(
-            f"Rubin SM107 1-hop self-clean DEP{world} rings active "
-            f"(rank {rank}, max_rows={max_rows}, rs={rs_mib:.1f} MiB, ag={ag_mib:.1f} MiB)"
+            f"CuTe DSL 1-hop self-clean DEP{world} rings active "
+            f"(cap={_device_cap(device)}, rank {rank}, max_rows={max_rows}, "
+            f"rs={rs_mib:.1f} MiB, ag={ag_mib:.1f} MiB)"
         )
         return RubinDepScRings(rs=rs, ag=ag)
     except Exception as error:  # noqa: BLE001
-        logger.warning(
-            f"Rubin SM107 self-clean DEP rings disabled ({type(error).__name__}: {error})"
-        )
+        logger.warning(f"CuTe DSL self-clean DEP rings disabled ({type(error).__name__}: {error})")
         return None
 
 
@@ -1869,10 +1908,8 @@ def build_rubin_dep_ragged_sc_rs_bf16(
     mapping, latent: int, max_rank_rows: int, device: torch.device, *, use_v2: bool | None = None
 ) -> RubinDepScRing | None:
     """Build 4-slot self-clean IPC ring for BF16-wire ragged DEP2/DEP4 RS+RMSNorm."""
-    from ..rubin_tcgen05 import is_sm107
-
     world = mapping.tp_size
-    if world not in (2, 4) or latent % 64 != 0 or max_rank_rows <= 0 or not is_sm107(device):
+    if world not in (2, 4) or latent % 64 != 0 or max_rank_rows <= 0 or not supports_dep_sc(device):
         return None
     try:
         cap = min(max_rank_rows, 16384)
@@ -1888,23 +1925,27 @@ def build_rubin_dep_ragged_sc_rs_bf16(
             and latent % 256 == 0
             and 256 <= latent <= 4096
         )
+        v1_caps = ragged_rs_v1_max_ctas_buckets(device)
+        v2_ctas = ragged_rs_v2_max_ctas(device)
         with torch.cuda.device(device):
             block = _nvls_poll_block(latent, VECTOR)
-            for ctas in (424, 848):
+            for ctas in v1_caps:
                 _compile_dep_ragged_sc_rs_bf16_rmsnorm(
                     latent, world, block, ctas, act_quant.NONE, False, 1
                 )
                 for qk in (act_quant.NONE, act_quant.FP8, act_quant.NVFP4):
                     _compile_dep_ragged_sc_rs_bf16_rmsnorm(latent, world, block, ctas, qk, False, 2)
             if v2_ok:
-                _compile_dep_ragged_sc_rs_bf16_v2(latent, 848, act_quant.NONE, 0, True, False, 1)
+                _compile_dep_ragged_sc_rs_bf16_v2(
+                    latent, v2_ctas, act_quant.NONE, 0, True, False, 1
+                )
                 for qk in (act_quant.NONE, act_quant.FP8, act_quant.NVFP4):
-                    _compile_dep_ragged_sc_rs_bf16_v2(latent, 848, qk, 0, True, False, 2)
+                    _compile_dep_ragged_sc_rs_bf16_v2(latent, v2_ctas, qk, 0, True, False, 2)
         ring._use_v2 = v2_ok  # type: ignore[attr-defined]
         return ring
     except Exception as error:  # noqa: BLE001
         logger.warning(
-            f"Rubin SM107 ragged self-clean BF16 DEP RS disabled ({type(error).__name__}: {error})"
+            f"CuTe DSL ragged self-clean BF16 DEP RS disabled ({type(error).__name__}: {error})"
         )
         return None
 
@@ -1918,7 +1959,7 @@ def rubin_dep_reducescatter_ragged_bf16_rmsnorm(
     *,
     quant_kind: str = "none",
     scale: torch.Tensor | None = None,
-    max_ctas: int = 424,
+    max_ctas: int | None = None,
 ) -> torch.Tensor:
     """Two-phase non-blocking 1-hop CuTe DSL self-clean BF16-wire ragged DEP ReduceScatter + RMSNorm."""
     total_rows, width = mixed.shape
@@ -1945,8 +1986,11 @@ def rubin_dep_reducescatter_ragged_bf16_rmsnorm(
         )
     max_r = max(s0, s1, s2, s3)
     min_r = min(s0, s1, s2, s3)
-    skewed_1p3d = (max_r - min_r) > 2048 and min_r > 0
+    cap = _device_cap(mixed.device)
+    skewed_1p3d = cap == (10, 7) and (max_r - min_r) > 2048 and min_r > 0
     use_v2 = bool(getattr(ring, "_use_v2", _SM107_RAGGED_RS_V2))
+    v1_ctas = ragged_rs_v1_max_ctas_buckets(mixed.device)[0] if max_ctas is None else int(max_ctas)
+    v2_ctas = ragged_rs_v2_max_ctas(mixed.device)
     with torch.cuda.device(mixed.device):
         if (
             use_v2
@@ -1956,16 +2000,16 @@ def rubin_dep_reducescatter_ragged_bf16_rmsnorm(
             and 256 <= width <= 4096
         ):
             fn_pub = _compile_dep_ragged_sc_rs_bf16_v2(
-                width, 848, act_quant.NONE, 0, True, False, 1
+                width, v2_ctas, act_quant.NONE, 0, True, False, 1
             )
-            fn_con = _compile_dep_ragged_sc_rs_bf16_v2(width, 848, qkind, 0, True, False, 2)
+            fn_con = _compile_dep_ragged_sc_rs_bf16_v2(width, v2_ctas, qkind, 0, True, False, 2)
         else:
             block = _nvls_poll_block(width, VECTOR)
             fn_pub = _compile_dep_ragged_sc_rs_bf16_rmsnorm(
-                width, ring.world, block, int(max_ctas), act_quant.NONE, False, 1
+                width, ring.world, block, v1_ctas, act_quant.NONE, False, 1
             )
             fn_con = _compile_dep_ragged_sc_rs_bf16_rmsnorm(
-                width, ring.world, block, int(max_ctas), qkind, False, 2
+                width, ring.world, block, v1_ctas, qkind, False, 2
             )
         p0, p1, p2, p3 = ring.peer_ptrs
         pub_args = (
@@ -2575,8 +2619,6 @@ def build_rubin_dep_ragged_sc_ag(
     mapping, latent: int, topk: int, max_rank_rows: int, device: torch.device
 ) -> RubinDepScRing | None:
     """Build 4-slot self-clean P2P IPC ring (`PeerBuffers`) for ragged DEP inline NVFP4 AG."""
-    from ..rubin_tcgen05 import is_sm107
-
     world = mapping.tp_size
     if (
         world not in (2, 4)
@@ -2584,7 +2626,7 @@ def build_rubin_dep_ragged_sc_ag(
         or topk <= 0
         or topk > 32
         or max_rank_rows <= 0
-        or not is_sm107(device)
+        or not supports_dep_sc(device)
     ):
         return None
     cap = min(max_rank_rows, 16384)
@@ -2596,7 +2638,7 @@ def build_rubin_dep_ragged_sc_ag(
         return _build_sc_ring(mapping, cap, buf_bytes, AG_FP4_SENTINEL, device)
     except Exception as error:  # noqa: BLE001
         logger.warning(
-            f"Rubin SM107 ragged self-clean DEP AG disabled ({type(error).__name__}: {error})"
+            f"CuTe DSL ragged self-clean DEP AG disabled ({type(error).__name__}: {error})"
         )
         return None
 
@@ -2630,7 +2672,7 @@ def rubin_dep_allgather_ragged_nvfp4(
     out_sf = torch.empty((total_rows * (width // 16),), dtype=torch.uint8, device=dev)
     out_ids = torch.empty((total_rows, topk), dtype=torch.int32, device=dev)
     out_w = torch.empty((total_rows, topk), dtype=torch.float32, device=dev)
-    eff_ctas = 424 if max_ctas is None else int(max_ctas)
+    eff_ctas = ragged_ag_max_ctas(dev) if max_ctas is None else int(max_ctas)
     row_split, block = _ag_v2_split_and_block(width, topk, max(sizes), max_ctas=eff_ctas)
     with torch.cuda.device(dev):
         fn_pub = _compile_dep_ragged_sc_ag_nvfp4(

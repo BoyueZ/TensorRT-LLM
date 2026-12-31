@@ -16,6 +16,9 @@ from tensorrt_llm.logger import logger
 
 MIN_CONTEXT_TOKENS = 1536
 MIN_CONTEXT_TOKENS_DEP = 256
+MIN_CONTEXT_TOKENS_SM103 = 256
+MIN_CONTEXT_TOKENS_SM103_DEP = 160
+MIN_TOTAL_TOKENS_SM103_DEP = 320
 _SUPPORTED_KEY_DIM = 128
 _SUPPORTED_VALUE_DIM = 64
 _OPTIONAL_CUDNN_MODULES = frozenset(
@@ -346,8 +349,7 @@ def supports_chunked_prefill(
         return False
     if isinstance(longest_context, bool) or not isinstance(longest_context, int):
         return False
-    min_ctx = MIN_CONTEXT_TOKENS_DEP if q.ndim == 3 and q.shape[1] >= 32 else MIN_CONTEXT_TOKENS
-    if longest_context < min_ctx:
+    if longest_context <= 0:
         return False
     if not (
         q.is_cuda
@@ -372,6 +374,19 @@ def supports_chunked_prefill(
             if torch.cuda.is_current_stream_capturing():
                 return False
     tokens, heads, key_dim = q.shape
+    if cap == (10, 3):
+        if heads >= 32:
+            if (
+                longest_context < MIN_CONTEXT_TOKENS_SM103_DEP
+                and tokens < MIN_TOTAL_TOKENS_SM103_DEP
+            ):
+                return False
+        elif longest_context < MIN_CONTEXT_TOKENS_SM103:
+            return False
+    else:
+        min_ctx = MIN_CONTEXT_TOKENS_DEP if heads >= 32 else MIN_CONTEXT_TOKENS
+        if longest_context < min_ctx:
+            return False
     steps, value_dim = v.shape[1], v.shape[-1]
     if (
         tokens <= 0

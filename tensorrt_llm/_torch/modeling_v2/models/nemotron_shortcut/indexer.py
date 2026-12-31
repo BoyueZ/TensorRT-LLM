@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import os
 import weakref
 from dataclasses import dataclass
@@ -20,6 +21,19 @@ from tensorrt_llm.logger import logger
 from . import archs
 from .attention_metadata import generation_width
 from .ops.attention import sparse_context_attention as _context_kernel
+from .ops.attention.fi_compact_sparse_gqa_nvfp4 import (
+    FiCompactDecodeState,
+    FiCompactPass,
+    build_fi_compact_decode_state,
+    build_fi_compact_pass,
+    fi_compact_attn_enabled,
+    fi_compact_ctx_min_rows,
+    fi_compact_decode_min_rows,
+    fi_compact_override_dense,
+    resolve_fi_compact_attn,
+    run_fi_compact_decode,
+    run_fi_compact_pass,
+)
 from .ops.attention.index_key_store import index_key_store
 from .ops.attention.index_nvfp4 import index_key_store_nvfp4, index_scores_nvfp4
 from .ops.attention.index_pool_rows import index_pool_rows
@@ -48,13 +62,127 @@ _PREFILL_ROWS = 16
 _DECODE_ROWS = 16
 _SCORE_COLS = 64
 _PREFILL_SCORE_BYTES = 1 << 30
-_DECODE_SCORE_BYTES = 1400 * (1 << 20)
+_DECODE_SCORE_BYTES = 1760 * (1 << 20)
 _UNION_BLOCK_N = 64
 _CONTEXT_BLOCK_N = 128
 _INDEX_SPLIT_MIN_SEQ = 32768
 _FP16_INDEX_MIN_SEQ = 4096
 _DENSE_KV_ALL_TOKENS = 1 << 19
 _DENSE_KV_TOKENS = 1 << 21
+_FI_PREFILL_TILE = 128
+_FI_PREFILL_PAGE = 64
+_FI_PREFILL_SAMPLES = 3
+_FI_PREFILL_PAGES = 2
+_FI_PREFILL_MAX_TILES = 64
+_FI_PREFILL_RANK_CAP = {2048: (96, 9216), 512: (39, 4608)}
+_FI_SDSA_CACHE: list[Any] = []
+_FI_SAMPLE_OFFSETS_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+_FI_GVR2_WS_CACHE: dict[int, torch.Tensor] = {}
+_FI_SDSA_LOGGED: set[str] = set()
+
+
+def _resolve_fi_sdsa() -> dict[str, Any] | None:
+    """Probe FlashInfer SDSA NVFP4 indexer and GVR2 top-k support once per process."""
+    if _FI_SDSA_CACHE:
+        return _FI_SDSA_CACHE[0]
+    try:
+        from flashinfer.cute_dsl.availability import is_cute_dsl_experimental_available
+        from flashinfer.sdsa import (
+            gather_key_sample,
+            indexer_scores as fi_indexer_scores,
+            indexer_threshold_select,
+            quantize_write_index_qk_nvfp4,
+            thresholds_from_sample,
+            top_k_from_candidates,
+        )
+        from flashinfer.topk_varlen.kernels.gvr2_topk_host import (
+            run_varlen as gvr2_run_varlen,
+            warmup_varlen as gvr2_warmup_varlen,
+            workspace_bytes as gvr2_workspace_bytes,
+        )
+
+        if not is_cute_dsl_experimental_available():
+            _FI_SDSA_CACHE.append(None)
+            return None
+        bundle = {
+            "gather_key_sample": gather_key_sample,
+            "indexer_scores": fi_indexer_scores,
+            "indexer_threshold_select": indexer_threshold_select,
+            "quantize_write_index_qk_nvfp4": quantize_write_index_qk_nvfp4,
+            "thresholds_from_sample": thresholds_from_sample,
+            "top_k_from_candidates": top_k_from_candidates,
+            "gvr2_run_varlen": gvr2_run_varlen,
+            "gvr2_warmup_varlen": gvr2_warmup_varlen,
+            "gvr2_workspace_bytes": gvr2_workspace_bytes,
+        }
+    except Exception:
+        bundle = None
+    _FI_SDSA_CACHE.append(bundle)
+    return bundle
+
+
+def _fi_sdsa_decode_enabled() -> bool:
+    return os.environ.get("TRTLLM_NEMOTRON_FI_SDSA_DECODE", "1") != "0"
+
+
+def _fi_sdsa_prefill_enabled() -> bool:
+    return os.environ.get("TRTLLM_NEMOTRON_FI_SDSA_PREFILL", "1") != "0"
+
+
+def _fi_sdsa_prefill_min_seq() -> int:
+    try:
+        return max(1, int(os.environ.get("TRTLLM_NEMOTRON_FI_SDSA_PREFILL_MIN_SEQ", "8192")))
+    except ValueError:
+        return 8192
+
+
+def _fi_nvfp4_key_views(view: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return zero-copy (key_cache, key_scales) views for FlashInfer SDSA NVFP4 kernels."""
+    if (
+        view.ndim != 4
+        or view.dtype != torch.uint8
+        or view.shape[1] != 64
+        or view.shape[2] != 1
+        or view.shape[3] != 72
+        or view.stride(1) != 72
+        or view.stride(3) != 1
+        or view.stride(0) < 64 * 72
+        or view.stride(0) % 16 != 0
+        or view.data_ptr() % 16 != 0
+    ):
+        return None
+    pages = view.shape[0]
+    stride0 = view.stride(0)
+    off = view.storage_offset()
+    key_cache = torch.as_strided(view, (pages, 64, 64), (stride0, 64, 1), off)
+    key_scales = torch.as_strided(
+        view, (pages, 64, 8), (stride0, 8, 1), off + 64 * 64
+    ).view(torch.float8_e4m3fn)
+    return key_cache, key_scales
+
+
+def _fi_sample_offsets(device: torch.device, capacity: int) -> torch.Tensor:
+    """Return deterministic cached per-run sample offsets for FlashInfer SDSA prefill."""
+    key = (device.index if device.index is not None else 0, capacity)
+    cached = _FI_SAMPLE_OFFSETS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    gen = torch.Generator(device=device)
+    gen.manual_seed(0)
+    span = _FI_PREFILL_PAGE * _FI_PREFILL_PAGES
+    offsets = torch.randint(0, span, (capacity,), dtype=torch.uint8, device=device, generator=gen)
+    _FI_SAMPLE_OFFSETS_CACHE[key] = offsets
+    return offsets
+
+
+def _fi_gvr2_workspace(device: torch.device, fi: dict[str, Any]) -> torch.Tensor:
+    """Return a cached GVR2 workspace tensor for eager prefill and mixed steps."""
+    dev_idx = device.index if device.index is not None else 0
+    ws = _FI_GVR2_WS_CACHE.get(dev_idx)
+    if ws is None:
+        ws = torch.zeros(fi["gvr2_workspace_bytes"](), dtype=torch.uint8, device=device)
+        _FI_GVR2_WS_CACHE[dev_idx] = ws
+    return ws
 
 
 class _Layout:
@@ -72,6 +200,7 @@ class _Layout:
         self.manager = weakref.ref(manager)
         self.nvfp4_index = bool(getattr(manager, "nvfp4_index_key", False))
         self.views = {}
+        self.fi_nvfp4_views: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.nvfp4_planes = {}
         self.bf16_planes = {}
         self.layer_in_pool = {}
@@ -88,6 +217,10 @@ class _Layout:
             if view is None:
                 raise ValueError(f"Attention layer {layer} has no registered index-key buffer")
             self.views[layer] = view
+            if self.nvfp4_index and index_dim == 128:
+                fi_view = _fi_nvfp4_key_views(view)
+                if fi_view is not None:
+                    self.fi_nvfp4_views[layer] = fi_view
             if nvfp4_kv:
                 data, scales = manager.get_nvfp4_kv_buffers(layer)
                 self.nvfp4_planes[layer] = (data[:, 0], data[:, 1], scales[:, 0], scales[:, 1])
@@ -133,6 +266,39 @@ class _DenseKv:
 
 
 @dataclass
+class _FiDecodePass:
+    """FlashInfer SDSA decode pass metadata for eager mixed-step decode tails."""
+
+    reqs: torch.Tensor
+    req_start: int
+    req_end: int
+    width_per_req: int
+
+
+@dataclass
+class _FiPrefillPass:
+    """FlashInfer SDSA fused threshold-selection metadata for one prefill pass."""
+
+    req_start: int
+    req_end: int
+    n_tiles: int
+    tiled_rows: int
+    max_context: int
+    sample_cap: int
+    rank: int
+    capacity: int
+    tile_reqs: torch.Tensor
+    group_reqs: torch.Tensor
+    row_ends: torch.Tensor
+    q_tiled_slots: torch.Tensor
+    sample_ends: torch.Tensor
+    sample_row_ends: torch.Tensor
+    sample_group_ends: torch.Tensor
+    sample_table: torch.Tensor
+    sample_offsets: torch.Tensor
+
+
+@dataclass
 class _Pass:
     start: int
     end: int
@@ -143,6 +309,9 @@ class _Pass:
     block_m: int
     attn: _Tiles | None = None
     is_decode: bool = False
+    fi_decode: _FiDecodePass | None = None
+    fi_prefill: _FiPrefillPass | None = None
+    fi_compact: FiCompactPass | None = None
 
 
 @dataclass
@@ -158,6 +327,8 @@ class _DecodeSplit:
     tile_sizes: torch.Tensor
     splits: int
     gathered: torch.Tensor
+    fi_requests: torch.Tensor | None = None
+    fi_lengths: torch.Tensor | None = None
 
 
 @dataclass
@@ -167,6 +338,13 @@ class _DecodeBuffers:
     logits: torch.Tensor
     row_starts: torch.Tensor | None = None
     gathered: torch.Tensor | None = None
+    fi_gvr2_ws: torch.Tensor | None = None
+    fi_iq_q: torch.Tensor | None = None
+    fi_iq_s: torch.Tensor | None = None
+    fi_empty_k: torch.Tensor | None = None
+    fi_empty_slots: torch.Tensor | None = None
+    fi_q_rows: torch.Tensor | None = None
+    fi_reqs: torch.Tensor | None = None
 
 
 _WARMED: dict[tuple[Any, ...], bool] = {}
@@ -318,6 +496,9 @@ class IndexPlan:
         enable_pdl: bool = True,
         nvfp4_kv_store: Any = qsa_paged_kv_store_nvfp4,
         nvfp4_sparse_gqa: Any = qsa_paged_sparse_gqa_nvfp4,
+        fi_decode_lens: torch.Tensor | None = None,
+        fi_compact_decode: FiCompactDecodeState | None = None,
+        num_sms: int = 0,
     ) -> None:
         self.layout = layout
         self.offsets = offsets
@@ -336,6 +517,9 @@ class IndexPlan:
         self.enable_pdl = enable_pdl
         self.nvfp4_kv_store = nvfp4_kv_store
         self.nvfp4_sparse_gqa = nvfp4_sparse_gqa
+        self.fi_decode_lens = fi_decode_lens
+        self.fi_compact_decode = fi_compact_decode
+        self.num_sms = num_sms
         self.causal_indices = None
         self.block_table = (
             offsets[:, 0] // layout.slot_scale
@@ -567,6 +751,154 @@ class IndexPlan:
             enable_pdl=self.enable_pdl,
         ).flatten(1)
 
+    def _fi_score_and_topk_decode(
+        self,
+        layer: int,
+        q_pass: torch.Tensor,
+        reqs_grp: torch.Tensor,
+        lens_grp: torch.Tensor,
+        scores_buf: torch.Tensor,
+        out_indices: torch.Tensor,
+        width_per_req: int,
+        gvr2_ws: torch.Tensor,
+        iq_q: torch.Tensor,
+        iq_s: torch.Tensor,
+        empty_k: torch.Tensor,
+        empty_slots: torch.Tensor,
+        q_rows: torch.Tensor,
+    ) -> None:
+        """Score NVFP4 decode rows with FlashInfer SDSA and select causal top-k via GVR2."""
+        fi = _resolve_fi_sdsa()
+        kc, ks = self.layout.fi_nvfp4_views[layer]
+        n = q_pass.shape[0]
+        fi["quantize_write_index_qk_nvfp4"](
+            empty_k,
+            empty_slots,
+            q_pass.contiguous(),
+            q_rows[:n],
+            key_cache=kc,
+            key_scales=ks,
+            packed_query=iq_q[:n],
+            query_scales=iq_s[:n],
+        )
+        fi["indexer_scores"](
+            iq_q[:n],
+            kc,
+            self.block_table,
+            lens_grp,
+            requests=reqs_grp,
+            scores=scores_buf,
+            query_scales=iq_s[:n],
+            key_scales=ks,
+        )
+        fi["gvr2_run_varlen"](
+            scores_buf,
+            None,
+            lens_grp,
+            out_indices,
+            next_n=width_per_req,
+            max_seq_len=scores_buf.shape[1],
+            workspace=gvr2_ws,
+            top_k=self.topk,
+        )
+
+    def _fi_select_prefill_threshold(
+        self,
+        layer: int,
+        q_pass: torch.Tensor,
+        fp: _FiPrefillPass,
+        out_indices: torch.Tensor,
+        scratch: dict[str, torch.Tensor],
+    ) -> None:
+        """Run FlashInfer SDSA fused threshold selection without materializing full logits."""
+        fi = _resolve_fi_sdsa()
+        kc, ks = self.layout.fi_nvfp4_views[layer]
+        bt = self.block_table[fp.req_start : fp.req_end].contiguous()
+        n_reqs = fp.req_end - fp.req_start
+        tr = fp.tiled_rows
+        sc = fp.sample_cap
+        rank = fp.rank
+        cap = fp.capacity
+        iq_q = scratch["iq_q"][:tr]
+        iq_s = scratch["iq_s"][:tr]
+        # Zero padding slots so partial 8-row sample groups never read uninitialized scales.
+        iq_q.zero_()
+        iq_s.view(torch.uint8).zero_()
+        fi["quantize_write_index_qk_nvfp4"](
+            scratch["empty_k"],
+            scratch["empty_slots"],
+            q_pass.contiguous(),
+            fp.q_tiled_slots,
+            key_cache=kc,
+            key_scales=ks,
+            packed_query=iq_q,
+            query_scales=iq_s,
+        )
+        sample_keys = scratch["sample_keys"][: n_reqs * sc * 64].view(n_reqs, sc, 64)
+        sample_scales = scratch["sample_scales"][: n_reqs * sc * 8].view(n_reqs, sc, 8)
+        fi["gather_key_sample"](
+            kc,
+            bt,
+            fp.sample_offsets,
+            fp.sample_ends,
+            sample_keys=sample_keys,
+            samples_per_run=_FI_PREFILL_SAMPLES,
+            pages_per_run=_FI_PREFILL_PAGES,
+            key_scales=ks,
+            sample_scales=sample_scales,
+        )
+        sample_scores = scratch["sample_scores"][: tr * sc].view(tr, sc)
+        fi["indexer_scores"](
+            iq_q,
+            sample_keys.view(-1, _FI_PREFILL_PAGE, 64),
+            fp.sample_table,
+            fp.sample_group_ends,
+            requests=fp.group_reqs,
+            scores=sample_scores,
+            query_scales=iq_s,
+            key_scales=sample_scales.view(-1, _FI_PREFILL_PAGE, 8),
+        )
+        sample_top = scratch["sample_top"][: tr * rank].view(tr, rank)
+        fi["gvr2_run_varlen"](
+            sample_scores,
+            None,
+            fp.sample_row_ends,
+            sample_top,
+            next_n=1,
+            max_seq_len=sc,
+            workspace=scratch["gvr2_ws"],
+            top_k=rank,
+        )
+        thresholds = scratch["thresholds"][:tr]
+        counters = scratch["counters"][:tr]
+        fi["thresholds_from_sample"](
+            sample_scores, sample_top, thresholds=thresholds, counters=counters
+        )
+        candidates = scratch["candidates"][: tr * (self.topk + cap) * 2].view(
+            tr, self.topk + cap, 2
+        )
+        ranges = scratch["ranges"][: 2 * tr].view(2, tr)
+        arrivals = scratch["arrivals"][: fp.n_tiles]
+        fi["indexer_threshold_select"](
+            iq_q,
+            kc,
+            fp.row_ends,
+            fp.tile_reqs,
+            bt,
+            thresholds=thresholds,
+            counters=counters,
+            candidates=candidates,
+            max_context=fp.max_context,
+            top_k=self.topk,
+            query_scales=iq_s,
+            key_scales=ks,
+            arrivals=arrivals,
+            ranges=ranges,
+        )
+        positions = scratch["positions"][:tr]
+        fi["top_k_from_candidates"](candidates, ranges, top_keys=positions)
+        torch.index_select(positions, 0, fp.q_tiled_slots, out=out_indices)
+
     def _attend_union(
         self,
         layer: int,
@@ -632,6 +964,9 @@ class IndexPlan:
             )
             return out.flatten(1), None
 
+        fi_prefill_scratch = None
+        step_fi_logits = None
+        step_fi_dec_aux = None
         if self.buffers is None and self.passes:
             step_scratch = getattr(self, "_step_scratch", None)
             if step_scratch is None:
@@ -639,10 +974,82 @@ class IndexPlan:
                 l_dtype = torch.float16 if use_f16 else torch.float32
                 l_align = 8 if use_f16 else 4
                 max_n = max(w.end - w.start for w in self.passes)
-                max_logits_elems = max(
-                    (w.end - w.start) * (triton.cdiv(w.width, l_align) * l_align)
-                    for w in self.passes
+                fallback_passes = [
+                    w for w in self.passes if w.fi_prefill is None and w.fi_decode is None
+                ]
+                max_logits_elems = (
+                    max(
+                        (w.end - w.start) * (triton.cdiv(w.width, l_align) * l_align)
+                        for w in fallback_passes
+                    )
+                    if fallback_passes
+                    else 0
                 )
+                fi_dec_passes = [w for w in self.passes if w.fi_decode is not None]
+                max_fi_dec_elems = (
+                    max((w.end - w.start) * (triton.cdiv(w.width, 64) * 64) for w in fi_dec_passes)
+                    if fi_dec_passes
+                    else 0
+                )
+                max_fi_dec_n = (
+                    max(w.end - w.start for w in fi_dec_passes) if fi_dec_passes else 0
+                )
+                fi_pf_passes = [w.fi_prefill for w in self.passes if w.fi_prefill is not None]
+                if fi_pf_passes:
+                    fi_bundle = _resolve_fi_sdsa()
+                    max_tr = max(fp.tiled_rows for fp in fi_pf_passes)
+                    max_tiles = max(fp.n_tiles for fp in fi_pf_passes)
+                    max_sample_elems = max(
+                        (fp.req_end - fp.req_start) * fp.sample_cap for fp in fi_pf_passes
+                    )
+                    max_sscores = max(fp.tiled_rows * fp.sample_cap for fp in fi_pf_passes)
+                    max_stop = max(fp.tiled_rows * fp.rank for fp in fi_pf_passes)
+                    max_cands = max(
+                        fp.tiled_rows * (self.topk + fp.capacity) * 2 for fp in fi_pf_passes
+                    )
+                    fi_pf_scr = {
+                        "iq_q": torch.empty((max_tr, 64), dtype=torch.uint8, device=q.device),
+                        "iq_s": torch.empty(
+                            (max_tr, 8), dtype=torch.float8_e4m3fn, device=q.device
+                        ),
+                        "empty_k": torch.empty((0, 128), dtype=index_q.dtype, device=q.device),
+                        "empty_slots": torch.empty((0,), dtype=torch.int64, device=q.device),
+                        "sample_keys": torch.empty(
+                            max_sample_elems * 64, dtype=torch.uint8, device=q.device
+                        ),
+                        "sample_scales": torch.empty(
+                            max_sample_elems * 8, dtype=torch.float8_e4m3fn, device=q.device
+                        ),
+                        "sample_scores": torch.empty(
+                            max_sscores, dtype=torch.float32, device=q.device
+                        ),
+                        "sample_top": torch.empty(max_stop, dtype=torch.int32, device=q.device),
+                        "thresholds": torch.empty(max_tr, dtype=torch.float32, device=q.device),
+                        "counters": torch.empty((max_tr, 2), dtype=torch.int32, device=q.device),
+                        "ranges": torch.empty(2 * max_tr, dtype=torch.int32, device=q.device),
+                        "candidates": torch.empty(max_cands, dtype=torch.int32, device=q.device),
+                        "positions": torch.empty(
+                            (max_tr, self.topk), dtype=torch.int32, device=q.device
+                        ),
+                        "arrivals": torch.zeros(max_tiles, dtype=torch.int32, device=q.device),
+                        "gvr2_ws": _fi_gvr2_workspace(q.device, fi_bundle),
+                    }
+                else:
+                    fi_pf_scr = None
+                if max_fi_dec_n:
+                    fi_bundle = _resolve_fi_sdsa()
+                    fi_dec_aux = (
+                        _fi_gvr2_workspace(q.device, fi_bundle),
+                        torch.empty((max_fi_dec_n, 64), dtype=torch.uint8, device=q.device),
+                        torch.empty(
+                            (max_fi_dec_n, 8), dtype=torch.float8_e4m3fn, device=q.device
+                        ),
+                        torch.empty((0, 128), dtype=index_q.dtype, device=q.device),
+                        torch.empty((0,), dtype=torch.int64, device=q.device),
+                        torch.arange(max_fi_dec_n, dtype=torch.int64, device=q.device),
+                    )
+                else:
+                    fi_dec_aux = None
                 max_bits_elems = 0
                 max_scratch_elems = 0
                 max_union_elems = 0
@@ -662,7 +1069,9 @@ class IndexPlan:
                     )
                 step_scratch = (
                     torch.zeros(max_n, dtype=torch.int32, device=q.device),
-                    torch.empty(max_logits_elems, dtype=l_dtype, device=q.device),
+                    torch.empty(max_logits_elems, dtype=l_dtype, device=q.device)
+                    if max_logits_elems
+                    else None,
                     torch.empty(max_n, self.topk, dtype=torch.int32, device=q.device),
                     torch.empty(max_bits_elems, dtype=torch.int32, device=q.device)
                     if max_bits_elems
@@ -677,6 +1086,11 @@ class IndexPlan:
                     if max_union_tiles
                     else None,
                     l_align,
+                    fi_pf_scr,
+                    torch.empty(max_fi_dec_elems, dtype=torch.float32, device=q.device)
+                    if max_fi_dec_elems
+                    else None,
+                    fi_dec_aux,
                 )
                 self._step_scratch = step_scratch
             (
@@ -688,6 +1102,9 @@ class IndexPlan:
                 step_union,
                 step_ucnt,
                 l_align,
+                fi_prefill_scratch,
+                step_fi_logits,
+                step_fi_dec_aux,
             ) = step_scratch
 
         for work in self.passes:
@@ -697,10 +1114,12 @@ class IndexPlan:
             tiles = work.attn
             buffers = self.buffers
             if buffers is None:
-                aligned_w = triton.cdiv(work.width, l_align) * l_align
-                logits = step_logits[: n * aligned_w].view(n, aligned_w)[:, : work.width]
                 indices = step_indices[:n]
                 row_starts = zero_rs[:n]
+                logits = None
+                if work.fi_prefill is None and work.fi_decode is None:
+                    aligned_w = triton.cdiv(work.width, l_align) * l_align
+                    logits = step_logits[: n * aligned_w].view(n, aligned_w)[:, : work.width]
             else:
                 logits, indices = buffers.logits, buffers.indices[:n]
                 row_starts = buffers.row_starts[:n]
@@ -709,21 +1128,51 @@ class IndexPlan:
                 sp = self.decode_split
                 n_local = sp.own_rows.numel()
                 iq_local = index_q.index_select(0, sp.own_rows)
-                self._score_pass(
-                    layer,
-                    iq_local,
-                    sp.requests,
-                    sp.lengths,
-                    sp.tile_starts,
-                    sp.tile_sizes,
-                    logits[:n_local],
-                    sp.splits,
-                    work.block_m,
-                    is_decode=True,
-                )
-                _run_unsorted_topk(
-                    logits[:n_local], sp.lengths, indices[:n_local], row_starts[:n_local]
-                )
+                if (
+                    buffers is not None
+                    and buffers.fi_gvr2_ws is not None
+                    and sp.fi_requests is not None
+                    and sp.fi_lengths is not None
+                    and layer in self.layout.fi_nvfp4_views
+                    and self.block_table is not None
+                    and logits.is_contiguous()
+                    and logits.dtype == torch.float32
+                    and logits.shape[1] <= 64 * self.block_table.shape[1]
+                    and 1 <= self.verify_width <= 8
+                    and n_local == sp.fi_requests.numel() * self.verify_width
+                    and iq_local.dtype in (torch.bfloat16, torch.float16)
+                ):
+                    self._fi_score_and_topk_decode(
+                        layer,
+                        iq_local,
+                        sp.fi_requests,
+                        sp.fi_lengths,
+                        logits[:n_local],
+                        indices[:n_local],
+                        self.verify_width,
+                        buffers.fi_gvr2_ws,
+                        buffers.fi_iq_q,
+                        buffers.fi_iq_s,
+                        buffers.fi_empty_k,
+                        buffers.fi_empty_slots,
+                        buffers.fi_q_rows,
+                    )
+                else:
+                    self._score_pass(
+                        layer,
+                        iq_local,
+                        sp.requests,
+                        sp.lengths,
+                        sp.tile_starts,
+                        sp.tile_sizes,
+                        logits[:n_local],
+                        sp.splits,
+                        work.block_m,
+                        is_decode=True,
+                    )
+                    _run_unsorted_topk(
+                        logits[:n_local], sp.lengths, indices[:n_local], row_starts[:n_local]
+                    )
                 selected = selection_lamport_allgather(
                     indices[:n_local, : self.topk],
                     sp.lam,
@@ -741,19 +1190,115 @@ class IndexPlan:
                 )
                 return result.flatten(1), None
 
-            self._score_pass(
-                layer,
-                index_q[rows],
-                self.requests[rows],
-                lengths,
-                work.tile_starts,
-                work.tile_sizes,
-                logits[:n],
-                work.splits,
-                work.block_m,
-                is_decode=work.is_decode,
-            )
-            _run_unsorted_topk(logits[:n], lengths, indices, row_starts)
+            q_pass = index_q[rows]
+            used_fi = False
+            if (
+                work.fi_prefill is not None
+                and fi_prefill_scratch is not None
+                and layer in self.layout.fi_nvfp4_views
+                and self.block_table is not None
+                and work.fi_prefill.max_context <= 64 * self.block_table.shape[1]
+                and q_pass.dtype in (torch.bfloat16, torch.float16)
+            ):
+                self._fi_select_prefill_threshold(
+                    layer, q_pass, work.fi_prefill, indices, fi_prefill_scratch
+                )
+                used_fi = True
+                if "prefill" not in _FI_SDSA_LOGGED:
+                    _FI_SDSA_LOGGED.add("prefill")
+                    logger.info(
+                        "Nemotron Shortcut FlashInfer SDSA prefill threshold select active "
+                        f"(topk={self.topk}, max_context={work.fi_prefill.max_context})"
+                    )
+            elif (
+                buffers is not None
+                and work.is_decode
+                and buffers.fi_gvr2_ws is not None
+                and self.fi_decode_lens is not None
+                and layer in self.layout.fi_nvfp4_views
+                and self.block_table is not None
+                and logits.is_contiguous()
+                and logits.dtype == torch.float32
+                and logits.shape[1] <= 64 * self.block_table.shape[1]
+                and 1 <= self.verify_width <= 8
+                and n % self.verify_width == 0
+                and work.start % self.verify_width == 0
+                and work.end // self.verify_width <= buffers.fi_reqs.numel()
+                and q_pass.dtype in (torch.bfloat16, torch.float16)
+            ):
+                r0 = work.start // self.verify_width
+                r1 = work.end // self.verify_width
+                self._fi_score_and_topk_decode(
+                    layer,
+                    q_pass,
+                    buffers.fi_reqs[r0:r1],
+                    self.fi_decode_lens[r0:r1],
+                    logits[:n],
+                    indices,
+                    self.verify_width,
+                    buffers.fi_gvr2_ws,
+                    buffers.fi_iq_q,
+                    buffers.fi_iq_s,
+                    buffers.fi_empty_k,
+                    buffers.fi_empty_slots,
+                    buffers.fi_q_rows,
+                )
+                used_fi = True
+            elif (
+                buffers is None
+                and work.fi_decode is not None
+                and step_fi_logits is not None
+                and step_fi_dec_aux is not None
+                and self.fi_decode_lens is not None
+                and layer in self.layout.fi_nvfp4_views
+                and self.block_table is not None
+                and triton.cdiv(work.width, 64) * 64 <= 64 * self.block_table.shape[1]
+                and q_pass.dtype in (torch.bfloat16, torch.float16)
+            ):
+                fd = work.fi_decode
+                fi_w = triton.cdiv(work.width, 64) * 64
+                scores_f32 = step_fi_logits[: n * fi_w].view(n, fi_w)
+                self._fi_score_and_topk_decode(
+                    layer,
+                    q_pass,
+                    fd.reqs,
+                    self.fi_decode_lens[fd.req_start : fd.req_end],
+                    scores_f32,
+                    indices,
+                    fd.width_per_req,
+                    *step_fi_dec_aux,
+                )
+                used_fi = True
+                if "mixed_decode" not in _FI_SDSA_LOGGED:
+                    _FI_SDSA_LOGGED.add("mixed_decode")
+                    logger.info(
+                        "Nemotron Shortcut FlashInfer SDSA mixed-step decode active "
+                        f"(topk={self.topk}, width={fi_w}, w={fd.width_per_req})"
+                    )
+
+            if not used_fi:
+                if logits is None:
+                    use_f16 = self.fp16_logits
+                    l_dtype = torch.float16 if use_f16 else torch.float32
+                    aligned_w = triton.cdiv(work.width, 8 if use_f16 else 4) * (
+                        8 if use_f16 else 4
+                    )
+                    logits = torch.empty((n, aligned_w), dtype=l_dtype, device=q.device)[
+                        :, : work.width
+                    ]
+                self._score_pass(
+                    layer,
+                    q_pass,
+                    self.requests[rows],
+                    lengths,
+                    work.tile_starts,
+                    work.tile_sizes,
+                    logits[:n],
+                    work.splits,
+                    work.block_m,
+                    is_decode=work.is_decode,
+                )
+                _run_unsorted_topk(logits[:n], lengths, indices, row_starts)
 
             if tiles.per_row:
                 q_slice = q[rows]
@@ -774,6 +1319,66 @@ class IndexPlan:
                     if use_fp8_o
                     else None
                 )
+                compact_ok = (
+                    q_slice.dtype == torch.bfloat16
+                    and head_dim == 256
+                    and page_size % 4 == 0
+                    and self.topk >= 64
+                    and (self.topk & (self.topk - 1)) == 0
+                )
+                fc_dec = self.fi_compact_decode
+                if work.fi_compact is not None and compact_ok:
+                    if len(self.passes) > 1 and out is None:
+                        out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+                    result = run_fi_compact_pass(
+                        q_slice,
+                        planes,
+                        indices[:n, : self.topk],
+                        work.fi_compact,
+                        scale,
+                        self.topk,
+                        self.num_sms
+                        or torch.cuda.get_device_properties(q.device).multi_processor_count,
+                        out=out[rows] if out is not None else None,
+                        fp8_out=fp8_out,
+                        fp8_scale=plan_o.scale if fp8_out is not None else None,
+                    )
+                    if len(self.passes) == 1:
+                        return result.flatten(1), fp8_out
+                    continue
+                if (
+                    fc_dec is not None
+                    and buffers is not None
+                    and work.is_decode
+                    and compact_ok
+                    and n >= fc_dec.min_rows
+                    and self.verify_width in fc_dec.row_groups_by_w
+                    and n % self.verify_width == 0
+                    and work.start % self.verify_width == 0
+                    and work.width <= fc_dec.max_width
+                    and work.end // self.verify_width <= fc_dec.group_reqs.numel()
+                ):
+                    r0 = work.start // self.verify_width
+                    r1 = work.end // self.verify_width
+                    if len(self.passes) > 1 and out is None:
+                        out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+                    result = run_fi_compact_decode(
+                        q_slice,
+                        planes,
+                        indices[:n, : self.topk],
+                        fc_dec.group_reqs[r0:r1],
+                        self.verify_width,
+                        work.width,
+                        scale,
+                        self.topk,
+                        fc_dec,
+                        out=out[rows] if out is not None else None,
+                        fp8_out=fp8_out,
+                        fp8_scale=plan_o.scale if fp8_out is not None else None,
+                    )
+                    if len(self.passes) == 1:
+                        return result.flatten(1), fp8_out
+                    continue
                 result = self.nvfp4_sparse_gqa(
                     q_slice,
                     *planes,
@@ -940,6 +1545,7 @@ class IndexState:
         )
         self._lam: SelectionLamport | None = None
         self._max_seqs = 0
+        self._fi_compact_decode: FiCompactDecodeState | None = None
 
     def _use_fp16_logits(self, width: int, *, nvfp4_index: bool | None = None) -> bool:
         use_nvfp4_index = self._nvfp4_index if nvfp4_index is None else nvfp4_index
@@ -974,12 +1580,35 @@ class IndexState:
         self._max_seqs = int(md.max_num_sequences)
         if width <= self.topk:
             self._buffers = None
+            self._fi_compact_decode = None
             return
-        use_fp16_logits = self._use_fp16_logits(width)
+        tpb = getattr(md.kv_cache_manager, "tokens_per_block", None)
+        if tpb is None:
+            tpb = getattr(md, "tokens_per_block", None)
+        tpb_ok = tpb is None or int(tpb) == 64
+        fi_sdsa = _resolve_fi_sdsa() if _fi_sdsa_decode_enabled() else None
+        use_fi_decode = (
+            fi_sdsa is not None
+            and self.union
+            and self._nvfp4_index
+            and self.index_dim == 128
+            and not self.batch_invariant
+            and tpb_ok
+            and device.type == "cuda"
+            and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3))
+        )
+        if not use_fi_decode and _fi_sdsa_decode_enabled() and self.union and self._nvfp4_index:
+            logger.info(
+                "Nemotron Shortcut FlashInfer SDSA decode skipped "
+                f"(fi_sdsa={fi_sdsa is not None}, tpb={tpb}, width={width}, "
+                f"index_dim={self.index_dim}, batch_invariant={self.batch_invariant})"
+            )
+        logits_width = triton.cdiv(width, 64) * 64 if use_fi_decode else width
+        use_fp16_logits = False if use_fi_decode else self._use_fp16_logits(width)
         logits_dtype = torch.float16 if use_fp16_logits else torch.float32
         logits_elem = 2 if use_fp16_logits else 4
         logits_align = 8 if use_fp16_logits else 4
-        score_rows = max(1, min(rows, _DECODE_SCORE_BYTES // (logits_elem * width)))
+        score_rows = max(1, min(rows, _DECODE_SCORE_BYTES // (logits_elem * logits_width)))
         from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host import (
             warmup_prefill,
         )
@@ -988,25 +1617,130 @@ class IndexState:
         # engine before a decode step can enter CUDA graph capture.
         warmup_prefill(
             self.topk,
-            width,
+            logits_width,
             deterministic=(logits_dtype == torch.float32),
             dtype=logits_dtype,
+        )
+        logits_buf = (
+            torch.empty(score_rows, logits_width, dtype=torch.float32, device=device)
+            if use_fi_decode
+            else torch.empty(
+                score_rows,
+                triton.cdiv(width, logits_align) * logits_align,
+                dtype=logits_dtype,
+                device=device,
+            )[:, :width]
         )
         self._buffers = _DecodeBuffers(
             torch.empty(rows, self.topk, dtype=torch.int32, device=device),
             None
             if (self.nvfp4_kv or self.bf16_triton_kv)
             else torch.empty(1, rows, 2, self.topk, dtype=torch.int32, device=device),
-            torch.empty(
-                score_rows,
-                triton.cdiv(width, logits_align) * logits_align,
-                dtype=logits_dtype,
-                device=device,
-            )[:, :width],
+            logits_buf,
         )
         if self.union:
             buffers = self._buffers
             buffers.row_starts = torch.zeros(rows, dtype=torch.int32, device=device)
+            if use_fi_decode and not torch.cuda.is_current_stream_capturing():
+                try:
+                    fi_gvr2_ws = torch.zeros(
+                        fi_sdsa["gvr2_workspace_bytes"](), dtype=torch.uint8, device=device
+                    )
+                    fi_iq_q = torch.empty((rows, 64), dtype=torch.uint8, device=device)
+                    fi_iq_s = torch.empty((rows, 8), dtype=torch.float8_e4m3fn, device=device)
+                    fi_empty_k = torch.empty((0, 128), dtype=torch.bfloat16, device=device)
+                    fi_empty_slots = torch.empty((0,), dtype=torch.int64, device=device)
+                    fi_q_rows = torch.arange(rows, dtype=torch.int64, device=device)
+                    fi_reqs = torch.arange(self._max_seqs, dtype=torch.int32, device=device)
+                    warm_max_w = min(max_width, 8, score_rows)
+                    base_kc = torch.zeros((1, 64, 64), dtype=torch.uint8, device=device)
+                    base_ks = torch.zeros((1, 64, 8), dtype=torch.float8_e4m3fn, device=device)
+                    wide_kc = torch.as_strided(base_kc, (1, 64, 64), (1 << 31, 64, 1))
+                    wide_ks = torch.as_strided(base_ks, (1, 64, 8), (1 << 31, 8, 1))
+                    min_pages = logits_width // 64
+                    warm_bts: list[torch.Tensor] = []
+                    seen_bt_align: set[int] = set()
+                    for d in range(4):
+                        cols = min_pages + d
+                        al = math.gcd(cols * 4, 16)
+                        if al not in seen_bt_align:
+                            seen_bt_align.add(al)
+                            warm_bts.append(torch.zeros((1, cols), dtype=torch.int32, device=device))
+                    warm_lens = torch.zeros((1,), dtype=torch.int32, device=device)
+                    warm_reqs = torch.zeros((1,), dtype=torch.int32, device=device)
+                    warm_q = torch.zeros((warm_max_w, 128), dtype=torch.bfloat16, device=device)
+                    for kc_w, ks_w in ((base_kc, base_ks), (wide_kc, wide_ks)):
+                        fi_sdsa["quantize_write_index_qk_nvfp4"](
+                            fi_empty_k,
+                            fi_empty_slots,
+                            warm_q,
+                            fi_q_rows[:warm_max_w],
+                            key_cache=kc_w,
+                            key_scales=ks_w,
+                            packed_query=fi_iq_q[:warm_max_w],
+                            query_scales=fi_iq_s[:warm_max_w],
+                        )
+                    for w in range(1, warm_max_w + 1):
+                        for kc_w, ks_w in ((base_kc, base_ks), (wide_kc, wide_ks)):
+                            for warm_bt in warm_bts:
+                                fi_sdsa["indexer_scores"](
+                                    fi_iq_q[:w],
+                                    kc_w,
+                                    warm_bt,
+                                    warm_lens,
+                                    requests=warm_reqs,
+                                    scores=buffers.logits[:w],
+                                    query_scales=fi_iq_s[:w],
+                                    key_scales=ks_w,
+                                )
+                        max_pass_rows = min(rows, (score_rows // w) * w)
+                        fi_sdsa["gvr2_warmup_varlen"](
+                            top_k=self.topk,
+                            max_seq_len=logits_width,
+                            compress_ratio=1,
+                            next_n=w,
+                            num_rows_list=list(range(w, max_pass_rows + 1, w)),
+                            row_stride=logits_width,
+                        )
+                        fi_sdsa["gvr2_run_varlen"](
+                            buffers.logits[:w],
+                            None,
+                            warm_lens,
+                            buffers.indices[:w],
+                            next_n=w,
+                            max_seq_len=logits_width,
+                            workspace=fi_gvr2_ws,
+                            top_k=self.topk,
+                        )
+                    buffers.fi_gvr2_ws = fi_gvr2_ws
+                    buffers.fi_iq_q = fi_iq_q
+                    buffers.fi_iq_s = fi_iq_s
+                    buffers.fi_empty_k = fi_empty_k
+                    buffers.fi_empty_slots = fi_empty_slots
+                    buffers.fi_q_rows = fi_q_rows
+                    buffers.fi_reqs = fi_reqs
+                    logger.info(
+                        "Nemotron Shortcut FlashInfer SDSA decode active "
+                        f"(max_seq_len={width}, logits_width={logits_width}, "
+                        f"topk={self.topk}, max_width={warm_max_w}, max_pass_rows={score_rows})"
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "Nemotron Shortcut FlashInfer SDSA decode warmup failed; "
+                        f"falling back after {type(error).__name__}: {error}"
+                    )
+            self._fi_compact_decode = build_fi_compact_decode_state(
+                device=device,
+                max_seqs=self._max_seqs,
+                max_width=max_width,
+                max_seq_len=logits_width,
+                topk=self.topk,
+                kv_heads=self.kv_heads,
+                q_per_kv=self.heads_per_kv,
+                head_dim=self.head_dim,
+                num_sms=self.num_sms,
+                tokens_per_block=int(tpb) if tpb is not None else 64,
+            )
             if (
                 self._split_enabled
                 and width >= _INDEX_SPLIT_MIN_SEQ
@@ -1110,6 +1844,115 @@ class IndexState:
             _WARMED[key] = ok
         return ok
 
+    def _build_fi_prefill_pass(
+        self,
+        group: list[tuple[int, int, int, int]],
+        starts: list[int],
+        seq_lens: list[int],
+        all_kv_lens: list[int],
+        req_offset: int,
+        device: torch.device,
+        *,
+        kv_cuda: torch.Tensor | None = None,
+        lengths_cuda: torch.Tensor | None = None,
+    ) -> _FiPrefillPass:
+        """Build 128-row FlashInfer SDSA threshold-selection metadata for one prefill pass."""
+        segments: list[tuple[int, int, int, int]] = []
+        for row, size, b, idx in group:
+            if segments and segments[-1][2] == b:
+                seg_row0, seg_len, seg_b, seg_idx = segments[-1]
+                segments[-1] = (seg_row0, seg_len + size, seg_b, seg_idx)
+            else:
+                segments.append((row, size, b, idx))
+        req_start = segments[0][2]
+        req_end = segments[-1][2] + 1
+        n_reqs = req_end - req_start
+        pass_kv_lens = [all_kv_lens[b - req_offset] for b in range(req_start, req_end)]
+        use_device_lens = kv_cuda is not None and lengths_cuda is not None
+        max_context = max(max(pass_kv_lens) + (16 if use_device_lens else 0), self.topk)
+        sample_cap = max(
+            _FI_PREFILL_TILE,
+            _FI_PREFILL_TILE
+            * triton.cdiv(
+                max_context * _FI_PREFILL_SAMPLES,
+                _FI_PREFILL_TILE * _FI_PREFILL_PAGE * _FI_PREFILL_PAGES,
+            ),
+        )
+        tile_reqs_list: list[int] = []
+        row_ends_list: list[int] = []
+        q_slots_list: list[int] = []
+        tile_base = 0
+        for seg_row0, seg_len, b, idx in segments:
+            local_req = b - req_start
+            n_req_tiles = triton.cdiv(seg_len, _FI_PREFILL_TILE)
+            tile_reqs_list.extend([local_req] * n_req_tiles)
+            padded = n_req_tiles * _FI_PREFILL_TILE
+            q_slots_list.extend(range(tile_base, tile_base + seg_len))
+            if not use_device_lens:
+                kv_start = all_kv_lens[idx] - seq_lens[idx] + (seg_row0 - starts[idx])
+                row_ends_list.extend(range(kv_start + 1, kv_start + 1 + seg_len))
+                row_ends_list.extend([0] * (padded - seg_len))
+            tile_base += padded
+        n_tiles = len(tile_reqs_list)
+        tiled_rows = tile_base
+        stride_keys = _FI_PREFILL_PAGE * _FI_PREFILL_PAGES
+        q_tiled_slots = maybe_pin_memory(torch.tensor(q_slots_list, dtype=torch.int64)).to(
+            device, non_blocking=True
+        )
+        if use_device_lens:
+            pass_start = group[0][0]
+            pass_end = group[-1][0] + group[-1][1]
+            tile_reqs = maybe_pin_memory(torch.tensor(tile_reqs_list, dtype=torch.int32)).to(
+                device, non_blocking=True
+            )
+            row_ends = torch.zeros((tiled_rows,), dtype=torch.int32, device=device)
+            row_ends.index_copy_(0, q_tiled_slots, lengths_cuda[pass_start:pass_end])
+            sample_ends = (
+                ((kv_cuda[req_start:req_end] // stride_keys) * _FI_PREFILL_SAMPLES)
+                .clamp(min=0, max=sample_cap)
+                .to(torch.int32)
+                .contiguous()
+            )
+        else:
+            sample_ends_list = [(kv // stride_keys) * _FI_PREFILL_SAMPLES for kv in pass_kv_lens]
+            packed_i32 = maybe_pin_memory(
+                torch.tensor(tile_reqs_list + row_ends_list + sample_ends_list, dtype=torch.int32)
+            ).to(device, non_blocking=True)
+            tile_reqs = packed_i32[:n_tiles]
+            row_ends = packed_i32[n_tiles : n_tiles + tiled_rows]
+            sample_ends = packed_i32[n_tiles + tiled_rows :]
+        group_reqs = tile_reqs.repeat_interleave(_FI_PREFILL_TILE // 8).contiguous()
+        sample_row_ends = (
+            ((row_ends // stride_keys) * _FI_PREFILL_SAMPLES)
+            .clamp(min=0, max=sample_cap)
+            .to(torch.int32)
+        )
+        sample_group_ends = sample_row_ends.view(-1, 8).amax(1).contiguous()
+        sample_pages = sample_cap // _FI_PREFILL_PAGE
+        sample_table = torch.arange(
+            n_reqs * sample_pages, dtype=torch.int32, device=device
+        ).view(n_reqs, sample_pages)
+        rank, capacity = _FI_PREFILL_RANK_CAP[self.topk]
+        return _FiPrefillPass(
+            req_start=req_start,
+            req_end=req_end,
+            n_tiles=n_tiles,
+            tiled_rows=tiled_rows,
+            max_context=max_context,
+            sample_cap=sample_cap,
+            rank=rank,
+            capacity=capacity,
+            tile_reqs=tile_reqs,
+            group_reqs=group_reqs,
+            row_ends=row_ends,
+            q_tiled_slots=q_tiled_slots,
+            sample_ends=sample_ends,
+            sample_row_ends=sample_row_ends,
+            sample_group_ends=sample_group_ends,
+            sample_table=sample_table,
+            sample_offsets=_fi_sample_offsets(device, sample_cap),
+        )
+
     def _prefill_passes(
         self,
         seq_lens: list[int],
@@ -1123,6 +1966,9 @@ class IndexState:
         tile_m: int = _PREFILL_ROWS,
         is_decode: bool = False,
         nvfp4_index: bool | None = None,
+        all_kv_lens: list[int] | None = None,
+        kv_cuda: torch.Tensor | None = None,
+        lengths_cuda: torch.Tensor | None = None,
     ) -> list[_Pass]:
         """Partition contiguous rows of each request without exceeding the score-buffer budget."""
         tiles = []
@@ -1143,15 +1989,84 @@ class IndexState:
         per_row = self.union and (force_per_row or not items)
         height = 1 if per_row else (self.item_rows if items else self.context_rows)
         prefix = [kv - n for kv, n in zip(kv_lens, seq_lens)] if items else []
-        prefill_elem = 2 if self._use_fp16_logits(width, nvfp4_index=nvfp4_index) else 4
-        budget = max(tile_m, _PREFILL_SCORE_BYTES // (prefill_elem * width))
+        use_nvfp4 = self._nvfp4_index if nvfp4_index is None else nvfp4_index
+        is_sm10x = device.type == "cuda" and torch.cuda.get_device_capability(device) in (
+            (10, 0),
+            (10, 3),
+        )
+        fi_sdsa = _resolve_fi_sdsa() if (self.union and use_nvfp4 and is_sm10x) else None
+        use_fi_prefill = (
+            fi_sdsa is not None
+            and not is_decode
+            and not self.batch_invariant
+            and self.index_dim == 128
+            and self.topk in _FI_PREFILL_RANK_CAP
+            and all_kv_lens is not None
+            and width >= _fi_sdsa_prefill_min_seq()
+            and _fi_sdsa_prefill_enabled()
+        )
+        dec_uniform_w = (
+            seq_lens[0]
+            if (
+                is_decode
+                and seq_lens
+                and 1 <= seq_lens[0] <= 8
+                and all(length == seq_lens[0] for length in seq_lens)
+            )
+            else 0
+        )
+        use_fi_decode = (
+            fi_sdsa is not None
+            and dec_uniform_w > 0
+            and not self.batch_invariant
+            and self.index_dim == 128
+            and _fi_sdsa_decode_enabled()
+        )
+        use_fi_compact_base = (
+            per_row
+            and all_kv_lens is not None
+            and not self.batch_invariant
+            and self.head_dim == 256
+            and self.topk >= 64
+            and (self.topk & (self.topk - 1)) == 0
+            and is_sm10x
+            and fi_compact_attn_enabled()
+            and resolve_fi_compact_attn() is not None
+        )
+        fi_compact_min_rows = (
+            fi_compact_decode_min_rows() if is_decode else fi_compact_ctx_min_rows()
+        )
+        prefill_elem = (
+            4
+            if use_fi_decode
+            else (2 if self._use_fp16_logits(width, nvfp4_index=nvfp4_index) else 4)
+        )
+        eff_width = triton.cdiv(width, 64) * 64 if use_fi_decode else width
+        budget = max(tile_m, _PREFILL_SCORE_BYTES // (prefill_elem * eff_width))
+        if use_fi_decode:
+            budget = max(dec_uniform_w, (budget // dec_uniform_w) * dec_uniform_w)
         passes = []
         first = 0
         while first < len(tiles):
             start = tiles[first][0]
-            end = first + 1
-            while end < len(tiles) and tiles[end][0] + tiles[end][1] - start <= budget:
-                end += 1
+            if use_fi_prefill:
+                end = first
+                req_counts: dict[int, int] = {}
+                total_fi_tiles = 0
+                while end < len(tiles):
+                    _, size, b, _ = tiles[end]
+                    prev_q = req_counts.get(b, 0)
+                    prev_t = triton.cdiv(prev_q, _FI_PREFILL_TILE) if prev_q else 0
+                    new_t = triton.cdiv(prev_q + size, _FI_PREFILL_TILE)
+                    if end > first and total_fi_tiles - prev_t + new_t > _FI_PREFILL_MAX_TILES:
+                        break
+                    req_counts[b] = prev_q + size
+                    total_fi_tiles = total_fi_tiles - prev_t + new_t
+                    end += 1
+            else:
+                end = first + 1
+                while end < len(tiles) and tiles[end][0] + tiles[end][1] - start <= budget:
+                    end += 1
             group = tiles[first:end]
             columns = [[row - start for row, _, _, _ in group], [size for _, size, _, _ in group]]
             attn = []
@@ -1175,6 +2090,38 @@ class IndexState:
             )
             last_start, last_size, _, _ = group[-1]
             pass_end = last_start + last_size
+            fi_prefill_meta = (
+                self._build_fi_prefill_pass(
+                    group,
+                    starts,
+                    seq_lens,
+                    all_kv_lens,
+                    req_offset,
+                    device,
+                    kv_cuda=kv_cuda,
+                    lengths_cuda=lengths_cuda,
+                )
+                if use_fi_prefill
+                else None
+            )
+            fi_decode_meta = None
+            if use_fi_decode and (pass_end - start) % dec_uniform_w == 0:
+                r_start = group[0][2]
+                r_end = group[-1][2] + 1
+                if (r_end - r_start) * dec_uniform_w == pass_end - start:
+                    fi_decode_meta = _FiDecodePass(
+                        reqs=torch.arange(r_start, r_end, dtype=torch.int32, device=device),
+                        req_start=r_start,
+                        req_end=r_end,
+                        width_per_req=dec_uniform_w,
+                    )
+            fi_compact_meta = (
+                build_fi_compact_pass(
+                    group, start, all_kv_lens, req_offset, self.topk, device
+                )
+                if (use_fi_compact_base and (pass_end - start) >= fi_compact_min_rows)
+                else None
+            )
             work = _Pass(
                 start,
                 pass_end,
@@ -1184,6 +2131,9 @@ class IndexState:
                 width,
                 tile_m,
                 is_decode=is_decode,
+                fi_decode=fi_decode_meta,
+                fi_prefill=fi_prefill_meta,
+                fi_compact=fi_compact_meta,
             )
             if self.union:
                 if per_row:
@@ -1247,6 +2197,19 @@ class IndexState:
                 )
                 if sum(cand_kv) > paged_positions:
                     use_dense_kv = False
+            if (
+                use_dense_kv
+                and sparse_step
+                and not self.batch_invariant
+                and self.head_dim == 256
+                and self.topk >= 64
+                and (self.topk & (self.topk - 1)) == 0
+                and fi_compact_attn_enabled()
+                and fi_compact_override_dense(sum(cand_kv) * self.kv_heads)
+                and resolve_fi_compact_attn() is not None
+                and sum(seq_lens[:dense_count]) >= fi_compact_ctx_min_rows()
+            ):
+                use_dense_kv = False
             if use_dense_kv:
                 kv_bases = [0, *itertools.accumulate(cand_kv)][:-1]
                 ctx_kv_lens = cand_kv
@@ -1256,6 +2219,8 @@ class IndexState:
                 dense_kv = _DenseKv(table[0], table[1], table[2], sum(cand_kv), max(cand_kv))
         prefill_tile_m = _DECODE_ROWS if self.batch_invariant else _PREFILL_ROWS
         if sparse_step:
+            kv_i32 = kv.to(torch.int32)
+            lengths_i32 = (positions + 1).to(torch.int32)
             if all_dense or num_ctx == len(seq_lens):
                 passes = self._prefill_passes(
                     seq_lens,
@@ -1269,6 +2234,9 @@ class IndexState:
                     tile_m=prefill_tile_m,
                     is_decode=False,
                     nvfp4_index=nvfp4_index,
+                    all_kv_lens=kv_lens_all,
+                    kv_cuda=kv_i32,
+                    lengths_cuda=lengths_i32,
                 )
             else:
                 if num_ctx > 0:
@@ -1286,6 +2254,9 @@ class IndexState:
                             tile_m=prefill_tile_m,
                             is_decode=False,
                             nvfp4_index=nvfp4_index,
+                            all_kv_lens=kv_lens_all[:num_ctx],
+                            kv_cuda=kv_i32,
+                            lengths_cuda=lengths_i32,
                         )
                     )
                 if num_ctx < len(seq_lens):
@@ -1304,10 +2275,16 @@ class IndexState:
                             tile_m=_DECODE_ROWS,
                             is_decode=True,
                             nvfp4_index=nvfp4_index,
+                            all_kv_lens=kv_lens_all[num_ctx:],
                         )
                     )
         elif self.union and n_rows:
             causal_tiles = self._host_tiles(seq_lens, seq.device, kv_bases)
+        fi_dec_lens = (
+            kv.to(torch.int32).contiguous()
+            if any(p.fi_decode is not None for p in passes)
+            else None
+        )
         return IndexPlan(
             layout,
             md.kv_cache_block_offsets[layout.pool],
@@ -1327,6 +2304,8 @@ class IndexState:
             enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+            fi_decode_lens=fi_dec_lens,
+            num_sms=self.num_sms,
         )
 
     def plan(self, md: Any, n_rows: int) -> IndexPlan:
@@ -1416,6 +2395,16 @@ class IndexState:
                 local_splits = min(
                     triton.cdiv(32 * self.num_sms, n_local_tiles), triton.cdiv(width, _SCORE_COLS)
                 )
+                fi_split_reqs = (
+                    self._rows[rank:b_total:tp].contiguous()
+                    if buffers.fi_gvr2_ws is not None
+                    else None
+                )
+                fi_split_lens = (
+                    md.kv_lens_cuda_runtime[rank:b_total:tp].to(torch.int32).contiguous()
+                    if buffers.fi_gvr2_ws is not None
+                    else None
+                )
                 decode_split = _DecodeSplit(
                     lam=self._lam,
                     own_rows=own_rows,
@@ -1426,7 +2415,14 @@ class IndexState:
                     tile_sizes=tile_rows[:n_local_tiles],
                     splits=local_splits,
                     gathered=buffers.gathered[:n_rows],
+                    fi_requests=fi_split_reqs,
+                    fi_lengths=fi_split_lens,
                 )
+        fi_dec_lens = (
+            md.kv_lens_cuda_runtime[: n_rows // w].to(torch.int32)
+            if (buffers is not None and buffers.fi_gvr2_ws is not None and n_rows % w == 0)
+            else None
+        )
         return IndexPlan(
             layout,
             md.kv_cache_block_offsets[layout.pool],
@@ -1443,4 +2439,7 @@ class IndexState:
             enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+            fi_decode_lens=fi_dec_lens,
+            fi_compact_decode=self._fi_compact_decode,
+            num_sms=self.num_sms,
         )

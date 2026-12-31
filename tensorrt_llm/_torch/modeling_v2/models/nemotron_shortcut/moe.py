@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -11,6 +12,7 @@ import torch
 from torch.nn import functional as F
 
 from tensorrt_llm._torch.moe.fused_moe.triton_dequant_nvfp4 import build_active_expert_mask
+from tensorrt_llm.logger import logger
 
 from .kernels.dense.clamped_relu2 import supports_clamped_relu2
 from .kernels.moe.routing_tail import supports_selected_weights
@@ -98,6 +100,149 @@ def grouped_experts_reference(
 #: Routed slots (token x top-k) one pass of the BF16 experts holds; longer calls run in token
 #: chunks so the activation of the routed rows stays bounded at large prefill chunks.
 _MAX_BF16_SLOTS = 1 << 17
+_FI_BF16_MOE_CACHE: dict[str, Any] = {}
+
+
+def _resolve_fi_bf16_moe():
+    """Return FlashInfer BF16 routed MoE entry point when ClampedRelu2 is available."""
+    if os.getenv("TRTLLM_NEMOTRON_FI_BF16_MOE", "1") == "0":
+        return None
+    if "op" in _FI_BF16_MOE_CACHE:
+        return _FI_BF16_MOE_CACHE["op"]
+    result = None
+    try:
+        from flashinfer.fused_moe import ActivationType as FiActivationType
+        from flashinfer.fused_moe import trtllm_bf16_routed_moe
+        from flashinfer.fused_moe.api import ReLU2
+        from flashinfer.fused_moe.prepare import prepare_trtllm_bf16_weights
+
+        act = getattr(FiActivationType, "ClampedRelu2", None)
+        if act is not None:
+            result = (trtllm_bf16_routed_moe, int(act), prepare_trtllm_bf16_weights, ReLU2)
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        logger.debug(f"FlashInfer trtllm_bf16_routed_moe unavailable: {exc}")
+    _FI_BF16_MOE_CACHE["op"] = result
+    return result
+
+
+def make_fi_bf16_expert_op(
+    up: torch.Tensor,
+    down: torch.Tensor,
+    num_experts: int,
+    ep_rank: int,
+    topk: int,
+    clamp: float,
+    *,
+    enable_pdl: bool = True,
+) -> tuple[Callable[..., torch.Tensor], torch.Tensor, torch.Tensor] | None:
+    """Prepare shuffled BF16 weights and return a FlashInfer expert_op on SM100/SM103."""
+    fi = _resolve_fi_bf16_moe()
+    if fi is None or not isinstance(up, torch.Tensor) or not isinstance(down, torch.Tensor):
+        return None
+    if (
+        not up.is_cuda
+        or not down.is_cuda
+        or up.dtype != torch.bfloat16
+        or down.dtype != torch.bfloat16
+        or up.ndim != 3
+        or down.ndim != 3
+    ):
+        return None
+    if torch.cuda.get_device_capability(up.device) not in ((10, 0), (10, 3)):
+        return None
+    num_local, inter, hidden = (int(v) for v in up.shape)
+    if (
+        num_local <= 0
+        or tuple(down.shape) != (num_local, hidden, inter)
+        or hidden % 128 != 0
+        or inter % 128 != 0
+        or (ep_rank + 1) * num_local > num_experts
+        or topk <= 0
+        or topk > num_experts
+    ):
+        return None
+
+    trtllm_bf16_routed_moe, act_id, prepare_weights, relu2_cls = fi
+    device = up.device
+    try:
+        prepared = prepare_weights(
+            up.contiguous(),
+            down.contiguous(),
+            num_local_experts=num_local,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            activation=relu2_cls(),
+        )
+        g1_w = prepared["gemm1_weights"]
+        g2_w = prepared["gemm2_weights"]
+        clamp_vec = torch.full((num_local,), float(clamp), dtype=torch.float32, device=device)
+        remote_base = ((ep_rank + 1) * num_local) % num_experts
+        fallback_ids = (
+            (remote_base + torch.arange(topk, dtype=torch.int32, device=device)) % num_experts
+        ).unsqueeze(0)
+        if not torch.cuda.is_current_stream_capturing():
+            warm_x = torch.zeros((1, hidden), dtype=torch.bfloat16, device=device)
+            warm_ids = fallback_ids.contiguous()
+            warm_sc = torch.zeros((1, topk), dtype=torch.bfloat16, device=device)
+            warm_out = torch.empty((1, hidden), dtype=torch.bfloat16, device=device)
+            trtllm_bf16_routed_moe(
+                (warm_ids, warm_sc),
+                warm_x,
+                g1_w,
+                g2_w,
+                num_experts=num_experts,
+                top_k=topk,
+                n_group=None,
+                topk_group=None,
+                intermediate_size=inter,
+                local_expert_offset=ep_rank * num_local,
+                local_num_experts=num_local,
+                enable_pdl=enable_pdl,
+                activation_type=act_id,
+                gemm1_clamp_limit=clamp_vec,
+                output=warm_out,
+            )
+    except (RuntimeError, ValueError, TypeError, KeyError, NotImplementedError) as exc:
+        logger.warning(f"FlashInfer BF16 MoE preparation failed; using grouped_experts: {exc}")
+        return None
+
+    local_offset = ep_rank * num_local
+
+    def _fi_bf16_experts(
+        x: torch.Tensor,
+        expert_ids: torch.Tensor,
+        scores: torch.Tensor,
+        _up: torch.Tensor,
+        _down: torch.Tensor,
+        _ep_rank: int,
+        _clamp: float,
+    ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return x.float()
+        valid = (expert_ids >= 0) & (expert_ids < num_experts)
+        safe_ids = torch.where(valid, expert_ids, fallback_ids).contiguous()
+        safe_scores = torch.where(valid, scores, 0.0).to(torch.bfloat16).contiguous()
+        out_bf16 = torch.empty((x.shape[0], hidden), dtype=torch.bfloat16, device=x.device)
+        trtllm_bf16_routed_moe(
+            (safe_ids, safe_scores),
+            x.contiguous(),
+            g1_w,
+            g2_w,
+            num_experts=num_experts,
+            top_k=topk,
+            n_group=None,
+            topk_group=None,
+            intermediate_size=inter,
+            local_expert_offset=local_offset,
+            local_num_experts=num_local,
+            enable_pdl=enable_pdl,
+            activation_type=act_id,
+            gemm1_clamp_limit=clamp_vec,
+            output=out_bf16,
+        )
+        return out_bf16.float()
+
+    return _fi_bf16_experts, g1_w, g2_w
 
 
 def grouped_experts(
